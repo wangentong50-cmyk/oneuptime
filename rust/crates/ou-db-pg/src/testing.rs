@@ -141,8 +141,8 @@ impl ToldWorkflows {
     }
 }
 
-/// A project's workspaces that post nowhere: what a test's records asked to have posted, and
-/// the accounts its people connected.
+/// A project's workspaces that post nowhere: what a test's records asked to have posted, whose
+/// topics they asked for again, and the accounts its people connected.
 #[derive(Debug, Default)]
 pub struct RecordedChannels {
     /// The workspaces the project is connected to.
@@ -150,6 +150,7 @@ pub struct RecordedChannels {
     /// Each account somebody connected: their user id, the workspace, the account.
     accounts: Vec<(String, WorkspaceType, WorkspaceAccount)>,
     posted: Mutex<Vec<WorkspaceMessage>>,
+    topics: Mutex<Vec<WorkspaceRecord>>,
 }
 
 impl RecordedChannels {
@@ -162,6 +163,7 @@ impl RecordedChannels {
             connected,
             accounts,
             posted: Mutex::default(),
+            topics: Mutex::default(),
         }
     }
 
@@ -173,6 +175,11 @@ impl RecordedChannels {
     /// What was posted since the last look, in order.
     pub fn take(&self) -> Vec<WorkspaceMessage> {
         std::mem::take(&mut *self.posted.lock())
+    }
+
+    /// The records whose channels were asked for a new topic since the last look, in order.
+    pub fn take_topics(&self) -> Vec<WorkspaceRecord> {
+        std::mem::take(&mut *self.topics.lock())
     }
 }
 
@@ -240,7 +247,9 @@ impl WorkspaceMessaging for RecordedChannels {
 
     async fn archive_record_channels(&self, _record: &WorkspaceRecord, _markdown: &str) {}
 
-    async fn refresh_channel_topic(&self, _record: &WorkspaceRecord) {}
+    async fn refresh_channel_topic(&self, record: &WorkspaceRecord) {
+        self.topics.lock().push(record.clone());
+    }
 
     async fn refresh_announcement_card(&self, _record: &WorkspaceRecord) {}
 
