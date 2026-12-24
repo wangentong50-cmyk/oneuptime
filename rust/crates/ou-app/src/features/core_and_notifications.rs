@@ -25,6 +25,7 @@ use ou_db_pg::workspace_messaging::WorkspaceMessaging;
 use ou_db_pg::PgService;
 use ou_domain_incidents::readiness::DomainPagingMethods;
 use ou_domain_incidents::twilio::TwilioStatusCallbackSignatures;
+use ou_domain_platform::drop_filter_impact::DropFilterWarnings;
 use ou_domain_platform::security_playbook_decision::PlatformPlaybookApprovalPresses;
 use ou_frontend_host::api_reference::ApiReferenceEngine;
 use ou_frontend_host::docs::feedback_store::PgDocsFeedbackStore;
@@ -518,6 +519,7 @@ pub(super) fn base_api(context: &Context<'_>, builder: &mut Builder) {
         )),
         ClientIpResolver::from_env(context.env),
     );
+    let shared = builder.shared(context);
     let state = BaseApiState::new(context.database.service(), Arc::clone(&resolver))
         .with_markdown_files(Arc::new(PgMarkdownFilesResolver::new(
             context.datastores.postgres.clone(),
@@ -526,6 +528,9 @@ pub(super) fn base_api(context: &Context<'_>, builder: &mut Builder) {
         .with_before_send(Arc::new(LatestArrivals::kept_in(
             context.datastores.cache_backend(),
         )))
+        .with_write_warnings(Arc::new(DropFilterWarnings::new(Arc::clone(
+            &shared.platform,
+        ))))
         .with_request_origins(RequestOriginReader::from_env(context.env));
     builder.mount(
         feature_set,
@@ -555,7 +560,6 @@ pub(super) fn base_api(context: &Context<'_>, builder: &mut Builder) {
             settings: LicenseResponseSettings::from_env(context.env),
         }),
     );
-    let shared = builder.shared(context);
     // What the AI buttons of an exception's page, and Code's, read (#14436).
     let exception_ai = ExceptionAi {
         llm: Arc::clone(&shared.ai.ai_service) as Arc<dyn ou_ai::ProjectLlm>,
