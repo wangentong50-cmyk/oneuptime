@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod balance_recharges;
 mod mailer_and_provider;
+mod pay_by_card;
 mod payg;
 mod routes;
 mod store_core;
