@@ -36,6 +36,8 @@ pub use criteria::types as criteria_types;
 pub mod edge;
 pub mod email_addresses;
 mod email_threads;
+mod evaluation_details;
+mod evaluation_events;
 pub mod evaluation_summary;
 pub mod evaluator;
 pub mod grouping;

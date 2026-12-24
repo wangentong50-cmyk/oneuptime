@@ -10,9 +10,7 @@ const RECORDS_READ: i64 = 100;
 #[derive(Debug)]
 pub(crate) struct EmailRecord {
     pub kind: RecordKind,
-    pub id: Uuid,
-    pub title: String,
-    pub created_at: DateTime<Utc>,
+    pub named: NamedRecord,
     /// The fingerprint of the email that opened it.
     pub fingerprint: Option<String>,
     /// Whether it is in a state that is not resolved.
@@ -54,11 +52,12 @@ impl MonitorRecords {
             EmailRecords::WithIds(_) => "_id",
         };
         let sql = format!(
-            r#"SELECT r."_id", r."title", r."createdAt", r."seriesFingerprint", r."{state}" AS "stateId"
+            r#"SELECT {name}, r."seriesFingerprint", r."{state}" AS "stateId"
                FROM "{table}" r
                WHERE {of_monitor} AND r."projectId" = $2 AND r."{column}" = ANY($3)
                  AND r."deletedAt" IS NULL
                ORDER BY r."createdAt" DESC LIMIT {RECORDS_READ}"#,
+            name = kind.name_columns(),
             state = kind.current_state_column(),
             table = kind.table(),
             of_monitor = kind.is_of_monitor_sql(),
@@ -81,9 +80,7 @@ impl MonitorRecords {
             let state = state.map(|state| state.to_string());
             found.push(EmailRecord {
                 kind,
-                id: row.try_get("_id")?,
-                title: non_empty(row, "title")?.unwrap_or_default(),
-                created_at: row.try_get("createdAt")?,
+                named: NamedRecord::of_row(row)?,
                 fingerprint: non_empty(row, "seriesFingerprint")?,
                 is_open: state.is_some_and(|state| states.unresolved.contains(&state)),
             });
@@ -139,7 +136,7 @@ impl MonitorRecords {
         data.insert("projectId".to_string(), json!(project_id));
         data.insert(
             record.kind.timeline_record_column().to_string(),
-            json!(record.id),
+            json!(record.named.id),
         );
         data.insert("note".to_string(), json!(note));
         data.insert("postedAt".to_string(), json!(now.to_rfc3339()));
