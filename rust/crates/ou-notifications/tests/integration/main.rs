@@ -69,6 +69,7 @@ mod how_messages_end_pg;
 mod incoming_call_provider_answers;
 mod incoming_call_rules_pg;
 mod incoming_call_webhook_checks_pg;
+mod incoming_call_while_away_pg;
 mod installation_brand;
 mod internal_send_checks;
 mod internal_send_counts;
