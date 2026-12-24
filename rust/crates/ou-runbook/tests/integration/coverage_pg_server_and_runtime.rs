@@ -2184,6 +2184,8 @@ async fn runner_otlp_exporter_and_legacy_k8s_registration_cover_all_signals_and_
         start_time_unix_nano: "1000".to_string(),
         end_time_unix_nano: "2000".to_string(),
         attributes: vec![],
+        links: Vec::new(),
+        events: Vec::new(),
         status: OtlpSpanStatus::Ok,
     });
     exporter.flush_collector(&collector).await?;
@@ -2217,6 +2219,8 @@ async fn runner_otlp_exporter_and_legacy_k8s_registration_cover_all_signals_and_
         start_time_unix_nano: "1000".to_string(),
         end_time_unix_nano: "2000".to_string(),
         attributes: vec![],
+        links: Vec::new(),
+        events: Vec::new(),
         status: OtlpSpanStatus::Error("bad".to_string()),
     });
     assert!(exporter.flush_collector(&collector).await.is_err());
