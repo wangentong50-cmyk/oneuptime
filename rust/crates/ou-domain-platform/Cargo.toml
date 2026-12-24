@@ -108,7 +108,7 @@ ou-tls = { workspace = true, features = ["testing"] }
 ou-security-connectors = { workspace = true, features = ["testing"] }
 # What a request is answered with, and what the log says of it.
 ou-runtime = { workspace = true, features = ["testing"] }
-ou-testkit.workspace = true
+ou-testkit = { workspace = true, features = ["mysql"] }
 # The engine that runs the workflow a form started, in a test.
 ou-workflow = { version = "18.8.0", path = "../ou-workflow", features = ["testing"] }
 rcgen.workspace = true
