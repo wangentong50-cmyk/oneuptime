@@ -242,6 +242,13 @@ pub fn rust_schema_migrations() -> Vec<SqlMigration> {
             sql: include_str!("../migrations/1809358300000-AddBalanceRecharges.sql").to_string(),
             non_transactional: false,
         },
+        SqlMigration {
+            timestamp: 1_809_358_400_000,
+            name: "KeepOneConnectionPerChatTool".to_string(),
+            sql: include_str!("../migrations/1809358400000-KeepOneConnectionPerChatTool.sql")
+                .to_string(),
+            non_transactional: false,
+        },
     ]
 }
 
