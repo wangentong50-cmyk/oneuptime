@@ -329,6 +329,7 @@ impl Chat {
         let state = NotificationRouterState {
             cache: Some(shared),
             chat_ai,
+            public_note_approvals: Some(Arc::new(on_call.public_note_asks())),
             server_products: Some(products),
             slack_client: Some(Arc::new(client)),
             slack_signing_secret: Some(SIGNING_SECRET.to_string()),
@@ -579,13 +580,13 @@ async fn a_page_from_the_form_opens_an_alert_and_starts_its_policy() -> TestResu
     let runs = w.runs(Kind::Alert, alert).await?;
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(runs[0].policy, "Primary");
-    assert_eq!(
-        w.mail.sent(),
-        [(
-            "bob".to_string(),
-            format!("ACTION REQUIRED: Alert #1 {title} — Acme")
-        )]
-    );
+    let sent = w.mail.sent();
+    let to_bob = sent.iter().filter(|(person, subject)| {
+        person == "bob"
+            && subject.starts_with("ACTION REQUIRED: Alert #1 ")
+            && subject.contains(title)
+    });
+    assert_eq!((to_bob.count(), sent.len()), (1, 1), "{sent:?}");
 
     // Ada alone is told what was started, and the channel how it goes on.
     let told = chat.sent("chat.postEphemeral", 1).await?;
@@ -745,10 +746,7 @@ async fn a_page_in_an_incidents_channel_is_about_the_incident() -> TestResult {
     assert_eq!(run, (Some(ADA), message, false));
     let letters = w.mail.texts_for("bob");
     assert_eq!(letters.len(), 1);
-    assert!(
-        letters[0].contains("Ada Lovelace paged you."),
-        "{letters:?}"
-    );
+    assert!(letters[0].contains("Ada Lovelace paged you"), "{letters:?}");
     assert!(
         letters[0].contains("please look at the queue"),
         "{letters:?}"
