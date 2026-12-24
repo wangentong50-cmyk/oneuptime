@@ -21,8 +21,9 @@ use sqlx::{PgPool, Row};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::ai_rules::RuleEntity;
 use crate::fix_rules::{
-    evaluate_rules_for_alert, evaluate_rules_for_incident, RuleEvaluationOutcome,
+    evaluate_rules_for_alert, evaluate_rules_for_incident, is_product_off, RuleEvaluationOutcome,
 };
 use crate::investigation_coverage::parse_covered_alert_ids;
 use crate::remediation::enqueue_ou_job;
@@ -305,7 +306,8 @@ pub async fn begin_elsewhere(
 /// is over, however it ended (`handOffSettledInvestigationToRemediation`), and those that fix
 /// the alerts it covers. They did not wait for a follow-up check, nor for an investigation a rule
 /// made wait: those ran when the record was created. An alert that joined such a run waited for
-/// it all the same. What the rules decided about the run's own record, when they were asked.
+/// it all the same. Nobody asks them about a record of a product the server has switched off.
+/// What the rules decided about the run's own record, when they were asked.
 pub async fn hand_off_settled_investigation(
     pool: &PgPool,
     run_id: Uuid,
@@ -331,13 +333,22 @@ pub async fn hand_off_settled_investigation(
             return None;
         }
     };
+    let entity = match incident {
+        Some(_) => RuleEntity::Incident,
+        None => RuleEntity::Alert,
+    };
+    let is_asked = !has_waited && !is_product_off(pool, entity).await;
     let asked = match (incident, alert) {
-        _ if has_waited => None,
+        _ if !is_asked => None,
         (Some(incident), _) => Some(evaluate_rules_for_incident(pool, project_id, incident).await),
         (None, Some(alert)) => Some(evaluate_rules_for_alert(pool, project_id, alert).await),
         (None, None) => None,
     };
-    for covered_alert_id in parse_covered_alert_ids(covered.as_ref()) {
+    let mut covered = parse_covered_alert_ids(covered.as_ref());
+    if !covered.is_empty() && is_product_off(pool, RuleEntity::Alert).await {
+        covered.clear();
+    }
+    for covered_alert_id in covered {
         if let Err(error) = evaluate_rules_for_alert(pool, project_id, covered_alert_id).await {
             tracing::error!(
                 %run_id,
