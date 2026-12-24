@@ -65,7 +65,7 @@ use chrono::{
 use ou_tz::Tz;
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const PAGE_SIZE: usize = 100;
 const TOOL_NAME: &str = "Grafana OnCall";
@@ -1097,6 +1097,7 @@ fn level_to_page<'a>(
             person_source_ids: Vec::new(),
             team_source_ids: Vec::new(),
             schedule_source_ids: Vec::new(),
+            rotation_keys_by_schedule: BTreeMap::new(),
         });
     }
     levels.last_mut()
@@ -1397,6 +1398,7 @@ mod tests {
             person_source_ids: ids(persons),
             team_source_ids: ids(teams),
             schedule_source_ids: ids(schedules),
+            rotation_keys_by_schedule: BTreeMap::new(),
         }
     }
 
