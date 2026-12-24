@@ -790,7 +790,6 @@ pub async fn read_single_cloud_connection(
     pool: &PgPool,
     connection_id: Uuid,
     encryption_secret: &str,
-    probe_override_url: Option<&str>,
     costs: Option<&CloudReading>,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
@@ -798,7 +797,6 @@ pub async fn read_single_cloud_connection(
         pool,
         connection_id,
         encryption_secret,
-        probe_override_url,
         costs,
         None,
         now,
@@ -812,7 +810,6 @@ pub async fn read_single_cloud_connection_with_audit(
     pool: &PgPool,
     connection_id: Uuid,
     encryption_secret: &str,
-    probe_override_url: Option<&str>,
     costs: Option<&CloudReading>,
     audit: Option<&dyn CloudAuditSink>,
     now: DateTime<Utc>,
@@ -878,9 +875,6 @@ pub async fn read_single_cloud_connection_with_audit(
         .with_encryption_secrets(encryption_secret, None);
     if let Some(Ok(clouds)) = costs.map(|reading| &reading.clouds) {
         client = client.with_clouds(clouds.clone());
-    }
-    if let Some(ov) = probe_override_url {
-        client = client.with_probe_override_url(ov);
     }
 
     let ctx = crate::state::ConnectionTestContext {

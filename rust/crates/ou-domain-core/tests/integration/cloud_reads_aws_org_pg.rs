@@ -343,15 +343,9 @@ async fn an_organizations_accounts_are_each_read_through_their_own_role() -> Tes
     let harness = harness(&pool).await?;
     let connection_id = add_organization(&pool, harness.project_id, now, json!({})).await?;
 
-    let ran = read_single_cloud_connection(
-        &pool,
-        connection_id,
-        SECRET,
-        None,
-        Some(&harness.reading),
-        now,
-    )
-    .await?;
+    let ran =
+        read_single_cloud_connection(&pool, connection_id, SECRET, Some(&harness.reading), now)
+            .await?;
     assert!(ran);
     let (last_error, summary, state) = read_back(&pool, connection_id).await?;
     assert_eq!(last_error, None, "{summary}");
@@ -476,15 +470,9 @@ async fn a_known_organization_is_read_least_recently_read_first_and_told_its_lim
     )
     .await?;
 
-    let ran = read_single_cloud_connection(
-        &pool,
-        connection_id,
-        SECRET,
-        None,
-        Some(&harness.reading),
-        now,
-    )
-    .await?;
+    let ran =
+        read_single_cloud_connection(&pool, connection_id, SECRET, Some(&harness.reading), now)
+            .await?;
     assert!(ran);
     let (last_error, summary, state) = read_back(&pool, connection_id).await?;
     assert_eq!(last_error, None, "{summary}");
@@ -574,15 +562,9 @@ async fn an_organizations_accounts_are_each_inventoried_through_their_own_role()
         json!({ "inventoryListedAt": null }),
     )
     .await?;
-    let ran = read_single_cloud_connection(
-        &pool,
-        connection_id,
-        SECRET,
-        None,
-        Some(&harness.reading),
-        now,
-    )
-    .await?;
+    let ran =
+        read_single_cloud_connection(&pool, connection_id, SECRET, Some(&harness.reading), now)
+            .await?;
     assert!(ran);
     let (last_error, summary, state) = read_back(&pool, connection_id).await?;
     assert_eq!(last_error, None, "{summary}");

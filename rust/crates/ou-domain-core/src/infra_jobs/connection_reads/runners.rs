@@ -895,7 +895,6 @@ impl DomainJobExecutor for ConnectionReadsExecutor {
                     &self.deps.pool,
                     cid,
                     enc_secret,
-                    None,
                     Some(&self.costs),
                     self.audit.as_deref(),
                     now,
