@@ -9,6 +9,7 @@ mod bridge_migrations_pg;
 mod bridge_migrations_pg_edge;
 mod column_lengths;
 mod copied_values;
+mod custom_field_files;
 mod deeply_nested_json;
 mod empty_values;
 mod explicit_nulls;
