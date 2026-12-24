@@ -311,7 +311,6 @@ async fn pg_store_covers_agents_keys_mcp_variables_secrets_linked_records_and_wo
                 script: String::new(),
                 payload: json!({}),
                 runner_id: None,
-                secret_variable_names: Vec::new(),
                 claim_timeout_ms: None,
                 timeout_in_ms: 5_000,
                 continue_on_error: false,
@@ -402,37 +401,7 @@ async fn pg_store_covers_agents_keys_mcp_variables_secrets_linked_records_and_wo
         |v| v.name == "WF_SHARED_SECRET" && v.secret_value.as_deref() == Some("wf-secret-val")
     ));
 
-    // 5. RunbookSecret load_project_secrets (empty, global=false, global=true)
-    sqlx::query(
-        r#"INSERT INTO "RunbookSecret"
-             ("_id", "createdAt", "updatedAt", "version", "projectId", "name", "secretValue", "isAvailableToGlobalRunners")
-           VALUES ($1, NOW(), NOW(), 1, $2, 'PRIV_SEC', $3, false),
-                  ($4, NOW(), NOW(), 1, $2, 'GLOB_SEC', $5, true)"#,
-    )
-    .bind(Uuid::new_v4())
-    .bind(project_id)
-    .bind(encrypt("priv-val", ENC_SECRET))
-    .bind(Uuid::new_v4())
-    .bind(encrypt("glob-val", ENC_SECRET))
-    .execute(&pool)
-    .await?;
-    assert!(store
-        .load_project_secrets(project_id, &[], false)
-        .await?
-        .is_empty());
-    let names = vec!["PRIV_SEC".to_string(), "GLOB_SEC".to_string()];
-    let all_sec = store
-        .load_project_secrets(project_id, &names, false)
-        .await?;
-    assert_eq!(all_sec.len(), 2);
-    let glob_sec = store.load_project_secrets(project_id, &names, true).await?;
-    assert_eq!(glob_sec.len(), 1);
-    assert_eq!(
-        glob_sec.get("GLOB_SEC").map(String::as_str),
-        Some("glob-val")
-    );
-
-    // 6. KubernetesAiAgent & ResourceAiAgent CRUD, posture, tie_agent_to_resource, reclaim, claim_next_dedicated_ai_agent_job
+    // 5. KubernetesAiAgent & ResourceAiAgent CRUD, posture, tie_agent_to_resource, reclaim, claim_next_dedicated_ai_agent_job
     let k8s_agent_id = Uuid::new_v4();
     let k8s_agent = RegisteredKubernetesAiAgent {
         id: k8s_agent_id,
@@ -551,7 +520,6 @@ async fn pg_store_covers_agents_keys_mcp_variables_secrets_linked_records_and_wo
         status: RunnerJobStatus::Pending,
         script: "SELECT 1".to_string(),
         payload: json!({ "command": "SELECT 1" }),
-        secret_variable_names: Vec::new(),
         inputs: Value::Null,
         trigger: None,
         timeout_in_ms: 15_000,
@@ -600,7 +568,7 @@ async fn pg_store_covers_agents_keys_mcp_variables_secrets_linked_records_and_wo
         .await?;
     assert_eq!(reclaimed, 1);
 
-    // 7. linked_record_of_another_project (missing Incident, missing Alert, missing ScheduledMaintenance)
+    // 6. linked_record_of_another_project (missing Incident, missing Alert, missing ScheduledMaintenance)
     let unknown = Some(Uuid::new_v4());
     for (incident, alert, maintenance, kind) in [
         (unknown, None, None, Some("Incident")),
@@ -614,10 +582,10 @@ async fn pg_store_covers_agents_keys_mcp_variables_secrets_linked_records_and_wo
         assert_eq!(found, kind);
     }
 
-    // 8. mark_runner_disconnected
+    // 7. mark_runner_disconnected
     store.mark_runner_disconnected(runner_id).await?;
 
-    // 9. RunbookJobExecutor::with_pg_store — active execution AND cross-replica already-cancelled execution!
+    // 8. RunbookJobExecutor::with_pg_store — active execution AND cross-replica already-cancelled execution!
     let (engine, _q) = RunbookExecutionEngine::in_memory();
     let engine = Arc::new(engine);
     engine.upsert_runbook(
@@ -859,7 +827,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
         status: RunnerJobStatus::Pending,
         script: "get pods".to_string(),
         payload: json!({ "args": ["get", "pods"] }),
-        secret_variable_names: Vec::new(),
         inputs: Value::Null,
         trigger: None,
         timeout_in_ms: 15_000,
@@ -1062,7 +1029,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
         status: RunnerJobStatus::Pending,
         script: "SELECT 1".to_string(),
         payload: json!({ "password": "nope" }),
-        secret_variable_names: Vec::new(),
         inputs: Value::Null,
         trigger: None,
         timeout_in_ms: 10_000,
@@ -1226,7 +1192,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
                 script: String::new(),
                 payload: json!({}),
                 runner_id: None,
-                secret_variable_names: Vec::new(),
                 claim_timeout_ms: None,
                 timeout_in_ms: 5_000,
                 continue_on_error: false,
@@ -1403,7 +1368,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
         status: RunnerJobStatus::Pending,
         script: String::new(),
         payload,
-        secret_variable_names: Vec::new(),
         inputs: Value::Null,
         trigger: None,
         timeout_in_ms: 10_000,
@@ -1546,7 +1510,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
         status: RunnerJobStatus::Pending,
         script: "delete pod x".to_string(),
         payload: json!({ "args": ["delete", "pod", "x"] }),
-        secret_variable_names: Vec::new(),
         inputs: Value::Null,
         trigger: None,
         timeout_in_ms: 10_000,
@@ -1583,7 +1546,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
         status: RunnerJobStatus::Pending,
         script: "VACUUM".to_string(),
         payload: json!({ "command": "VACUUM" }),
-        secret_variable_names: Vec::new(),
         inputs: Value::Null,
         trigger: None,
         timeout_in_ms: 10_000,
@@ -1648,7 +1610,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
                     script: "echo 1".to_string(),
                     payload: json!({}),
                     runner_id: None,
-                    secret_variable_names: Vec::new(),
                     claim_timeout_ms: None,
                     timeout_in_ms: 5_000,
                     continue_on_error: true,
@@ -1663,7 +1624,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
                     script: "echo 2".to_string(),
                     payload: json!({}),
                     runner_id: None,
-                    secret_variable_names: Vec::new(),
                     claim_timeout_ms: None,
                     timeout_in_ms: 5_000,
                     continue_on_error: false,
@@ -1723,7 +1683,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
             script: "echo wake".to_string(),
             payload: json!({}),
             runner_id: Some(proj_runner_id),
-            secret_variable_names: Vec::new(),
             claim_timeout_ms: None,
             timeout_in_ms: 5_000,
             continue_on_error: false,
@@ -1873,7 +1832,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
                     script: String::new(),
                     payload: json!({}),
                     runner_id: None,
-                    secret_variable_names: Vec::new(),
                     claim_timeout_ms: None,
                     timeout_in_ms: 5_000,
                     continue_on_error: false,
@@ -1888,7 +1846,6 @@ async fn pg_backed_server_api_covers_ai_agents_data_obs_legacy_k8s_and_operators
                     script: String::new(),
                     payload: json!({}),
                     runner_id: None,
-                    secret_variable_names: Vec::new(),
                     claim_timeout_ms: None,
                     timeout_in_ms: 5_000,
                     continue_on_error: false,
@@ -3006,7 +2963,6 @@ async fn pg_outage_fails_closed_across_ingress_operator_and_engine_paths() -> Te
                 script: "echo hi".to_string(),
                 payload: json!({}),
                 runner_id: None,
-                secret_variable_names: Vec::new(),
                 claim_timeout_ms: None,
                 timeout_in_ms: 5_000,
                 continue_on_error: true,
@@ -3021,7 +2977,6 @@ async fn pg_outage_fails_closed_across_ingress_operator_and_engine_paths() -> Te
                 script: "echo stop".to_string(),
                 payload: json!({}),
                 runner_id: None,
-                secret_variable_names: Vec::new(),
                 claim_timeout_ms: None,
                 timeout_in_ms: 5_000,
                 continue_on_error: false,
