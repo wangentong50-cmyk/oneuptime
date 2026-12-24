@@ -41,6 +41,7 @@ pub mod session_audit;
 pub mod session_length;
 pub mod set_up_problems;
 pub mod sign_up_attempt;
+mod sso_change_lock;
 pub mod sso_hooks;
 pub mod sso_provider_writes;
 pub mod store;
