@@ -67,8 +67,8 @@ use super::fix_run::{run_fix, FixRun, FixRunEnd};
 use super::lasting_fix::{self, repositories_of_rule};
 use super::plan_feed::{describe_fix_that_ran_for_feed, describe_proposed_plan_for_feed, Proposer};
 use super::plan_runner::{
-    complete_quietly, end_as_error, executed, mcp_servers, retry, rule_ai_context, signal_brief,
-    PlanningFix,
+    complete_quietly, end_as_error, executed, is_over_by_now, mcp_servers, retry, rule_ai_context,
+    signal_brief, PlanningFix,
 };
 use super::previous_rounds::describe_previous_rounds;
 use super::read_audience::fix_readers;
@@ -133,6 +133,11 @@ pub(super) async fn execute_command_plan(
         }
         complete_quietly(pool, run_id).await;
         return Ok(executed(run_id, None, 0, 0, 0));
+    }
+    match is_over_by_now(pool, &fix, subject, run_id).await {
+        Ok(false) => {}
+        Ok(true) => return Ok(executed(run_id, None, 0, 0, 0)),
+        Err(error) => return Err(retry(pool, run_id, attempt, &preparing(error)).await),
     }
 
     // Deleted cluster round: no cluster id, no rule id, and round name names a cluster.

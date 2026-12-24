@@ -46,7 +46,7 @@ use crate::investigation_report::{did_not_finish, TERMINAL_RUN_STATUSES};
 use crate::investigation_start::InvestigationStarter;
 use crate::pipelines::{accessible_insight, authenticate_user, AiState};
 use crate::redaction::ToolResultSerializer;
-use crate::run_queue::{send_to_workers, INSUFFICIENT_AI_BALANCE, PROVIDER_MISSING};
+use crate::run_queue::{send_to_workers, QueuedAiRun, INSUFFICIENT_AI_BALANCE, PROVIDER_MISSING};
 use crate::run_readers::RunReaders;
 use crate::telemetry_ai::lanes::{FixVerdict, TelemetryAiLane};
 
@@ -649,7 +649,14 @@ async fn enqueue_insight_triage(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if let Err(error) = send_to_workers(pool, run_id, project_id, "Investigation").await {
+    let run = QueuedAiRun {
+        id: run_id,
+        project_id,
+        run_type: "Investigation".to_string(),
+        insight_id: Some(insight_id),
+        ..QueuedAiRun::default()
+    };
+    if let Err(error) = send_to_workers(pool, &run).await {
         tracing::error!(%run_id, "AI: could not send a run to the workers; the poller sends it again: {error}");
     }
     Ok(Ok(run_id))
