@@ -9,7 +9,9 @@
 
 use crate::state::CallerPrincipal;
 use chrono::{DateTime, SecondsFormat, Utc};
-use ou_db_pg::{find_table, DatabaseRequestType, DbError, InteractionProps, PgService};
+use ou_db_pg::{
+    find_table, DatabaseRequestType, DbError, InteractionProps, PgService, ReadAudience,
+};
 use ou_schema_ir::PgTableDescriptor;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -107,6 +109,26 @@ impl<'a> ReadScope<'a> {
             reads_every_table: reads_everything,
             reads_every_check: reads_everything,
             reads_every_pipeline: reads_everything,
+        })
+    }
+
+    /// The scope of everyone in `audience`, for what they all read (`forAudience`): `props` are
+    /// the audience's own ([`ReadAudience::read_props`]). A kind that no role reads only by owner
+    /// or by label is read whole; of another, only what nobody set apart, and what the audience's
+    /// record names itself.
+    pub fn for_audience(
+        audience: &ReadAudience,
+        props: &'a InteractionProps,
+    ) -> Result<Self, DbError> {
+        let reads_every =
+            |name: &str| table(name).map(|table| audience.conditions(table).is_empty());
+        Ok(Self {
+            project_id: audience.project_id,
+            props,
+            root: InteractionProps::root(),
+            reads_every_table: reads_every("DataAsset")?,
+            reads_every_check: reads_every("DataCheck")?,
+            reads_every_pipeline: reads_every("DataPipeline")?,
         })
     }
 

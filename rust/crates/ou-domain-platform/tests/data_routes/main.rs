@@ -9,6 +9,7 @@ mod ai_docs_types;
 mod ai_input;
 mod ai_proposals;
 mod alert_explanation;
+mod alert_investigation;
 mod alerts;
 mod answers_to_ai;
 mod bi;
