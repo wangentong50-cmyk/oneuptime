@@ -37,6 +37,7 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ou_base_api::AuthResolver;
 use ou_cache::{keep_sent_lines, CacheBackend, ValkeyCacheBackend};
+use ou_config::oldest_key_map::OldestKeyMap;
 use ou_crypto::timing_safe_equal;
 use ou_db_pg::server_products::{ProductKey, ServerProducts};
 use ou_db_pg::AuditEmitter;
@@ -56,7 +57,7 @@ use ou_telemetry::auth::{
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -565,8 +566,9 @@ pub struct RunbookServerState {
     /// is read there (`log-level-runner`, Node's `RaisedLogLevelStore`), and what global Runners
     /// logged is kept there. `None` answers no raise.
     pub(super) shared_cache: Option<Arc<dyn CacheBackend>>,
-    /// Legacy `/runbook-agent-ingest` agents observed (bounded to 1000).
-    pub(super) legacy_agents_seen: RwLock<HashSet<String>>,
+    /// The Runners already named in the log for calling the Runbook Agent's address,
+    /// `/runbook-agent-ingest`.
+    pub(super) retired_images_named: RwLock<OldestKeyMap<Uuid, ()>>,
     /// Counts registrations while no shared counter can be reached.
     pub registration_limiter: SlidingMinuteLimiter,
     /// The different wrong Runner keys each client sent (`WrongComponentKeyLimit`): in the
@@ -653,7 +655,7 @@ impl RunbookServerState {
             ingestion_keys: RwLock::new(None),
             cloud_ai_agent_keys: RwLock::new(Vec::new()),
             shared_cache: None,
-            legacy_agents_seen: RwLock::new(HashSet::new()),
+            retired_images_named: RwLock::new(OldestKeyMap::default()),
             registration_limiter: SlidingMinuteLimiter::default(),
             wrong_keys: RwLock::new(Arc::new(WrongComponentKeyLimit::in_memory())),
             pg_store: None,
@@ -1000,11 +1002,6 @@ impl RunbookServerState {
             (Some(_), None) => Ok(false),
             (None, _) => Ok(runner.capabilities.can_run_code_fix_tasks),
         }
-    }
-
-    /// Returns agents observed calling the legacy `/runbook-agent-ingest` alias.
-    pub fn legacy_agents_seen(&self) -> HashSet<String> {
-        self.legacy_agents_seen.read().clone()
     }
 
     /// What a registration presents in `x-oneuptime-token`, `x-oneuptime-service-token` or

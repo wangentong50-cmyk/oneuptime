@@ -28,6 +28,7 @@ use ou_runtime::app_metrics::automation::{
     RUNBOOK_EXECUTION_COUNT, RUNBOOK_EXECUTION_DURATION, RUNBOOK_STEP_COUNT, RUNBOOK_STEP_DURATION,
 };
 use ou_runtime::log_level::RaisedLogLevel;
+use ou_testkit::CapturedLog;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -675,6 +676,8 @@ async fn non_blocking_runner_parking_cas_rollback_ssrf_http_and_sweepers(
     assert_eq!(pg_enq.delay, Duration::from_secs(6));
 
     // Runner claims job via LEGACY alias `/runbook-agent-ingest/claim-next-job`!
+    let log = CapturedLog::default();
+    let listening = log.listen();
     let (st_claim, _, claim_body) = send_req(
         &app,
         Method::POST,
@@ -689,8 +692,14 @@ async fn non_blocking_runner_parking_cas_rollback_ssrf_http_and_sweepers(
         }))?,
     )
     .await?;
+    drop(listening);
     assert_eq!(st_claim, StatusCode::OK);
-    assert!(state.legacy_agents_seen().contains(&runner_id.to_string()));
+    let named = format!("WARN Runbook Agent {runner_id} is calling /runbook-agent-ingest.");
+    let lines = log.lines();
+    assert!(
+        lines.iter().any(|line| line.starts_with(&named)),
+        "{lines:?}"
+    );
     assert_eq!(claim_body["job"]["jobId"], job_id.to_string());
     // Ephemeral secret was resolved at claim time for Runbook origin on Project Runner!
     assert_eq!(

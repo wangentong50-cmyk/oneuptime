@@ -53,19 +53,25 @@ pub(super) fn presented_credential(
     presented.filter(|s| !s.is_empty()).map(ToOwned::to_owned)
 }
 
-pub(super) fn record_legacy_agent_if_needed(
-    state: &RunbookServerState,
-    is_legacy: bool,
-    raw_agent_id: Option<&str>,
-) {
-    if !is_legacy {
-        return;
+/// How many Runners at the Runbook Agent's address are remembered as named in the log. Then the
+/// one named first is forgotten.
+const RETIRED_IMAGES_REMEMBERED: usize = 1_000;
+
+/// Names a Runner that calls the Runbook Agent's address in the log, once: its container runs the
+/// image of before version 12, and whoever runs this server looks there for the ones to start
+/// again with today's.
+fn name_a_retired_image(state: &RunbookServerState, runner: Uuid) {
+    {
+        let mut named = state.retired_images_named.write();
+        if named.contains_key(&runner) {
+            return;
+        }
+        if named.len() >= RETIRED_IMAGES_REMEMBERED {
+            named.pop_oldest();
+        }
+        named.insert(runner, ());
     }
-    let label = raw_agent_id.unwrap_or("unknown").to_string();
-    let mut seen = state.legacy_agents_seen.write();
-    if seen.len() < 1_000 {
-        seen.insert(label);
-    }
+    tracing::warn!("Runbook Agent {runner} is calling /runbook-agent-ingest. It still works, but its container runs the retired image oneuptime/runbook-agent. Start it again as oneuptime/runner, with its ID as ONEUPTIME_RUNNER_ID and its key as ONEUPTIME_RUNNER_KEY: both stay the same.");
 }
 
 /// A caller refused for the different wrong keys it sent for one Runner: 429, when it may try
@@ -83,7 +89,8 @@ pub(super) fn wrong_agent_keys_refusal(refusal: &WrongKeyRefusal) -> Response {
 /// one Runner (`WrongComponentKeyLimit`): after that, its requests for that Runner are refused
 /// until its window ends, whichever key they carry, before the key is looked up. A Runner that
 /// still holds the key it had before a reset sends that one key, so it is never refused for
-/// it, and an id no Runner has lets nothing in, so nothing is counted for it.
+/// it, and an id no Runner has lets nothing in, so nothing is counted for it. A Runner that is
+/// let in at the Runbook Agent's address (`is_legacy`) is named in the log.
 pub(super) async fn authenticate_runner(
     state: &RunbookServerState,
     client: &ClientAddress,
@@ -92,7 +99,6 @@ pub(super) async fn authenticate_runner(
     is_legacy: bool,
 ) -> Result<RegisteredRunner, Response> {
     let raw_id = presented_credential(headers, body, "agentId", "x-agent-id");
-    record_legacy_agent_if_needed(state, is_legacy, raw_id.as_deref());
     let key = presented_credential(headers, body, "agentKey", "x-agent-key");
     let (Some(raw_id), Some(key)) = (raw_id, key) else {
         return Err(json_error(
@@ -129,7 +135,11 @@ pub(super) async fn authenticate_runner(
     {
         return Err(wrong_agent_keys_refusal(&refusal));
     }
-    runner.ok_or_else(invalid_runner_credentials)
+    let runner = runner.ok_or_else(invalid_runner_credentials)?;
+    if is_legacy {
+        name_a_retired_image(state, runner.id);
+    }
+    Ok(runner)
 }
 
 pub(super) fn invalid_runner_credentials() -> Response {
