@@ -39,7 +39,7 @@ use crate::chat_record_moves::{RecordMove, RecordMoved, RecordMoves};
 use crate::installation_brand::{installation_brand, installation_name};
 use crate::playbook_approval::{
     read_press_value, slack_ticked_fields, target_field, ApprovalAnswer, ApprovalPress,
-    ApproveSomeForm, PressOutcome, PressedIn, REJECT, SUBMIT_APPROVE_SOME,
+    ApprovalWords, ApproveSomeForm, PressOutcome, PressedIn, REJECT, SUBMIT_APPROVE_SOME,
 };
 use crate::public_note_approval::{
     press_in_chat, read_public_note_approval_value, validate_reject_reason, PublicNotePress,
@@ -325,7 +325,9 @@ pub(super) async fn press_playbook_approval(
         pressed_in,
     } = press;
     let Some(round) = read_press_value(value, state.token_signing_key.as_deref()) else {
-        return Ok(PlaybookPressed::Refused(ApprovalAnswer::NotReadable.text()));
+        return Ok(PlaybookPressed::Refused(
+            ApprovalWords::in_english().answer(&ApprovalAnswer::NotReadable),
+        ));
     };
     let member = match member_in_project(
         pool,
@@ -346,7 +348,7 @@ pub(super) async fn press_playbook_approval(
     };
     let Some(presses) = state.playbook_approvals.as_deref() else {
         return Ok(PlaybookPressed::Refused(
-            ApprovalAnswer::CouldNotCheck.text(),
+            ApprovalWords::in_english().answer(&ApprovalAnswer::CouldNotCheck),
         ));
     };
     Ok(
