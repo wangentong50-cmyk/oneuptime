@@ -431,6 +431,7 @@ fn discord_webhook_urls_are_discords_own() {
         "https://canary.discord.com/api/webhooks/1/abc",
         "https://ptb.discordapp.com/api/webhooks/1/abc",
         "https://canary.discordapp.com/api/webhooks/1/abc",
+        "https://discord.com/api/v10/webhooks/1/abc",
     ] {
         assert!(is_valid_discord_webhook_url(valid), "{valid}");
     }
@@ -443,6 +444,9 @@ fn discord_webhook_urls_are_discords_own() {
         "https://evil.example/api/webhooks/1/abc",
         "https://discord.com.evil.example/api/webhooks/1/abc",
         "https://discord.com/api/channels/1",
+        "https://discord.com/api/v10/channels/1",
+        "https://discord.com/api/v/webhooks/1/abc",
+        "https://discord.com/api/latest/webhooks/1/abc",
     ] {
         assert!(!is_valid_discord_webhook_url(invalid), "{invalid}");
     }
