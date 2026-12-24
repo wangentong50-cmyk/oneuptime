@@ -39,6 +39,7 @@ mod tests;
 mod transport_tests;
 
 use crate::cloud_ai::run::{system_now_ms, tokio_sleep, CloudSleep};
+use crate::health::HealthState;
 use crate::posture::RawProbe;
 use crate::resource_ai::{
     await_identity, redact_output, refusal_prefix, GuardedCommand, ResourceAiConfig,
@@ -1065,11 +1066,12 @@ fn detail(key: &str, value: impl Into<Value>) -> (String, Value) {
 pub async fn await_pool_id(
     config: &ResourceAiConfig,
     env: &EnvSource,
+    health: &HealthState,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<String> {
-    let unknown = format!("{XCP_NG_POOL_ID_ENV} is not set, and the agent could not ask Xen Orchestra which pool it serves.");
+    let unknown = format!("{XCP_NG_POOL_ID_ENV} is not set, and the agent could not ask Xen Orchestra which pool it serves. Set it (or ONEUPTIME_AI_AGENT_RESOURCE_NAME) to the XAPI UUID of the pool, which is on the pool's Settings in OneUptime.");
     let ask = || resolve_pool_id(config, env);
-    let (pool, attempts) = await_identity(&unknown, shutdown, ask).await?;
+    let (pool, attempts) = await_identity(&unknown, health, shutdown, ask).await?;
     tracing::info!("{XCP_NG_POOL_ID_ENV} is not set; serving the XCP-ng pool \"{pool}\", the one Xen Orchestra shows {XO_READ_TOKEN_ENV} (after {attempts} attempts).");
     Some(pool)
 }
