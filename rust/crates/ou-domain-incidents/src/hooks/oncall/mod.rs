@@ -1423,6 +1423,7 @@ impl ModelHooks for EscalationRuleHooks {
     }
 }
 
+mod already_paged;
 mod first_responders;
 mod methods_and_runs;
 mod schedules_and_holidays;
