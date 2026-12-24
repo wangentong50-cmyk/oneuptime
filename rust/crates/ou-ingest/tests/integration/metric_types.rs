@@ -330,8 +330,9 @@ async fn a_reading_over_mqtt_is_a_gauge() -> TestResult {
         client.write_all(&packet.encode()).await?;
     }
     broker.handle_stream(server).await?;
-    let read = stored_types(&stored);
-    let kinds: Vec<&str> = read.iter().map(|(_, kind)| kind.as_str()).collect();
-    assert_eq!(kinds, ["Gauge", "Gauge"], "{read:?}");
+    // They say that the device is up, too.
+    let gauges = ["drops_total", "iot_device_up", "temperature"];
+    let gauges = gauges.map(|name| (name.to_string(), "Gauge".to_string()));
+    assert_eq!(stored_types(&stored), gauges);
     Ok(())
 }
