@@ -32,7 +32,8 @@
 //! - [`lanes`]: the inventory and what changed in the accounts, kept as change events: CloudTrail
 //!   and AWS Health ([`aws_changes`]), the Azure Activity Log ([`azure_changes`]), Google Cloud's
 //!   audit log and Service Health ([`gcp_changes`]), written once each ([`changes`]) from where
-//!   the last read stopped ([`change_window`]).
+//!   the last read stopped ([`change_window`]);
+//! - [`look_back`]: the same, read for an investigation as it starts.
 
 pub mod added_metric_readers;
 pub mod ai_change_attribution;
@@ -64,6 +65,7 @@ pub mod gcp_split;
 pub mod health;
 pub mod inventory;
 pub mod lanes;
+pub mod look_back;
 pub mod oneuptime_aws_sessions;
 pub mod payload;
 pub mod published_metrics;
