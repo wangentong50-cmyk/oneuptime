@@ -104,6 +104,14 @@ impl IncidentsToolReader for Incidents {
             }),
         })
     }
+
+    async fn reach_of(
+        &self,
+        _project_id: Uuid,
+        _user_id: Uuid,
+    ) -> Result<Option<ou_notifications::paging_methods::Reach>, String> {
+        Ok(None)
+    }
 }
 
 fn provider() -> LLMProviderConfig {
