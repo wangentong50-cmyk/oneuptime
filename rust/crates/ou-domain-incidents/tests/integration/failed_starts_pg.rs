@@ -145,7 +145,7 @@ async fn a_page_whose_start_fails_goes_out_with_the_next_job() -> TestResult {
         }
         assert_eq!(
             pages(&w, kind, record).await?,
-            [line("Completed", "All notification rules executed.")],
+            [line("Completed", "Alert Sent")],
             "{table}"
         );
         assert_eq!(
@@ -299,7 +299,7 @@ async fn a_page_that_could_not_note_that_it_went_out_is_not_sent_again() -> Test
     }
     assert_eq!(
         pages(&w, Kind::Incident, incident).await?,
-        [line("Completed", "All notification rules executed.")]
+        [line("Completed", "Alert Sent")]
     );
     assert_eq!(
         lines(&w, Kind::Incident, incident).await?,
