@@ -17,7 +17,9 @@ mod dashboard_routes;
 #[cfg(unix)]
 mod failing_listener;
 mod fresh_mysql;
+mod late_server;
 mod login_role;
+mod mail_server;
 mod silent_relay;
 mod tls_database;
 pub mod tool_schemas;
@@ -28,7 +30,9 @@ pub use dashboard_routes::DashboardRoutes;
 #[cfg(unix)]
 pub use failing_listener::FailingListener;
 pub use fresh_mysql::{FreshMySql, MySqlLogin};
+pub use late_server::LateServer;
 pub use login_role::TestPgRole;
+pub use mail_server::TestMailServer;
 pub use silent_relay::SilentRelay;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
