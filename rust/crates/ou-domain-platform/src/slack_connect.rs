@@ -38,6 +38,7 @@ use ou_notifications::installation_brand;
 use ou_notifications::slack::SlackClient;
 use ou_notifications::slack_home::{refresh_after_connect, SlackHomeRefreshContext};
 use ou_notifications::slack_reaction_notes::SlackReactionNotes;
+use ou_notifications::voice_sms::provider_error_text;
 use ou_notifications::workspace_app_health::{is_slack_client_error, SlackExchangeOutcome};
 use ou_notifications::workspace_app_outcomes;
 use ou_notifications::workspace_user_groups::organization::{self, OrganizationWorkspace};
@@ -48,8 +49,9 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::connect_callback::{
-    answer_refusal, authorization_answer, caller_ids, could_not_finish, refused, save_person_link,
-    started_by_is_member, started_by_may_manage, Refusal,
+    answer_refusal, authorization_answer, caller_ids, could_not_finish, error_answer,
+    provider_refusal, refused, save_person_link, secrets_of, started_by_is_member,
+    started_by_may_manage, unusable_link, Refusal,
 };
 use crate::dashboards_integrations::{
     dashboard_pg_service, decrypt_platform_secret, json_error_response, pinned_json_call,
@@ -645,10 +647,12 @@ async fn token_request(
     .await
     .map_err(|err| could_not_finish(format!("Slack did not answer {method}: {err}")))?;
     if !status.is_success() {
-        return Err(could_not_finish(format!(
-            "Slack answered the token request with HTTP {}.",
-            status.as_u16()
-        )));
+        let error = answer.get("error").and_then(Value::as_str);
+        return Err(error_answer(
+            "Slack answered the token request",
+            status,
+            provider_error_text(error, None, &secrets_of(form)),
+        ));
     }
     if answer.get("ok") != Some(&Value::Bool(true)) {
         let error = answer
@@ -883,8 +887,8 @@ fn record_ids(record: &WorkspaceOAuthStateRecord) -> Result<(Uuid, Uuid), Refusa
 
 /// The code Slack sent back, once neither the person nor Slack said no.
 fn code_of(query: &HashMap<String, String>) -> Result<&str, Refusal> {
-    if let Some(error) = oauth_state::provider_error_from_query(query) {
-        return Err(refused(error, "Slack answered with an error."));
+    if let Some(refusal) = provider_refusal(query) {
+        return Err(refusal);
     }
     query
         .get("code")
@@ -920,12 +924,7 @@ pub(crate) async fn install_callback(
     )
     .await
     else {
-        return oauth_state::redirect_with_error(
-            &state.config,
-            provider,
-            None,
-            ConnectCallbackError::LinkInvalid,
-        );
+        return answer_refusal(state, provider, None, &unusable_link());
     };
     // Whoever started the install may still connect the project.
     let finished =
@@ -933,7 +932,7 @@ pub(crate) async fn install_callback(
             Ok(()) => finish_install(state, query, &record).await,
             Err(refusal) => Err(refusal),
         };
-    finished.unwrap_or_else(|refusal| answer_refusal(state, provider, &record, &refusal))
+    finished.unwrap_or_else(|refusal| answer_refusal(state, provider, Some(&record), &refusal))
 }
 
 async fn finish_install(
@@ -1032,19 +1031,14 @@ pub(crate) async fn sign_in_callback(
     )
     .await
     else {
-        return oauth_state::redirect_with_error(
-            &state.config,
-            provider,
-            None,
-            ConnectCallbackError::LinkInvalid,
-        );
+        return answer_refusal(state, provider, None, &unusable_link());
     };
     // Whoever started the sign-in is still a member of the project.
     let finished = match started_by_is_member(state, &record).await {
         Ok(()) => finish_sign_in(state, query, &record).await,
         Err(refusal) => Err(refusal),
     };
-    finished.unwrap_or_else(|refusal| answer_refusal(state, provider, &record, &refusal))
+    finished.unwrap_or_else(|refusal| answer_refusal(state, provider, Some(&record), &refusal))
 }
 
 async fn finish_sign_in(
