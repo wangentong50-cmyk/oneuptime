@@ -325,6 +325,9 @@ fn next_check_of(
     }
 }
 
+/// How often the probe tells OneUptime that it is alive.
+pub const ALIVE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Interval between SNMPv3 trap receiver user syncs (`SyncSnmpTrapReceiver.ts`: 30 seconds).
 const DEFAULT_SNMP_TRAP_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -440,7 +443,7 @@ impl ProbeDaemon {
             snmp_trap_receiver,
             closed_ports: ClosedPorts::default(),
             poll_interval: Duration::from_secs(5),
-            alive_interval: Duration::from_secs(60),
+            alive_interval: ALIVE_INTERVAL,
             snmp_trap_sync_interval: DEFAULT_SNMP_TRAP_SYNC_INTERVAL,
             auxiliary_fast_interval: Duration::from_secs(10),
             auxiliary_minute_interval: Duration::from_secs(60),
