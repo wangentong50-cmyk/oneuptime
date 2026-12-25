@@ -36,7 +36,7 @@ use ou_domain_incidents::escalation::TriggeredRecordKind;
 use ou_domain_incidents::hooks::{
     register_model_hooks, IncidentsHookDeps, USER_OVERRIDE_TEAM_NO_TEAM_REFUSAL,
 };
-use ou_domain_incidents::paging_feed::PagingFeedDeps;
+use ou_domain_incidents::paging_feed::{PagingFeed, PagingFeedDeps};
 use ou_domain_incidents::pg::{PgIncidentsStore, PgOnCallStore};
 use ou_domain_incidents::record_on_call::{
     on_record_state_changed, reevaluate_waiting_runs_on_record_change_with_feed,
@@ -45,7 +45,7 @@ use ou_domain_incidents::record_on_call::{
 use ou_domain_incidents::register_executors;
 use ou_domain_incidents::setup_health::SetupHealthSettings;
 use ou_domain_incidents::state::{
-    IncidentsDomainState, IncidentsSharedParts, IncidentsStore, ManualClock, OnCallStore,
+    IncidentsDomainState, IncidentsSharedParts, IncidentsStore, ManualClock,
     ReferenceAiDraftProvider, ReferenceTranscriptProvider, UndeliveredNotificationDispatcher,
 };
 use ou_model_hooks::{
@@ -55,9 +55,10 @@ use ou_workers::catalog::{find_job_spec, DomainExecutorRegistry};
 use ou_workers::cron::WorkerJobContext;
 use ou_workers::execution::JobDeadline;
 use ou_workers::executors::support::ExecutorDeps;
+use ou_workers::notices_on_their_way;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -75,15 +76,16 @@ fn build_state_with_pg(
     settings: SetupHealthSettings,
 ) -> Arc<IncidentsDomainState> {
     let incidents_store: Arc<dyn IncidentsStore> = Arc::new(PgIncidentsStore::new(pool.clone()));
-    let oncall_store: Arc<dyn OnCallStore> = Arc::new(PgOnCallStore::new(
-        pool.clone(),
-        ENC_SECRET.to_string(),
-        None,
-    ));
+    let mut oncall_store = PgOnCallStore::new(pool.clone(), ENC_SECRET, None);
+    if let Some(service) = &service {
+        let dashboard = DashboardUrl::new(true, "oneuptime.test");
+        let feed = PagingFeed::new(pool.clone(), Arc::clone(service), dashboard);
+        oncall_store = oncall_store.with_paging_feed(feed);
+    }
     let state = IncidentsDomainState::new(
         resolver,
         incidents_store,
-        oncall_store,
+        Arc::new(oncall_store),
         Arc::new(ReferenceAiDraftProvider),
         Arc::new(ReferenceTranscriptProvider::default()),
         Arc::new(UndeliveredNotificationDispatcher),
@@ -408,8 +410,8 @@ async fn setup_health_full_senders_domains_certs_workspaces_telemetry_and_fleet_
     .bind(format!("smtp-{}", smtp_id.simple()))
     .bind(json!({
         "email": {
-            "failingSince": "2026-01-02",
-            "lastFailedAt": "Mon, 02 Jan 2026 03:04:05 GMT",
+            "failingSince": "2026-01-02T03:04:05.000Z",
+            "lastFailedAt": "2026-01-02T03:04:05.000Z",
             "lastFailure": "535 Authentication failed",
             "errorCode": "EAUTH"
         }
@@ -840,6 +842,26 @@ async fn setup_health_full_senders_domains_certs_workspaces_telemetry_and_fleet_
         !findings.is_empty(),
         "expected multiple setup-health findings across senders/domains/workspaces/fleet"
     );
+    // Each sender of the project's own that fails, and what it does not send.
+    let senders = findings.iter().filter_map(|finding| {
+        let check = finding["check"].as_str()?;
+        let is_a_sender =
+            check == "project_twilio_config_failing" || check == "project_smtp_config_failing";
+        is_a_sender.then_some((
+            finding["values"]["config"].as_str()?,
+            finding["reason"].as_str()?,
+        ))
+    });
+    assert_eq!(
+        senders.collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([
+            ("Project Mailer", ""),
+            ("Twilio Both", "sms_and_calls"),
+            ("Twilio Call Only Part", "calls"),
+            ("Twilio Calls", "calls"),
+            ("Twilio SMS", "sms"),
+        ])
+    );
 
     // Hit /setup-health/summary & /setup-health/record (valid + invalid kind + invalid uuid)
     let (sum_status, sum_body) = http_call(
@@ -1228,7 +1250,6 @@ async fn record_on_call_rules_criteria_legacy_observers_holds_state_change_and_r
         pool: &pool,
         service: &svc,
         dashboard_url: &dash_url,
-        run_messages: None,
         workspace_messaging: None,
         cache: None,
     };
@@ -1265,6 +1286,7 @@ async fn record_on_call_rules_criteria_legacy_observers_holds_state_change_and_r
         .is_some_and(|s| s.contains("Legacy Match")));
 
     // Exercise on_record_state_changed: Acknowledged -> Reopened (Open) -> Resolved
+    let told = ou_db_pg::testing::ToldWorkflows::install(&pool);
     on_record_state_changed(
         &pool,
         Some(feed_deps),
@@ -1274,6 +1296,7 @@ async fn record_on_call_rules_criteria_legacy_observers_holds_state_change_and_r
             record_id: inc_id,
             state_id: inc_ack,
             previous_state_id: Some(inc_open),
+            changed_by_user_id: None,
         },
         now,
     )
@@ -1296,6 +1319,7 @@ async fn record_on_call_rules_criteria_legacy_observers_holds_state_change_and_r
             record_id: inc_id,
             state_id: inc_open,
             previous_state_id: Some(inc_ack),
+            changed_by_user_id: None,
         },
         now + Duration::minutes(1),
     )
@@ -1318,10 +1342,20 @@ async fn record_on_call_rules_criteria_legacy_observers_holds_state_change_and_r
             record_id: inc_id,
             state_id: inc_res,
             previous_state_id: Some(inc_open),
+            changed_by_user_id: None,
         },
         now + Duration::minutes(2),
     )
     .await?;
+    // The workflows that wait for a run hear that it ended, but not of one that only waited.
+    let told = told.updated("OnCallDutyPolicyExecutionLog");
+    let has_ended = |run: Uuid| {
+        (told.iter()).any(|(id, columns)| {
+            *id == run.to_string() && columns["status"] == "Execution Completed"
+        })
+    };
+    assert!(has_ended(released[0]), "{told:?}");
+    assert!(!has_ended(waiting_hours_log), "{told:?}");
 
     // Also exercise Alert, IncidentEpisode, AlertEpisode scheduling paths (and TestPage no-op)
     let alert_id = Uuid::new_v4();
@@ -1897,6 +1931,7 @@ async fn domain_jobs_auto_resolve_inactive_sla_maintenance_and_registry_pg() -> 
             let spec = find_job_spec(name, false).ok_or_else(|| format!("missing job {name}"))?;
             let ctx = WorkerJobContext::new(name, spec.queue, json!({}), JobDeadline::none());
             let res = reg.resolve(spec).execute(spec, &ctx).await?;
+            notices_on_their_way::finish().await;
             Ok::<u64, Box<dyn std::error::Error + Send + Sync>>(res.records_processed)
         }
     };

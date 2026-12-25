@@ -21,6 +21,7 @@ mod any_record;
 pub use any_record::{any_record, store_record};
 
 use std::collections::HashSet;
+use std::future::pending;
 use std::sync::{Arc, OnceLock};
 
 use crate::service::RecordingWorkflowEmitter;
@@ -35,14 +36,29 @@ use crate::{
     MigrationOptions, PgError, PgService, PgServiceConfig, SqlMigration, SqlxPgExecutor,
 };
 use async_trait::async_trait;
+use ou_runtime::job_places::WaitsOutside;
 use ou_testkit::{
     execute_admin, quote_pg_ident, service_url, unique_name, TestPgDatabase, TestkitError,
     PG_URL_VAR,
 };
+use ou_tls::testing::TestError;
 use parking_lot::Mutex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection, PgPool};
+
+/// What comes of connecting with `options` to a server of `ou_tls::testing::postgres_over_tls`:
+/// its `NO_USER_IS_LET_IN`, or why TLS failed.
+pub async fn outcome_over_tls(options: &PgConnectOptions) -> Result<String, TestError> {
+    let connected = PgConnection::connect_with(options).await;
+    let error = connected.err().ok_or("a user was let in")?;
+    match (crate::tls::tls_error(&error), &error) {
+        (Some(reason), _) => Ok(reason.to_string()),
+        (None, sqlx::Error::Database(refusal)) => Ok(refusal.message().to_string()),
+        (None, _) => Err(error.into()),
+    }
+}
 
 /// Why a fixture could not be set up.
 #[derive(Debug, thiserror::Error)]
@@ -127,15 +143,18 @@ impl ToldWorkflows {
     }
 }
 
-/// A project's workspaces that post nowhere: what a test's records asked to have posted, and
-/// the accounts its people connected.
+/// A project's workspaces that post nowhere: what a test's records asked to have posted, whose
+/// topics they asked for again, and the accounts its people connected.
 #[derive(Debug, Default)]
 pub struct RecordedChannels {
+    /// Whether they take each message and never answer.
+    is_silent: bool,
     /// The workspaces the project is connected to.
     connected: Vec<WorkspaceType>,
     /// Each account somebody connected: their user id, the workspace, the account.
     accounts: Vec<(String, WorkspaceType, WorkspaceAccount)>,
     posted: Mutex<Vec<WorkspaceMessage>>,
+    topics: Mutex<Vec<WorkspaceRecord>>,
 }
 
 impl RecordedChannels {
@@ -145,9 +164,24 @@ impl RecordedChannels {
         accounts: Vec<(String, WorkspaceType, WorkspaceAccount)>,
     ) -> Self {
         Self {
+            is_silent: false,
             connected,
             accounts,
             posted: Mutex::default(),
+            topics: Mutex::default(),
+        }
+    }
+
+    /// The same, whose workspaces take each message and never answer.
+    #[must_use]
+    pub fn that_never_answer(mut self) -> Self {
+        self.is_silent = true;
+        self
+    }
+
+    async fn answer(&self) {
+        if self.is_silent {
+            pending::<()>().outside().await;
         }
     }
 
@@ -159,6 +193,11 @@ impl RecordedChannels {
     /// What was posted since the last look, in order.
     pub fn take(&self) -> Vec<WorkspaceMessage> {
         std::mem::take(&mut *self.posted.lock())
+    }
+
+    /// The records whose channels were asked for a new topic since the last look, in order.
+    pub fn take_topics(&self) -> Vec<WorkspaceRecord> {
+        std::mem::take(&mut *self.topics.lock())
     }
 }
 
@@ -182,6 +221,7 @@ impl WorkspaceMessaging for RecordedChannels {
 
     async fn post_message(&self, message: &WorkspaceMessage) -> Vec<WorkspacePostedMessage> {
         self.posted.lock().push(message.clone());
+        self.answer().await;
         Vec::new()
     }
 
@@ -189,6 +229,7 @@ impl WorkspaceMessaging for RecordedChannels {
         self.posted
             .lock()
             .extend(messages.messages.iter().map(|one| one.message.clone()));
+        self.answer().await;
     }
 
     async fn open_record_channels(
@@ -226,11 +267,11 @@ impl WorkspaceMessaging for RecordedChannels {
 
     async fn archive_record_channels(&self, _record: &WorkspaceRecord, _markdown: &str) {}
 
-    async fn refresh_channel_topic(&self, _record: &WorkspaceRecord) {}
+    async fn refresh_channel_topic(&self, record: &WorkspaceRecord) {
+        self.topics.lock().push(record.clone());
+    }
 
     async fn refresh_announcement_card(&self, _record: &WorkspaceRecord) {}
-
-    fn refresh_on_call_policy_run_message(&self, _execution_log_id: &str) {}
 
     async fn post_playbook_approval(&self, _approval: &PlaybookApproval) -> usize {
         0

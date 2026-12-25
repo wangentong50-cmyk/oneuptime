@@ -61,6 +61,7 @@ Le conteneur autonome **SIP Voice Gateway** (`rust/crates/ou-sip-gateway`) trans
 
 - **Signalisation :** SIP RFC 3261 sur UDP, TCP ou TLS avec authentification Digest MD5 RFC 2617 et SHA-256 RFC 7616.
 - **Média :** flux RTP RFC 3550 8 kHz G.711 PCMU (`PT 0`) et PCMA (`PT 8`).
+- **Durée de sonnerie :** le téléphone de la personne alertée sonne pendant 30 secondes. Si personne ne décroche pendant ce temps, la passerelle arrête la sonnerie et signale à OneUptime que personne n'a répondu.
 - **DTMF interactif :** capture à la fois les paquets `telephone-event` RFC 4733 et les tonalités audio intrabande via l'algorithme de Goertzel avec interruption immédiate de la lecture (`1` Prendre en compte, `2` Escalader, `3` Résoudre).
 - **Synthèse vocale hors ligne :** utilise les modèles de voix neuronales Piper ONNX locaux montés dans `/voices` lorsqu'ils sont présents, avec bascule automatique sur la synthèse multilingue intégrée eSpeak-NG.
 - **Authentification :** toutes les requêtes `/call`, `/test`, liens d'action et webhooks de statut d'appel sont signées par HMAC-SHA256 (`X-OneUptime-Signature`).
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > Chaque appel utilise deux ports de la plage audio : la plage par défaut (10000 à 10200) suffit donc pour 101 appels simultanés. Quand davantage de personnes sont appelées en même temps, l'appel suivant attend un port pendant une minute au plus. Ensuite, il utilise n'importe quel autre port libre, et un pare-feu qui ne laisse passer que la plage peut rendre l'appel muet. Pour élargir la plage, définissez `sipVoiceGateway.rtp.portMin` et `sipVoiceGateway.rtp.portMax`, ou `SIP_RTP_PORT_MIN` et `SIP_RTP_PORT_MAX` dans `config.env`.
 
+> [!IMPORTANT]
+> Seul votre PBX doit pouvoir joindre les ports audio (10000 à 10200). Dans votre pare-feu, ne les ouvrez que pour son adresse, et pour celles de vos téléphones si le PBX leur fait envoyer le son directement (direct media). La passerelle n'accepte le son et les touches que depuis l'adresse que le PBX indique pour un appel. Derrière une traduction d'adresses (NAT), elle apprend l'adresse réelle une seule fois, au début de l'appel. Quand elle rejette autre chose, son journal le dit, une fois par appel. Si votre PBX sait chiffrer le son, définissez `SIP_SRTP_MODE=required` dans `config.env`, ou `sipVoiceGateway.sip.srtpMode: required`.
+
 ### Installer des voix neuronales Piper hors ligne
 
 L'image de conteneur embarque à la fois le binaire de synthèse vocale neuronale **Piper ONNX** (`piper`) et **eSpeak-NG** sans aucun téléchargement à l'exécution, de sorte que les appels vocaux fonctionnent immédiatement hors ligne. Pour passer d'eSpeak-NG à des voix neuronales multilingues naturelles (par exemple français `fr_FR`, allemand `de_DE` ou anglais `en_US`), déposez des paires de fichiers `.onnx` et `.onnx.json` dans `/voices` :
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 Avec Docker Compose, définissez `SIP_REGISTER_ENABLED=true`, `SIP_REGISTER_EXPIRES=300` ainsi qu'en option `SIP_AUTH_USERNAME` et `SIP_PUBLIC_HOST` dans `config.env`. L'état d'enregistrement en direct (`disabled`, `registering`, `registered`, `failed`), l'expiration et l'état dégradé sont exposés sur `GET /healthz` et `POST /test`, et la passerelle envoie un désenregistrement propre `Expires: 0` à l'arrêt.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### Médias vocaux chiffrés (SDES-SRTP)
 

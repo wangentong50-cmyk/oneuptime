@@ -1,41 +1,69 @@
 use super::*;
+use crate::another_try::{AnotherTry, NotSent};
+use crate::no_answer::not_reached;
 use crate::smtp_egress::SystemResolver;
+use crate::tries::{asked_wait, Failure, NotDone, Tries, WayOut};
 use crate::webhook_target::{
     allowed_webhook_target, MATRIX_HOMESERVER_ADDRESS, MATTERMOST_SERVER_ADDRESS,
 };
 use ou_http_kit::{read_answer, PinnedRequestError};
 use ou_runtime::job_places::WaitsOutside;
+use reqwest::StatusCode;
 
 /// How much of an answer of a project's own chat server is read, in MB.
 const MAX_ANSWER_MB: usize = 8;
 
-/// What a project's own Mattermost or Matrix server answered: its JSON, or null where the answer
-/// is none.
-///
-/// # Errors
-///
-/// That the answer was too much to read, in words for whoever asked for it.
-async fn chat_server_answer(
-    workspace_type: WorkspaceType,
-    response: reqwest::Response,
-) -> Result<Value, String> {
-    let server = workspace_display_name(workspace_type);
-    let read = read_answer(response, MAX_ANSWER_MB * 1024 * 1024);
-    match read.outside().await {
-        Ok(body) => Ok(serde_json::from_slice(&body).unwrap_or_default()),
-        Err(PinnedRequestError::TooLarge { .. }) => Err(format!(
-            "{server}'s answer was larger than {MAX_ANSWER_MB}\u{a0}MB, so it was not read."
-        )),
-        Err(PinnedRequestError::TooManyValues { megabytes, .. }) => Err(format!(
-            "The values of {server}'s answer take more than {megabytes}\u{a0}MB of memory, so it was not read."
-        )),
-        Err(_) => Ok(Value::Null),
+/// The ends of the addresses where a second request changes nothing more: whoever is in a channel
+/// is not added to it again, and two people have one direct message channel.
+const ENDS_THE_SAME_TWICE: [&str; 4] = ["/members", "/channels/direct", "/invite", "/leave"];
+
+/// When a call of a project's own chat server is made again. A message to a Matrix room goes out
+/// under an id of its own, with a PUT: the room has it once however often it is sent.
+fn tries_of(method: &Method, path: &str) -> Tries {
+    let ends_the_same =
+        *method != Method::POST || ENDS_THE_SAME_TWICE.iter().any(|end| path.ends_with(end));
+    if ends_the_same {
+        WayOut::OwnChatRequest.tries()
+    } else {
+        WayOut::OwnChatPost.tries()
     }
 }
 
-/// Executes one Mattermost or Matrix API call after validating `server_url + path` and
-/// `resolved_ips` against `ssrf_policy`, pinning DNS resolution to `resolved_ips` and
-/// disabling HTTP redirects.
+/// What a project's own Mattermost or Matrix server answered: its JSON, or null where the answer
+/// is none. One that broke off is none either, unless it is what was asked for (`is_read`): a
+/// message whose status says that it was taken was sent.
+///
+/// # Errors
+///
+/// That the answer was too much to read, or broke off, in words for whoever asked for it.
+async fn chat_server_answer(
+    workspace_type: WorkspaceType,
+    is_read: bool,
+    response: reqwest::Response,
+) -> Result<Value, NotDone<ServerError>> {
+    let server = workspace_display_name(workspace_type);
+    let is_missed = is_read && response.status().is_success();
+    let read = read_answer(response, MAX_ANSWER_MB * 1024 * 1024);
+    let (failure, message) = match read.outside().await {
+        Ok(body) => return Ok(serde_json::from_slice(&body).unwrap_or_default()),
+        Err(PinnedRequestError::TooLarge { .. }) => (None, format!(
+            "{server}'s answer was larger than {MAX_ANSWER_MB}\u{a0}MB, so it was not read."
+        )),
+        Err(PinnedRequestError::TooManyValues { megabytes, .. }) => (None, format!(
+            "The values of {server}'s answer take more than {megabytes}\u{a0}MB of memory, so it was not read."
+        )),
+        Err(_) if is_missed => (
+            Some(Failure::Unanswered),
+            format!("The {server} server's answer broke off."),
+        ),
+        Err(_) => return Ok(Value::Null),
+    };
+    Err(NotDone::after(failure, ServerError::unanswered(message)))
+}
+
+/// One call of the API of a project's Mattermost or Matrix server: `server_url + path` and
+/// `resolved_ips` are validated against `ssrf_policy`, it goes to `resolved_ips` alone, and no
+/// redirect is followed.
 pub(super) struct PinnedServerCall<'a> {
     pub(super) workspace_type: WorkspaceType,
     pub(super) method: Method,
@@ -46,28 +74,25 @@ pub(super) struct PinnedServerCall<'a> {
     pub(super) resolved_ips: Vec<IpAddr>,
 }
 
+/// The call, made once.
 pub(super) async fn call_pinned_server(
     ssrf_policy: &SsrfPolicy,
-    call: PinnedServerCall<'_>,
-) -> Result<Value, ServerError> {
+    call: &PinnedServerCall<'_>,
+) -> Result<Value, NotDone<ServerError>> {
     let PinnedServerCall {
         workspace_type,
-        method,
+        ref method,
         server_url,
         path,
         token,
         body,
-        resolved_ips,
-    } = call;
+        ref resolved_ips,
+    } = *call;
     let base = server_url.trim_end_matches('/');
     let full_url = format!("{base}{path}");
-    let refused = |message: String| ServerError {
-        status: None,
-        code: String::new(),
-        message,
-    };
+    let refused = |message: String| NotDone::for_good(ServerError::unanswered(message));
     let validated = ssrf_policy
-        .validate_url_and_ips(&full_url, &resolved_ips)
+        .validate_url_and_ips(&full_url, resolved_ips)
         .map_err(|err| refused(err.to_string()))?;
     if matches!(validated.host(), Some(Host::Domain(_))) && resolved_ips.is_empty() {
         return Err(refused(
@@ -78,24 +103,46 @@ pub(super) async fn call_pinned_server(
     let builder = trusting_process_roots(Client::builder())
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(30));
-    let client = pinned_client(builder, &validated, resolved_ips)
+    let client = pinned_client(builder, &validated, resolved_ips.clone())
         .build()
         .map_err(|err| refused(format!("Failed to build HTTP client: {err}")))?;
-    let mut request = client.request(method, validated).bearer_auth(token);
+    let mut request = client.request(method.clone(), validated).bearer_auth(token);
     if let Some(body) = body {
         request = request.json(body);
     }
     let response = request.send().outside().await.map_err(|err| {
-        refused(format!(
-            "The {} server did not answer: {}",
-            workspace_display_name(workspace_type),
-            err.without_url()
-        ))
+        let failure = Failure::of_error(&err);
+        let name = workspace_display_name(workspace_type);
+        let message = not_reached(&format!("The {name} server"), err);
+        NotDone::after(failure, ServerError::unanswered(message))
     })?;
     let status = response.status();
-    let answer = chat_server_answer(workspace_type, response)
-        .await
-        .map_err(refused)?;
+    let asked = asked_wait(response.headers());
+    let answer = chat_server_answer(workspace_type, *method == Method::GET, response).await?;
+    let asked = asked.or_else(|| {
+        // An older Matrix server says it in the body alone.
+        let milliseconds = answer.get("retry_after_ms")?.as_u64()?;
+        Some(Duration::from_millis(milliseconds))
+    });
+    answer_or_refusal(workspace_type, status, answer, token).map_err(|error| NotDone {
+        error,
+        failure: Failure::of_status(status.as_u16()),
+        asked_wait: asked,
+    })
+}
+
+/// What a Mattermost or Matrix server answered with `status`, or its refusal in words for whoever
+/// asked it: without the bot's `token`, whatever the server says back.
+///
+/// # Errors
+///
+/// That refusal, for every status but a 2xx.
+pub fn answer_or_refusal(
+    workspace_type: WorkspaceType,
+    status: StatusCode,
+    answer: Value,
+    token: &str,
+) -> Result<Value, ServerError> {
     if status.is_success() {
         return Ok(answer);
     }
@@ -104,7 +151,6 @@ pub(super) async fn call_pinned_server(
             .get(key)
             .and_then(Value::as_str)
             .unwrap_or_default()
-            // The token is never said back, whatever the server echoes.
             .replace(token, "[REDACTED]")
     };
     let status = status.as_u16();
@@ -143,39 +189,74 @@ impl std::fmt::Debug for CheckedMattermostServer {
 }
 
 impl CheckedMattermostServer {
-    /// One call to the server's API as the project's bot.
+    /// One call to the server's API as the project's bot, made again while the server is away.
     ///
     /// # Errors
     ///
-    /// Why it failed, worded as for a post in a channel.
+    /// Why it failed, worded as for a post in a channel, and whether it may work another time.
     pub async fn call(
         &self,
         policy: &SsrfPolicy,
         method: Method,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<Value, String> {
-        call_pinned_server(
-            policy,
-            PinnedServerCall {
-                workspace_type: WorkspaceType::Mattermost,
+    ) -> Result<Value, NotSent> {
+        let call = PinnedServerCall {
+            workspace_type: WorkspaceType::Mattermost,
+            method,
+            server_url: &self.url,
+            path,
+            token: &self.token,
+            body,
+            resolved_ips: self.addresses.clone(),
+        };
+        tries_of(&call.method, path)
+            .run(|| call_pinned_server(policy, &call))
+            .await
+            .map_err(|not_done| NotSent {
+                another_try: match (not_done.failure, not_done.error.status) {
+                    (Some(failure), _) => AnotherTry::after(failure),
+                    (None, Some(_)) => AnotherTry::Never,
+                    // An answer that was not read.
+                    (None, None) => AnotherTry::Seldom,
+                },
+                why: not_done.error.message,
+            })
+    }
+}
+
+/// The bot of a project's connection on its Mattermost server.
+pub(super) struct BotOfConnection<'a> {
+    pub(super) posts: &'a WorkspaceBotPosts,
+    pub(super) server: &'a MattermostServer,
+}
+
+#[async_trait]
+impl MattermostBot for BotOfConnection<'_> {
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ServerError> {
+        self.posts
+            .call_server(
+                WorkspaceType::Mattermost,
                 method,
-                server_url: &self.url,
+                &self.server.url,
                 path,
-                token: &self.token,
+                &self.server.token,
                 body,
-                resolved_ips: self.addresses.clone(),
-            },
-        )
-        .await
-        .map_err(|refusal| refusal.message)
+            )
+            .await
     }
 }
 
 impl WorkspaceBotPosts {
     // ----------------------------------------------------------- Mattermost
 
-    /// One call to a project's Mattermost or Matrix server, with full DNS-pinned SSRF enforcement.
+    /// One call to a project's Mattermost or Matrix server, with full DNS-pinned SSRF enforcement,
+    /// made again while the server is away ([`tries_of`]).
     pub(crate) async fn call_server(
         &self,
         workspace_type: WorkspaceType,
@@ -185,13 +266,37 @@ impl WorkspaceBotPosts {
         token: &str,
         body: Option<&Value>,
     ) -> Result<Value, ServerError> {
+        let ask = || self.ask_server(workspace_type, &method, server_url, path, token, body);
+        let answered = tries_of(&method, path).run(ask).await;
+        answered.map_err(|not_done| not_done.error)
+    }
+
+    /// The same for somebody who waits on a page for the answer: made once.
+    pub(crate) async fn call_server_once(
+        &self,
+        workspace_type: WorkspaceType,
+        method: Method,
+        server_url: &str,
+        path: &str,
+        token: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ServerError> {
+        let answered = self.ask_server(workspace_type, &method, server_url, path, token, body);
+        answered.await.map_err(|not_done| not_done.error)
+    }
+
+    /// The call, made once, to the addresses that the server has now.
+    async fn ask_server(
+        &self,
+        workspace_type: WorkspaceType,
+        method: &Method,
+        server_url: &str,
+        path: &str,
+        token: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, NotDone<ServerError>> {
         let base = server_url.trim_end_matches('/');
         let full_url = format!("{base}{path}");
-        let refused = |message: String| ServerError {
-            status: None,
-            code: String::new(),
-            message,
-        };
         let called = if workspace_type == WorkspaceType::Matrix {
             MATRIX_HOMESERVER_ADDRESS
         } else {
@@ -199,21 +304,21 @@ impl WorkspaceBotPosts {
         };
         let (_, resolved_ips) =
             allowed_webhook_target(&self.ssrf_policy, &SystemResolver, called, &full_url)
+                .outside()
                 .await
-                .map_err(refused)?;
-        call_pinned_server(
-            &self.ssrf_policy,
-            PinnedServerCall {
-                workspace_type,
-                method,
-                server_url,
-                path,
-                token,
-                body,
-                resolved_ips,
-            },
-        )
-        .await
+                .map_err(|refusal| {
+                    NotDone::from(refusal).map(|it| ServerError::unanswered(it.words))
+                })?;
+        let call = PinnedServerCall {
+            workspace_type,
+            method: method.clone(),
+            server_url,
+            path,
+            token,
+            body,
+            resolved_ips,
+        };
+        call_pinned_server(&self.ssrf_policy, &call).await
     }
 
     pub(super) async fn post_in_mattermost(
@@ -223,13 +328,14 @@ impl WorkspaceBotPosts {
         posts: &mut WorkspaceChannelPosts<'_>,
     ) -> Result<BotPostResponse, NotPosted> {
         let server = mattermost_server(auth)?;
+        let bot = BotOfConnection {
+            posts: self,
+            server: &server,
+        };
         let mut response = BotPostResponse::default();
         let mut channels: Vec<Channel> = Vec::new();
         for name in post.channel_names {
-            match self
-                .find_mattermost_channel(&server, name, post.team_id)
-                .await
-            {
+            match find_channel(&bot, name, post.team_id, server.team_id.as_deref()).await {
                 Ok(Some(channel)) => channels.push(channel),
                 // The rule's channel takes none of its posts (#13055), as Slack's (#12939).
                 Ok(None) => {
@@ -277,7 +383,7 @@ impl WorkspaceBotPosts {
             }
         }
         let signing_key = self.mattermost_signing_key().await;
-        let interactive_url = format!("{}/mattermost/interactive", self.interactive_api_base);
+        let interactive_url = self.mattermost_interactive_url();
         let mut posted_in: Vec<String> = Vec::new();
         for channel in channels {
             if !post.goes_to(&channel) || posted_in.contains(&channel.id) {
@@ -301,14 +407,10 @@ impl WorkspaceBotPosts {
             let mut attempt = posts.start_post();
             let thread = post.thread_in(&channel.id);
             let mut is_thread_gone = false;
-            let mut posted = self
-                .post_in_mattermost_channel(&server, &channel, &message, thread)
-                .await;
+            let mut posted = post_in_channel(&bot, &channel, &message, thread).await;
             if thread.is_some() && posted.as_ref().is_err_and(ServerError::is_thread_gone) {
                 is_thread_gone = true;
-                posted = self
-                    .post_in_mattermost_channel(&server, &channel, &message, None)
-                    .await;
+                posted = post_in_channel(&bot, &channel, &message, None).await;
             }
             match posted {
                 Ok(id) => {
@@ -325,253 +427,6 @@ impl WorkspaceBotPosts {
             }
         }
         Ok(response)
-    }
-
-    /// Posts in a Mattermost channel, joining it first when it is a public one the bot is not in
-    /// (`postInChannel`): the post.
-    pub(super) async fn post_in_mattermost_channel(
-        &self,
-        server: &MattermostServer,
-        channel: &Channel,
-        message: &Value,
-        thread: Option<&str>,
-    ) -> Result<String, ServerError> {
-        let mut post = message.clone();
-        post["channel_id"] = json!(channel.id);
-        if let Some(thread) = thread.filter(|thread| is_mattermost_id(thread)) {
-            post["root_id"] = json!(thread);
-        }
-        let send = || {
-            self.call_server(
-                WorkspaceType::Mattermost,
-                Method::POST,
-                &server.url,
-                "/api/v4/posts",
-                &server.token,
-                Some(&post),
-            )
-        };
-        let sent = match send().await {
-            Err(mut err) if err.status == Some(403) => {
-                if channel.membership_type.as_deref() != Some("O") {
-                    err.message = format!("OneUptime's bot is not a member of the private Mattermost channel {}. Add the bot to the channel in Mattermost, then try again.", channel.name);
-                    return Err(err);
-                }
-                self.join_mattermost_channel(server, &channel.id).await?;
-                send().await?
-            }
-            sent => sent?,
-        };
-        sent.get("id")
-            .and_then(Value::as_str)
-            .filter(|id| is_mattermost_id(id))
-            .map(str::to_string)
-            .ok_or_else(|| ServerError {
-                status: None,
-                code: String::new(),
-                message: "Mattermost answered with a post OneUptime could not read.".to_string(),
-            })
-    }
-
-    /// Adds the bot itself to a public Mattermost channel (`joinChannel`).
-    pub(super) async fn join_mattermost_channel(
-        &self,
-        server: &MattermostServer,
-        channel_id: &str,
-    ) -> Result<(), ServerError> {
-        let call = |method: Method, path: String, body: Option<Value>| async move {
-            self.call_server(
-                WorkspaceType::Mattermost,
-                method,
-                &server.url,
-                &path,
-                &server.token,
-                body.as_ref(),
-            )
-            .await
-        };
-        let bot = call(Method::GET, "/api/v4/users/me".to_string(), None).await?;
-        call(
-            Method::POST,
-            format!("/api/v4/channels/{}/members", encode(channel_id)),
-            Some(json!({ "user_id": bot.get("id").and_then(Value::as_str).unwrap_or_default() })),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    /// The teams the bot is a member of, by id (`getTeamsOfBot`).
-    pub(super) async fn mattermost_teams_of_bot(
-        &self,
-        server: &MattermostServer,
-    ) -> Result<Vec<String>, ServerError> {
-        let teams = self
-            .call_server(
-                WorkspaceType::Mattermost,
-                Method::GET,
-                &server.url,
-                "/api/v4/users/me/teams",
-                &server.token,
-                None,
-            )
-            .await?;
-        Ok(teams
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|team| team.get("id").and_then(Value::as_str))
-            .filter(|id| is_mattermost_id(id))
-            .map(str::to_string)
-            .collect())
-    }
-
-    /// A channel of one team by its handle, none when the bot can see none of that name.
-    pub(super) async fn mattermost_channel_by_handle(
-        &self,
-        server: &MattermostServer,
-        team_id: &str,
-        handle: &str,
-    ) -> Result<Option<Channel>, ServerError> {
-        match self
-            .call_server(
-                WorkspaceType::Mattermost,
-                Method::GET,
-                &server.url,
-                &format!("/api/v4/teams/{team_id}/channels/name/{handle}"),
-                &server.token,
-                None,
-            )
-            .await
-        {
-            Ok(channel) => Ok(mattermost_channel(&channel)),
-            Err(err) if matches!(err.status, Some(403 | 404)) => Ok(None),
-            Err(err) => Err(err),
-        }
-    }
-
-    /// The channel of a team shown by that name: its public ones, and the private ones the bot
-    /// is in (`listChannels`).
-    pub(super) async fn mattermost_channel_by_display_name(
-        &self,
-        server: &MattermostServer,
-        team_id: &str,
-        name: &str,
-    ) -> Result<Option<Channel>, ServerError> {
-        let is_named = |channel: &Value| {
-            let text = |key: &str| channel.get(key).and_then(Value::as_str).unwrap_or_default();
-            matches!(text("type"), "O" | "P")
-                && (text("name") == name || text("display_name").to_lowercase() == name)
-        };
-        let mut paths: Vec<String> = (0..MATTERMOST_MAX_CHANNEL_PAGES)
-            .map(|page| {
-                format!("/api/v4/teams/{team_id}/channels?page={page}&per_page={MATTERMOST_CHANNELS_PER_PAGE}")
-            })
-            .collect();
-        paths.push(format!("/api/v4/users/me/teams/{team_id}/channels"));
-        let mut is_listed = false;
-        for (at, path) in paths.iter().enumerate() {
-            // The listing ends at its first short page; the bot's own channels come last.
-            if is_listed && at + 1 < paths.len() {
-                continue;
-            }
-            let page = self
-                .call_server(
-                    WorkspaceType::Mattermost,
-                    Method::GET,
-                    &server.url,
-                    path,
-                    &server.token,
-                    None,
-                )
-                .await?;
-            let channels = page.as_array().map(Vec::as_slice).unwrap_or_default();
-            if let Some(found) = channels.iter().find(|channel| is_named(channel)) {
-                return Ok(mattermost_channel(found));
-            }
-            is_listed = is_listed || channels.len() < MATTERMOST_CHANNELS_PER_PAGE;
-        }
-        Ok(None)
-    }
-
-    /// A Mattermost channel by its handle, as in `~incidents`, or its display name, as in
-    /// "Incidents" (`findChannelByName`): in the team named and only there, else in the
-    /// connection's default team first, then in the bot's other ones.
-    pub(super) async fn find_mattermost_channel(
-        &self,
-        server: &MattermostServer,
-        channel_name: &str,
-        team_id: Option<&str>,
-    ) -> Result<Option<Channel>, ServerError> {
-        let typed = channel_name.trim();
-        let typed = typed.strip_prefix(['#', '~']).unwrap_or(typed);
-        if typed.is_empty() {
-            return Ok(None);
-        }
-        let handle = typed.to_lowercase();
-        let named = team_id.map(str::trim).filter(|id| is_mattermost_id(id));
-        let first = named
-            .map(str::to_string)
-            .or_else(|| server.team_id.clone().filter(|id| is_mattermost_id(id)));
-        let mut teams: Vec<String> = first.iter().cloned().collect();
-        if is_mattermost_channel_name(&handle) {
-            for team in &teams {
-                if let Some(channel) = self
-                    .mattermost_channel_by_handle(server, team, &handle)
-                    .await?
-                {
-                    return Ok(Some(channel));
-                }
-            }
-        }
-        if named.is_none() {
-            for team in self.mattermost_teams_of_bot(server).await? {
-                if teams.contains(&team) {
-                    continue;
-                }
-                if is_mattermost_channel_name(&handle) {
-                    if let Some(channel) = self
-                        .mattermost_channel_by_handle(server, &team, &handle)
-                        .await?
-                    {
-                        return Ok(Some(channel));
-                    }
-                }
-                teams.push(team);
-            }
-        }
-        // The first team refused the bot its channels: one it was taken out of. What Mattermost
-        // answered is kept with OneUptime's words for it, so the rule's channel is marked for it.
-        let mut first_refusal: Option<ServerError> = None;
-        for team in &teams {
-            match self
-                .mattermost_channel_by_display_name(server, team, &handle)
-                .await
-            {
-                Ok(Some(channel)) => return Ok(Some(channel)),
-                Ok(None) => {}
-                // A team the bot was taken out of refuses it its channels.
-                Err(err) if err.status == Some(403) && Some(team) == first.as_ref() => {
-                    let is_out = self
-                        .mattermost_teams_of_bot(server)
-                        .await
-                        .is_ok_and(|teams| !teams.contains(team));
-                    if !is_out {
-                        return Err(err);
-                    }
-                    first_refusal = Some(err);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if let Some(refusal) = first_refusal {
-            let message = if named.is_some() {
-                format!("OneUptime's bot is not a member of the Mattermost team chosen for the channel {typed}, so it cannot look for the channel there. Add the bot to that team in Mattermost, or choose another team, then try again.")
-            } else {
-                format!("OneUptime's bot is no longer a member of the project's default Mattermost team, so it cannot look for the channel {typed} there, and its other teams do not have it. Add the bot back to that team in Mattermost, then try again.")
-            };
-            return Err(ServerError { message, ..refusal });
-        }
-        Ok(None)
     }
 
     // --------------------------------------------------------------- Matrix
@@ -611,18 +466,21 @@ impl WorkspaceBotPosts {
             );
             let read = get(path);
             async move {
-                read.await.ok().and_then(|state| {
-                    state
+                match read.await {
+                    Ok(state) => Ok(state
                         .get("name")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|name| !name.is_empty())
-                        .map(str::to_string)
-                })
+                        .map(str::to_string)),
+                    // It has no name, or none that the bot may read.
+                    Err(error) if !error.passes() => Ok(None),
+                    Err(error) => Err(error),
+                }
             }
         };
         if target.starts_with('!') {
-            let shown = name_of(target.to_string()).await;
+            let shown = name_of(target.to_string()).await.ok().flatten();
             return Ok(Some(Channel::new(
                 target,
                 shown.as_deref().unwrap_or(target),
@@ -657,7 +515,7 @@ impl WorkspaceBotPosts {
             .flatten()
             .filter_map(Value::as_str)
         {
-            let shown = name_of(room_id.to_string()).await;
+            let shown = name_of(room_id.to_string()).await?;
             if room_id.to_lowercase() == wanted
                 || shown
                     .as_deref()

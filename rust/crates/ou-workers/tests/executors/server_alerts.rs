@@ -24,6 +24,7 @@ use ou_admin::health_catalogue::finding;
 use ou_admin::health_findings::CHECKS_MADE;
 use ou_admin::health_history::{record_check, HealthCheck};
 use ou_admin::status_health::InstallationHealthLevel;
+use ou_cache::LocalCacheBackend;
 use ou_config::setup::InstallKind;
 use ou_config::EnvSource;
 use ou_db_pg::enterprise_features::{CommunityEditionFeatures, EnterpriseFeatures};
@@ -856,6 +857,7 @@ async fn global_probes_and_background_work_are_read_from_the_server() -> TestRes
     let signals = read_subject_signals(
         &pool,
         None,
+        &LocalCacheBackend::new(10),
         None,
         &EnvSource::new(),
         &CommunityEditionFeatures,
@@ -896,6 +898,7 @@ async fn global_probes_and_background_work_are_read_from_the_server() -> TestRes
     let signals = read_subject_signals(
         &pool,
         None,
+        &LocalCacheBackend::new(10),
         None,
         &EnvSource::new(),
         &CommunityEditionFeatures,
@@ -943,6 +946,7 @@ async fn global_probes_and_background_work_are_read_from_the_server() -> TestRes
     let signals = read_subject_signals(
         &pool,
         None,
+        &LocalCacheBackend::new(10),
         None,
         &EnvSource::new(),
         &CommunityEditionFeatures,
@@ -1134,6 +1138,53 @@ async fn the_send_test_texts_emails_and_says_what_each_way_did() -> TestResult {
     );
     assert!(gateway.take().is_empty());
     assert!(mailbox.sent.lock().is_empty());
+    Ok(())
+}
+
+/// No alert to the server's admins is pushed while push is turned off for the whole server
+/// (#17958): nobody asks the push relay.
+#[tokio::test]
+async fn admins_are_not_told_by_push_while_push_is_turned_off() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (relay, base) = stand_in().await?;
+    relay.answer_with(|_| {
+        (
+            StatusCode::OK,
+            json!({ "data": [{ "status": "ok", "id": "ticket-1" }] }),
+        )
+    });
+    let url = format!("{base}/push/send");
+    let deps = server(&pool, &Arc::new(Mailbox::default())).with_env(EnvSource::from_pairs([
+        ("HOST", "status.example.com"),
+        ("PUSH_NOTIFICATION_RELAY_URL", url.as_str()),
+    ]));
+    server_email(&pool).await?;
+    let ada = create_master_admin(&pool, "ada@example.com").await?;
+    sqlx::query(
+        r#"WITH project AS (
+             INSERT INTO "Project" (version, name, slug) VALUES (1, 'Phones', 'phones')
+             RETURNING _id
+           )
+           INSERT INTO "UserPush" ("projectId", "userId", "deviceToken", "deviceType",
+               "deviceName", "isVerified", "version")
+           SELECT _id, $1, 'ExponentPushToken[ada]', 'ios', 'Phone', TRUE, 1 FROM project"#,
+    )
+    .bind(ada)
+    .execute(&pool)
+    .await?;
+    let senders = ServerSenders::new(&deps);
+    let mut told = Vec::new();
+    for is_off in [true, false] {
+        sqlx::query(r#"UPDATE "GlobalConfig" SET "disablePushNotifications" = $1"#)
+            .bind(is_off)
+            .execute(&pool)
+            .await?;
+        let took = senders
+            .push("ClickHouse is down", "It does not answer.", "/admin/health")
+            .await;
+        told.push((took, relay.take().len()));
+    }
+    assert_eq!(told, [(false, 0), (true, 1)]);
     Ok(())
 }
 
@@ -1374,6 +1425,7 @@ async fn a_failing_custom_channel_is_read_only_while_custom_channels_are_active(
             read_subject_signals(
                 &pool,
                 None,
+                &LocalCacheBackend::new(10),
                 None,
                 &EnvSource::new(),
                 features,
@@ -1426,6 +1478,7 @@ async fn global_runners_are_read_from_their_offline_marks() -> TestResult {
             read_subject_signals(
                 &pool,
                 None,
+                &LocalCacheBackend::new(10),
                 None,
                 &env,
                 &CommunityEditionFeatures,
@@ -1944,6 +1997,7 @@ async fn the_apps_are_read_whole_from_the_entries_their_code_writes() -> TestRes
             read_subject_signals(
                 &pool,
                 None,
+                &LocalCacheBackend::new(10),
                 None,
                 &env,
                 &CommunityEditionFeatures,
@@ -2013,6 +2067,7 @@ async fn the_apps_are_read_whole_from_the_entries_their_code_writes() -> TestRes
     let slack = read_subject_signals(
         &pool,
         None,
+        &LocalCacheBackend::new(10),
         None,
         &slack_env,
         &CommunityEditionFeatures,
@@ -2078,6 +2133,7 @@ async fn a_teams_app_entra_refuses_is_told_to_each_destination_and_back() -> Tes
             let teams = read_subject_signals(
                 &deps.pool,
                 None,
+                &LocalCacheBackend::new(10),
                 None,
                 &deps.env,
                 deps.enterprise_features.as_ref(),
@@ -2211,6 +2267,7 @@ async fn backups_that_fail_are_told_to_each_destination_and_back() -> TestResult
             let backups = read_subject_signals(
                 &deps.pool,
                 None,
+                &LocalCacheBackend::new(10),
                 None,
                 &deps.env,
                 deps.enterprise_features.as_ref(),

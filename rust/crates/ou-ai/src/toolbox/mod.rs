@@ -6,13 +6,13 @@
 mod action_tools;
 mod backends;
 mod ch_changes;
-mod ch_metrics_and_telemetry;
 mod clickhouse_analytics;
 mod clickhouse_tools;
 mod data_obs_and_rules;
-mod data_security_ai_fix;
-mod data_security_writes;
+mod data_security_reads;
+mod docs_tools;
 mod executor;
+mod find_dashboard_page;
 mod metadata;
 mod pg_ops_reads;
 mod pg_security_and_data_reads;
@@ -23,13 +23,6 @@ mod transceivers;
 
 pub(crate) use action_tools::ai_resource_type_table;
 pub use backends::*;
-pub use data_security_writes::{
-    install_data_security_proposal_backend, install_data_store_response_backend,
-    installed_data_security_proposal_backend, installed_data_store_response_backend,
-    ApproveDataSecurityProposalRequest, DataSecurityProposalBackend,
-    DataSecurityProposalDecisionResult, DataStoreResponseBackend, DataStoreResponseRequest,
-    DataStoreResponseResult, DismissDataSecurityProposalRequest, VALID_RESPONSE_ACTIONS,
-};
 pub use executor::*;
 pub use metadata::*;
 pub use rollback_and_code_writes::{

@@ -4,6 +4,7 @@ use chrono::DateTime;
 
 use super::super::*;
 use super::{at_each, EvalValue, Evaluation, PromEvalError};
+use crate::promql_check::promql_function;
 
 /// How many groups the pattern of `label_replace` may have: the memory it takes to match a value
 /// grows with them.
@@ -20,6 +21,11 @@ pub(super) struct Call<'c> {
 impl<'c> Call<'c> {
     fn refusal(self, why: &str) -> PromEvalError {
         PromEvalError::BadData(format!("{}() {why}", self.name))
+    }
+
+    /// The refusal of a function that there is not.
+    fn unknown(self) -> PromEvalError {
+        PromEvalError::BadData(format!("Unsupported PromQL function: {}", self.name))
     }
 
     /// The argument at `place`, refused where there is none.
@@ -167,6 +173,10 @@ fn absent(input: &[EvalSeries], labels: LabelMap, steps: &[i64]) -> EvalValue {
 impl Evaluation<'_> {
     pub(super) fn call(&mut self, call: Call<'_>) -> Result<EvalValue, PromEvalError> {
         let name = call.name.to_ascii_lowercase();
+        // The check of an imported query reads the same list.
+        if promql_function(&name).is_none() {
+            return Err(call.unknown());
+        }
         if let Some(function) = RangeFunction::of(&name) {
             return self.over_range(call, function);
         }
@@ -205,10 +215,7 @@ impl Evaluation<'_> {
             "sort_by_label_desc" => self.sort_by_label(call, true),
             "label_join" => self.label_join(call),
             "label_replace" => self.label_replace(call),
-            _ => Err(PromEvalError::BadData(format!(
-                "Unsupported PromQL function: {}",
-                call.name
-            ))),
+            _ => Err(call.unknown()),
         }
     }
 
@@ -291,8 +298,9 @@ impl Evaluation<'_> {
             return Err(call.refusal("requires 2 arguments (range, t)"));
         }
         let seconds = self.scalar(call, 1)?;
-        let mut series = self.over_windows(call, 0, |window, step, (_, end_ms)| {
-            let (slope, intercept) = linear_regression(window, end_ms)?;
+        // From the time of the step, whenever the window was.
+        let mut series = self.over_windows(call, 0, |window, step, _| {
+            let (slope, intercept) = linear_regression(window, step)?;
             Some(slope * scalar_at(&seconds, step) + intercept)
         })?;
         drop_names(&mut series);
@@ -435,12 +443,21 @@ impl Evaluation<'_> {
         }]))
     }
 
+    /// When the samples of a selector were taken. What is worked out of samples has the time of
+    /// the step.
     fn timestamp(&mut self, call: Call<'_>) -> Result<EvalValue, PromEvalError> {
         if call.args.len() != 1 {
             return Err(call.refusal("requires 1 instant-vector argument"));
         }
-        let series = self.vector(call, 0)?;
-        Ok(map_values(series, |sample| sample.ts_ms as f64 / 1000.0))
+        let seconds = |sample: &SamplePoint| sample.ts_ms as f64 / 1000.0;
+        Ok(match call.argument(0)? {
+            RichPromExpr::VectorSelector(selector) => {
+                let mut series = self.latest_samples(selector, call.steps, seconds)?;
+                drop_names(&mut series);
+                EvalValue::Vector(series)
+            }
+            _ => map_values(self.vector(call, 0)?, |sample| seconds(&sample)),
+        })
     }
 
     /// `part` of the time its argument is, or of each step.
@@ -534,22 +551,16 @@ impl Evaluation<'_> {
                 "label_replace() needs a destination label name".to_string(),
             ));
         }
-        let Some(regex) = compile_anchored_prom_regex(pattern) else {
-            return Err(PromEvalError::Execution(format!(
-                "invalid regular expression {pattern:?} in label_replace()"
-            )));
-        };
-        // The whole match counts as one.
-        if regex.captures_len() > MAX_GROUPS + 1 {
-            return Err(PromEvalError::Execution(format!(
-                "the regular expression in label_replace() has more than {MAX_GROUPS} groups"
-            )));
-        }
+        let compiled = GroupedPattern::of(pattern, MAX_GROUPS).map_err(|reason| {
+            PromEvalError::Execution(format!(
+                "invalid regular expression {pattern:?} in label_replace(): {reason}"
+            ))
+        })?;
         let mut series = self.vector(call, 0)?;
         for series in &mut series {
             let value = series.labels.get(source).map_or("", String::as_str);
             let replaced =
-                apply_simple_label_replace(value, &regex, replacement, &self.made_labels)?;
+                apply_simple_label_replace(value, &compiled, replacement, &self.made_labels)?;
             if let Some(replaced) = replaced {
                 write_label(&mut series.labels, label, replaced);
             }

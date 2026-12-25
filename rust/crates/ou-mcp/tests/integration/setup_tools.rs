@@ -81,7 +81,7 @@ async fn call(
         .ok_or_else(|| format!("the catalog has no {tool}"))?;
     let arguments: Map<String, Value> = arguments.as_object().cloned().unwrap_or_default();
     Ok(backend
-        .execute_tool_reporting_status(&catalog, descriptor, &arguments, ctx)
+        .execute_tool_reporting_status(descriptor, &arguments, ctx)
         .await)
 }
 
@@ -256,7 +256,7 @@ fn all_twelve_setup_tools_are_listed_with_who_is_told_read_only_and_none_not_off
                     d.access == McpToolAccess::Read
                         && d.annotations.read_only_hint
                         && !d.annotations.destructive_hint
-                        && d.annotations.idempotent_hint
+                        && !d.annotations.idempotent_hint
                 }),
                 "{tool}"
             );

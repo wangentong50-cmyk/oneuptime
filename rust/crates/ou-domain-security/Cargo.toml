@@ -14,21 +14,23 @@ ou-config.workspace = true
 ou-db-ch.workspace = true
 ou-db-pg.workspace = true
 ou-domain-platform = { version = "18.8.0", path = "../ou-domain-platform" }
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 ou-markdown.workspace = true
 ou-model-hooks = { version = "18.8.0", path = "../ou-model-hooks" }
 ou-notifications = { version = "18.8.0", path = "../ou-notifications" }
+ou-runtime.workspace = true
 ou-security.workspace = true
 ou-workers = { version = "18.8.0", path = "../ou-workers" }
 reqwest.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+# What starts Code's tasks, for the step that asks OneUptime AI to fix a case's code.
+ou-ai = { version = "18.8.0", path = "../ou-ai" }
 ou-base-api.workspace = true
 ou-cache.workspace = true
 # The test ClickHouse, for the steps that read threat intel and security events.

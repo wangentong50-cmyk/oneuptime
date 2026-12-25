@@ -1526,7 +1526,7 @@ async fn status_page_subscribers_wave4_rules_and_ack_milestone_pg() -> TestResul
     let project_str = project_id.to_string();
 
     sqlx::query(
-        r#"INSERT INTO "Project" ("_id", "version", "name", "slug") VALUES ($1, 1, 'SubCo', $2)"#,
+        r#"INSERT INTO "Project" ("_id", "version", "name", "slug", "enableSmsNotifications") VALUES ($1, 1, 'SubCo', $2, true)"#,
     )
     .bind(project_id)
     .bind(format!("sub-{}", project_id.simple()))
@@ -2512,7 +2512,7 @@ async fn audit_batch3_custom_role_sync_backup_api_key_cloud_and_wave4_guards() -
             row_obj(json!({
                 "projectId": pid,
                 "name": "TOTP Ok",
-                "secretType": "OneTimePassword",
+                "secretType": "TOTP",
                 "secretValue": "JBSWY3DPEHPK3PXP",
             })),
             &owner,
@@ -3689,7 +3689,8 @@ async fn audit_batch6_domains_monitors_subscribers_and_team_owned_rules() -> Tes
     let root = InteractionProps::root();
     let project_id = Uuid::new_v4();
     let pid = project_id.to_string();
-    seed(&pool, &pid, "Project", json!({ "_id": pid, "name": "B6B" })).await?;
+    let project = json!({ "_id": pid, "name": "B6B", "enableSmsNotifications": true });
+    seed(&pool, &pid, "Project", project).await?;
 
     // 1. Custom domains (lists_fields_domains.rs): unverified domain, cross-kind conflict, FormDomain subdomain immutable
     let unverified_dom = seed(
@@ -4350,12 +4351,12 @@ async fn audit_batch7_resource_defaults_slo_owners_openstack_and_misc_hooks() ->
                     "schemaVersion": 1,
                     "filterCondition": "All",
                     "filters": [
-                        { "field": "name", "operator": "NotEquals", "value": "skip" },
-                        { "field": "name", "operator": "DoesNotContain", "value": "tmp" },
-                        { "field": "name", "operator": "StartsWith", "value": "api" },
-                        { "field": "name", "operator": "EndsWith", "value": "prod" },
-                        { "field": "name", "operator": "MatchesPattern", "value": "api-.*" },
-                        { "field": "name", "operator": "DoesNotMatchPattern", "value": "dev-.*" }
+                        { "field": "monitorNamePattern", "operator": "NotEquals", "value": "skip" },
+                        { "field": "monitorNamePattern", "operator": "DoesNotContain", "value": "tmp" },
+                        { "field": "monitorNamePattern", "operator": "StartsWith", "value": "api" },
+                        { "field": "monitorNamePattern", "operator": "EndsWith", "value": "prod" },
+                        { "field": "monitorNamePattern", "operator": "MatchesPattern", "value": "api-.*" },
+                        { "field": "monitorNamePattern", "operator": "DoesNotMatchPattern", "value": "dev-.*" }
                     ]
                 }
             })),

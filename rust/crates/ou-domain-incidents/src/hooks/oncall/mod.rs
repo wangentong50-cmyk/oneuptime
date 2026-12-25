@@ -19,7 +19,6 @@ use crate::pg::{rotation_of, PgOnCallStore};
 use crate::policy_runs::execute_pending::{
     read_record_lifecycle_state, PendingRecordKind, RecordLifecycleState,
 };
-use crate::policy_runs::run_message::{RunMessageConfig, RunMessageRefresher};
 use crate::policy_runs::run_starter::RunStarterRelay;
 use crate::policy_runs::schedule_roster::{
     refresh_schedule_roster_and_bump_shift_config, ScheduleChangeTellerRelay,
@@ -35,7 +34,9 @@ use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, DurationRound, NaiveDate, SecondsFormat, Utc,
 };
 use ou_cache::{CacheBackend, LocalCacheBackend};
-use ou_config::EnvSource;
+use ou_config::{each_once, EnvSource};
+use ou_db_pg::hooks::create_limit::ProjectCountLimit;
+use ou_db_pg::query::validate_uuid;
 use ou_db_pg::relation_id::{read as read_id, read_consistent, stamp};
 use ou_db_pg::workspace_messaging::{
     WorkspaceEventType, WorkspaceMessaging, WorkspaceRecord, WorkspaceType,
@@ -59,14 +60,9 @@ use ou_notifications::email_settings::{
 use ou_notifications::email_store::PgEmailStore;
 use ou_notifications::email_templates::EmailRenderSettings;
 use ou_notifications::smtp_egress::EgressPolicy;
-use ou_notifications::telephony_config::{
-    build_channel_verification_call, build_channel_verification_email,
-    build_channel_verification_sms, build_incoming_call_number_verification_sms,
-    code_not_sent_message,
-};
-use ou_notifications::whatsapp_templates::build_whatsapp_verification_code;
+use ou_notifications::telephony_config::code_not_sent_message;
 use ou_tz::Tz;
-use ou_workers::user_notifications::{ChannelDispatcher, NotificationAbout};
+use ou_workers::user_notifications::{ChannelDispatcher, VerifiedMethod};
 use rand::Rng as _;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -93,6 +89,23 @@ pub(super) fn register(
             feeds: deps.feeds(),
         }),
     )?;
+    let target_hooks = |kind| EscalationRuleTargetHooks {
+        kind,
+        postgres: deps.postgres.clone(),
+        feeds: deps.feeds(),
+        cache: deps.cache.clone(),
+        teller: deps.schedule_change_teller.clone(),
+        dashboard_url: deps.dashboard_url.clone(),
+        encryption_secret: deps.encryption_secret.clone(),
+        previous_encryption_secret: deps.previous_encryption_secret.clone(),
+    };
+    registry.register_additional(
+        "OnCallDutyPolicy",
+        Arc::new(InServiceHooks {
+            postgres: deps.postgres.clone(),
+            schedules: target_hooks(RuleTargetKind::Schedule),
+        }),
+    )?;
     registry.register(
         "OnCallDutyPolicyEscalationRule",
         Arc::new(EscalationRuleHooks {
@@ -105,6 +118,13 @@ pub(super) fn register(
         "OnCallDutyPolicySchedule",
         Arc::new(ScheduleHooks {
             postgres: deps.postgres.clone(),
+        }),
+    )?;
+    registry.register_additional(
+        "OnCallDutyPolicySchedule",
+        Arc::new(OnCallHoursHooks {
+            postgres: deps.postgres.clone(),
+            schedules: target_hooks(RuleTargetKind::Schedule),
         }),
     )?;
     registry.register(
@@ -127,19 +147,7 @@ pub(super) fn register(
             RuleTargetKind::Schedule,
         ),
     ] {
-        registry.register(
-            tbl,
-            Arc::new(EscalationRuleTargetHooks {
-                kind: target_kind,
-                postgres: deps.postgres.clone(),
-                feeds: deps.feeds(),
-                cache: deps.cache.clone(),
-                teller: deps.schedule_change_teller.clone(),
-                dashboard_url: deps.dashboard_url.clone(),
-                encryption_secret: deps.encryption_secret.clone(),
-                previous_encryption_secret: deps.previous_encryption_secret.clone(),
-            }),
-        )?;
+        registry.register(tbl, Arc::new(target_hooks(target_kind)))?;
     }
     for (tbl, rule_col, method_kind) in [
         (
@@ -225,16 +233,6 @@ pub(super) fn register(
         Arc::new(RunHooks {
             postgres: deps.postgres.clone(),
             dashboard_url: deps.dashboard_url.clone(),
-            run_messages: deps.postgres.clone().map(|pool| {
-                RunMessageRefresher::new(
-                    pool,
-                    RunMessageConfig {
-                        encryption_secret: deps.encryption_secret.clone(),
-                        previous_encryption_secret: deps.previous_encryption_secret.clone(),
-                        ..RunMessageConfig::default()
-                    },
-                )
-            }),
             workspace_messaging: Arc::new(deps.workspace_messaging.clone()),
             cache: deps.cache.clone(),
             run_starter: deps.run_starter.clone(),
@@ -450,12 +448,9 @@ fn read_misc_id_list(
                 "{key} must be a list of {noun} ids. {shown} is not one."
             ));
         };
-        let id = id.to_lowercase();
-        if !ids.contains(&id) {
-            ids.push(id);
-        }
+        ids.push(id.to_lowercase());
     }
-    Ok(ids)
+    Ok(each_once(ids))
 }
 
 impl PolicyHooks {
@@ -738,37 +733,6 @@ impl ModelHooks for PolicyHooks {
             assert_active_policies_remain_for_removal(ctx, &updating).await?;
         }
         Ok(OnUpdate::new(update_by))
-    }
-
-    async fn on_update_success(
-        &self,
-        _ctx: HookContext<'_>,
-        on_update: &mut OnUpdate,
-        updated_ids: &[Uuid],
-    ) -> Result<(), DbError> {
-        if on_update.update_by.data.get("isArchived") == Some(&Value::Bool(true))
-            && !updated_ids.is_empty()
-        {
-            if let Some(ref pool) = self.postgres {
-                if let Err(err) = sqlx::query(
-                    r#"UPDATE "OnCallDutyPolicyTimeLog"
-                       SET "endsAt" = NOW(), "updatedAt" = NOW()
-                       WHERE "onCallDutyPolicyId" = ANY($1)
-                         AND "endsAt" IS NULL
-                         AND "deletedAt" IS NULL"#,
-                )
-                .bind(updated_ids)
-                .execute(pool)
-                .await
-                {
-                    error!(
-                        error = %err,
-                        "Failed to end open OnCallDutyPolicyTimeLog stints for archived policies"
-                    );
-                }
-            }
-        }
-        Ok(())
     }
 
     async fn on_before_delete(
@@ -1106,16 +1070,19 @@ impl ModelHooks for EscalationRuleHooks {
 
         // On the Free plan, an on-call policy may only have one escalation rule.
         if self.billing_enabled && create_by.props.current_plan == Some(PlanType::Free) {
-            let mut query = object([("onCallDutyPolicyId", json!(policy_id))]);
-            if let Some(project_id) = create_by.data.get("projectId").filter(|id| !id.is_null()) {
-                query.insert("projectId".to_string(), project_id.clone());
-            }
-            let rules = ctx
-                .service
-                .count_by(ctx.table, query, None, &root, false)
+            if let Some(project_id) =
+                project_of(&create_by.data, create_by.props.tenant_id.as_deref())
+            {
+                ProjectCountLimit::new(
+                    "free-plan-escalation-rules",
+                    validate_uuid(&project_id)?,
+                    ctx.table,
+                    ALLOWED_ESCALATION_RULES_PER_POLICY_IN_FREE_PLAN,
+                    FREE_PLAN_ESCALATION_RULE_LIMIT_MESSAGE,
+                )
+                .among("onCallDutyPolicyId", json!(policy_id))
+                .hold(ctx, &mut create_by)
                 .await?;
-            if rules.count + 1 > ALLOWED_ESCALATION_RULES_PER_POLICY_IN_FREE_PLAN {
-                return refuse(FREE_PLAN_ESCALATION_RULE_LIMIT_MESSAGE);
             }
         }
 
@@ -1439,15 +1406,20 @@ impl ModelHooks for EscalationRuleHooks {
 }
 
 mod first_responders;
+mod in_service;
 mod methods_and_runs;
+mod on_call_hours;
 mod schedules_and_holidays;
 
 use first_responders::{are_in_project, FirstResponders};
+use in_service::InServiceHooks;
 use methods_and_runs::*;
 pub use methods_and_runs::{
     OnCallRunCreateCarryForward, ON_CALL_POLICY_ARCHIVED_NOT_EXECUTED_MESSAGE,
     ON_CALL_POLICY_REQUIRED_MESSAGE, ON_CALL_TEST_PAGE_STARTED_ELSEWHERE_MESSAGE,
 };
+use on_call_hours::OnCallHoursHooks;
+pub(crate) use schedules_and_holidays::open_policy_time_log_if_needed;
 use schedules_and_holidays::*;
 
 #[cfg(test)]
@@ -1673,6 +1645,16 @@ mod tests {
         assert_eq!(alert_rules.len(), 1);
         assert_eq!(inc_rules[0].get("isEnabled"), Some(&Value::Bool(true)));
         assert_eq!(alert_rules[0].get("isEnabled"), Some(&Value::Bool(true)));
+        Ok(())
+    }
+
+    #[test]
+    fn many_people_of_a_request_are_read_in_a_time_in_line_with_their_number() -> Result<(), DbError>
+    {
+        let ids = ou_testkit::very_many_ids();
+        let twice = json!([ids.as_slice(), &[ids[10].to_uppercase()]].concat());
+        let sent = Map::from_iter([("users".to_string(), twice)]);
+        assert_eq!(read_misc_id_list(&sent, "users", "user")?, ids);
         Ok(())
     }
 }

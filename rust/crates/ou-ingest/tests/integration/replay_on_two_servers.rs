@@ -44,6 +44,15 @@ impl Kept {
 
 impl Server {
     fn start(project: &str, cache: Arc<dyn ServerCache>) -> Result<Self, Error> {
+        Self::start_in_mode(project, cache, "MaskSensitiveInputsOnly")
+    }
+
+    /// One whose application has a masking mode of its own.
+    fn start_in_mode(
+        project: &str,
+        cache: Arc<dyn ServerCache>,
+        masking_mode: &str,
+    ) -> Result<Self, Error> {
         let rows = Arc::new(MemoryIngestBuffer::new());
         let blob = BlobStore::from_config(&BlobBackendConfig::Memory)?;
         let storage = SessionReplayChunkStorage::new(blob, rows.clone(), false).with_cache(cache);
@@ -54,10 +63,12 @@ impl Server {
         rules.set_log_rules(project, vec![secrets]);
         let (state, policies, _) = SessionReplayState::in_memory(keys, storage);
         policies.put_project(project, true);
+        let mut view = new_application_view();
+        view.insert("sessionReplayMaskingMode".to_string(), json!(masking_mode));
         let application = RumApplicationRow {
             id: "shop-id".to_string(),
             updated_at_ms: Some(1),
-            view: new_application_view(),
+            view,
         };
         policies.put_application(project, "shop", application);
         let settings = SessionReplaySettings {
@@ -143,7 +154,7 @@ async fn kept_of_typed(server: &Server, index: u32) -> Result<[Value; 3], Error>
 /// The text of other fields is kept.
 #[tokio::test]
 async fn a_field_is_hidden_by_its_name_whichever_server_takes_what_is_typed() -> TestResult {
-    let hidden = ["[REDACTED]", "****", "Springfield"].map(Value::from);
+    let hidden = ["[REDACTED]", "•••", "Springfield"].map(Value::from);
     for cache in each_server_cache().await? {
         let project = a_project();
         let first = Server::start(&project, cache.clone())?;
@@ -170,18 +181,99 @@ async fn a_field_is_hidden_by_its_name_whichever_server_takes_what_is_typed() ->
     Ok(())
 }
 
+/// In the mode "Mask inputs only" a server hides what every field holds, though the recorder let
+/// it through: what the page has in it at first, what the page changes it to and what is typed.
+/// What stands on a button is a text of the page, and is kept.
+#[tokio::test]
+async fn what_people_type_is_hidden_in_the_mode_that_masks_inputs() -> TestResult {
+    let field = |id: u32, attributes: Value| json!({ "type": 2, "id": id, "tagName": "input", "attributes": attributes });
+    let page = json!([{ "type": 2, "data": { "node": { "type": 0, "id": 1, "childNodes": [
+        field(13, json!({ "name": "city", "value": "Springfield" })),
+        field(14, json!({ "type": "submit", "value": "Order now" })),
+    ] } } }]);
+    let changed = json!([{ "type": 3, "data": { "source": 0, "attributes": [
+        { "id": 13, "attributes": { "value": "Springfield" } },
+        { "id": 14, "attributes": { "value": "Ordering" } },
+    ] } }]);
+    let typed = json!([{ "type": 3, "data": { "source": 5, "id": 13, "text": "Springfield" } }]);
+    for cache in each_server_cache().await? {
+        for (mode, city) in [
+            ("MaskInputsOnly", "•••"),
+            ("MaskSensitiveInputsOnly", "Springfield"),
+        ] {
+            let project = a_project();
+            let first = Server::start_in_mode(&project, cache.clone(), mode)?;
+            let events = first.take(0, &page, json!({})).await?.events()?;
+            let fields = &events[0]["data"]["node"]["childNodes"];
+            assert_eq!(fields[0]["attributes"]["value"], city, "{mode}");
+            assert_eq!(fields[1]["attributes"]["value"], "Order now", "{mode}");
+
+            let second = Server::start_in_mode(&project, cache.clone(), mode)?;
+            let events = second.take(1, &changed, json!({})).await?.events()?;
+            let fields = &events[0]["data"]["attributes"];
+            assert_eq!(fields[0]["attributes"]["value"], city, "{mode}");
+            assert_eq!(fields[1]["attributes"]["value"], "Ordering", "{mode}");
+            let events = second.take(2, &typed, json!({})).await?.events()?;
+            assert_eq!(events[0]["data"]["text"], city, "{mode}");
+        }
+    }
+    Ok(())
+}
+
+/// Under "Mask all text" a page shows its own words with the class `oneuptime-unmask`, and the
+/// recorder hides the others. The server keeps the words of such a piece, and hides every text of
+/// one that was recorded in another mode or does not say in which.
+#[tokio::test]
+async fn the_words_that_a_page_shows_are_kept_under_mask_all_text() -> TestResult {
+    let page = json!([{ "type": 2, "data": { "node": { "type": 0, "id": 1, "childNodes": [
+        { "type": 2, "id": 2, "tagName": "h1", "attributes": { "class": "oneuptime-unmask" },
+          "childNodes": [{ "type": 3, "id": 3, "textContent": "Orders" }] },
+        { "type": 2, "id": 4, "tagName": "p", "attributes": {},
+          "childNodes": [{ "type": 3, "id": 5, "textContent": "••••" }] }
+    ] } } }]);
+    let changed = json!([{ "type": 3, "data": { "source": 0,
+        "adds": [{ "parentId": 2, "node": { "type": 3, "id": 6, "textContent": "Invoices" } }],
+        "texts": [{ "id": 3, "value": "Returns" }]
+    } }]);
+    for (said, is_shown) in [
+        (json!({ "maskingMode": "MaskAllText" }), true),
+        (json!({ "maskingMode": "MaskSensitiveInputsOnly" }), false),
+        (json!({}), false),
+    ] {
+        let cache = Arc::new(LocalCacheBackend::new(100));
+        let server = Server::start_in_mode(&a_project(), cache, "MaskAllText")?;
+        let events = server.take(0, &page, said.clone()).await?.events()?;
+        let nodes = &events[0]["data"]["node"]["childNodes"];
+        let kept = |word: &'static str| if is_shown { word } else { "••••" };
+        assert_eq!(
+            nodes[0]["childNodes"][0]["textContent"],
+            kept("Orders"),
+            "{said}"
+        );
+        assert_eq!(nodes[1]["childNodes"][0]["textContent"], "••••", "{said}");
+        let events = server.take(1, &changed, said.clone()).await?.events()?;
+        let change = &events[0]["data"];
+        assert_eq!(
+            change["adds"][0]["node"]["textContent"],
+            kept("Invoices"),
+            "{said}"
+        );
+        assert_eq!(change["texts"][0]["value"], kept("Returns"), "{said}");
+    }
+    Ok(())
+}
+
 /// A server that does not know the fields of a page keeps nothing that is typed into them, until
 /// the page is recorded whole again.
 #[tokio::test]
 async fn what_is_typed_into_an_unknown_field_is_not_kept() -> TestResult {
     let project = a_project();
     let server = Server::start(&project, Arc::new(LocalCacheBackend::new(100)))?;
-    let stars = |count| Value::from("*".repeat(count));
-    let hidden = [stars(11), stars(4), stars(11)];
+    let hidden = ["•••"; 3].map(Value::from);
     assert_eq!(kept_of_typed(&server, 1).await?, hidden);
 
     server.take(2, &page(), json!({})).await?;
-    let known = ["[REDACTED]", "****", "Springfield"].map(Value::from);
+    let known = ["[REDACTED]", "•••", "Springfield"].map(Value::from);
     assert_eq!(kept_of_typed(&server, 3).await?, known);
     Ok(())
 }
@@ -193,7 +285,7 @@ async fn a_server_knows_what_it_has_seen_while_the_cache_is_away() -> TestResult
     let server = Server::start(&a_project(), Arc::new(ValkeyAway))?;
     let said = json!({ "meta": { "browserName": "Firefox" } });
     server.take(0, &page(), said).await?;
-    let known = ["[REDACTED]", "****", "Springfield"].map(Value::from);
+    let known = ["[REDACTED]", "•••", "Springfield"].map(Value::from);
     assert_eq!(kept_of_typed(&server, 1).await?, known);
 
     let session = server.take(2, &typed(), json!({})).await?.session;

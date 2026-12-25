@@ -1,14 +1,24 @@
 //! One-time repairs of what an earlier build of this server stored wrongly
 //! (`ou_setup::data_migrations::REPAIRS`). The Node release has none of them.
 
+mod device_addresses;
+mod first_metrics;
+mod kubernetes_costs;
 mod record_actors;
+mod rum_recordings;
+mod scrub_rule_keys;
 
 use ou_db_ch::ClickHouseClient;
 use ou_domain_platform::security_event_rows::project_retention_days;
+use ou_model_hooks::rum_application::{put_page_paths_right, SETTINGS_WITH_PAGE_PATHS};
 use ou_model_hooks::DashboardUrl;
 use ou_monitor::snmp_trap_routing::SnmpTrapHistory;
+use ou_monitor::telemetry_monitor::repair_former_telemetry_queries;
 use ou_telemetry::named_logs::NamedLogFiler;
 use ou_workers::ExecutorDeps;
+use serde_json::{Map, Value};
+use sqlx::types::Json;
+use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
 /// The days an earlier build kept every security event sent to OneUptime, whatever its project
@@ -28,12 +38,33 @@ pub(super) async fn run_repair(name: &str, deps: &ExecutorDeps) -> Option<Result
         "Repair:SecurityEventsKeptAsLongAsTheirProject" => {
             Some(keep_security_events_as_long_as_their_project(deps).await)
         }
+        "Repair:OwnMeasurementsAreNobodysFirstMetrics" => {
+            Some(first_metrics::take_back_marks(deps).await)
+        }
+        "Repair:KubernetesCostsCountedOnce" => Some(kubernetes_costs::count_once(deps).await),
         "Repair:SnmpTrapsFiledUnderTheirServices" => {
             Some(file_snmp_traps_under_their_services(deps).await)
+        }
+        "Repair:RumApplicationsKnowTheirNewestRecording" => {
+            Some(rum_recordings::say_when_applications_last_recorded(deps).await)
         }
         "Repair:RecordsSayWhichKeyOrAssistantMadeThem" => {
             Some(record_actors::say_who_made_records(deps).await)
         }
+        "Repair:ScrubRulesListTheAttributesTheyName" => {
+            Some(scrub_rule_keys::list_attributes(deps).await)
+        }
+        "Repair:ReplayPagePathsThatMatchNoPage" => Some(put_replay_page_paths_right(deps).await),
+        "Repair:TelemetryOfIncidentsAndAlerts" => {
+            let repaired = repair_former_telemetry_queries(&deps.pool).await;
+            Some(repaired.map_err(|error| error.to_string()).map(|records| {
+                tracing::info!(
+                    records,
+                    "Incidents and alerts show the telemetry of their check."
+                );
+            }))
+        }
+        "Repair:LogsWithoutTheAddressesOfDevices" => Some(device_addresses::mask(deps).await),
         _ => None,
     }
 }
@@ -71,10 +102,28 @@ async fn file_snmp_traps_under_their_services(deps: &ExecutorDeps) -> Result<(),
     Ok(())
 }
 
+/// Changes or deletes rows of `table` on every server that holds some, in the background.
+async fn change_rows(deps: &ExecutorDeps, table: &str, change: &str) -> Result<(), String> {
+    let clickhouse = clickhouse_of(deps)?;
+    let (database, cluster) = (clickhouse.database(), cluster_of(deps));
+    clickhouse
+        .execute_on_server_with_settings(
+            &format!("ALTER TABLE {database}.{table}Local ON CLUSTER '{cluster}' {change}"),
+            &[
+                ("mutations_sync", "0"),
+                // What a change reads of the table are rows nothing writes any more.
+                ("allow_nondeterministic_mutations", "1"),
+            ],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Security events an earlier build gave 30 days stay as long as their project keeps them, where
 /// that is longer.
 async fn keep_security_events_as_long_as_their_project(deps: &ExecutorDeps) -> Result<(), String> {
-    let clickhouse = clickhouse_of(deps)?;
+    let clickhouse = clickhouse_of(deps)?.reading_from_primary();
     let database = clickhouse.database();
     let projects = clickhouse
         .execute(&format!(
@@ -91,26 +140,66 @@ async fn keep_security_events_as_long_as_their_project(deps: &ExecutorDeps) -> R
         }
     }
 
-    let cluster = cluster_of(deps);
     for projects in kept_longer.chunks(PROJECTS_PER_STATEMENT) {
         let ids: Vec<String> = projects.iter().map(|(id, _)| format!("'{id}'")).collect();
         let days: Vec<String> = projects.iter().map(|(_, days)| days.to_string()).collect();
         let (ids, days) = (ids.join(", "), days.join(", "));
-        clickhouse
-            .execute_on_server_with_settings(
-                &format!(
-                    "ALTER TABLE {database}.SecurityEventItemV1Local ON CLUSTER '{cluster}' \
-                     UPDATE retentionDate = createdAt + toIntervalDay(transform(projectId, [{ids}], [{days}], {FORMER_RETENTION_DAYS})) \
-                     WHERE projectId IN ({ids}) AND {FILED_UNDER_THEIR_PROJECT}"
-                ),
-                &[("mutations_sync", "0")],
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        let change = format!(
+            "UPDATE retentionDate = createdAt + toIntervalDay(transform(projectId, [{ids}], [{days}], {FORMER_RETENTION_DAYS})) \
+             WHERE projectId IN ({ids}) AND {FILED_UNDER_THEIR_PROJECT}"
+        );
+        change_rows(deps, "SecurityEventItemV1", &change).await?;
     }
     tracing::info!(
         projects = kept_longer.len(),
         "Security events stored with 30 days are kept as long as their projects keep them."
+    );
+    Ok(())
+}
+
+/// An earlier build stored the page paths of session replay's settings without a check, and one
+/// without its "/" matches no page: "Never record these pages" did not keep it out. They are put
+/// right once ("checkout" is "/checkout"). Where a path does not say which page was meant, the log
+/// names its application.
+async fn put_replay_page_paths_right(deps: &ExecutorDeps) -> Result<(), String> {
+    let settings = SETTINGS_WITH_PAGE_PATHS.map(|column| format!(r#"'{column}', "{column}""#));
+    let applications: Vec<(Uuid, Json<Map<String, Value>>)> =
+        sqlx::query_as(AssertSqlSafe(format!(
+            r#"SELECT "_id", jsonb_build_object({}) FROM "RumApplication" WHERE "deletedAt" IS NULL"#,
+            settings.join(", ")
+        )))
+        .fetch_all(&deps.pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut put_right = 0;
+    for (application, Json(stored)) in applications {
+        let right = put_page_paths_right(&stored);
+        if !right.unclear.is_empty() {
+            tracing::warn!(
+                rum_application = %application,
+                paths = ?right.unclear,
+                "Session replay settings of a RUM application name a page by a path that matches none. Correct it under Settings > Session Replay."
+            );
+        }
+        for (column, value) in right.settings {
+            // Not over what somebody saved meanwhile.
+            put_right += sqlx::query(AssertSqlSafe(format!(
+                r#"UPDATE "RumApplication"
+                   SET "{column}" = $2, "updatedAt" = now(), "version" = "version" + 1
+                   WHERE "_id" = $1 AND "{column}" = $3"#
+            )))
+            .bind(application)
+            .bind(Json(value))
+            .bind(Json(stored.get(&column)))
+            .execute(&deps.pool)
+            .await
+            .map_err(|error| error.to_string())?
+            .rows_affected();
+        }
+    }
+    tracing::info!(
+        settings = put_right,
+        "Page paths of session replay that matched no page are put right."
     );
     Ok(())
 }

@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## प्रोब अपडेट करें
 
 प्रोब उस इमेज की रिलीज़ चलाता है जिससे उसे शुरू किया गया था। उसे अपडेट करने के लिए, उसे उसी प्रोब ID और कुंजी के साथ, OneUptime जो रिलीज़ चलाता है उसकी इमेज, `oneuptime/probe:{{PROBE_IMAGE_TAG}}`, से फिर से शुरू करें। `oneuptime/probe:release` इमेज हमेशा नवीनतम रिलीज़ होती है, जो किसी सेल्फ़-होस्टेड OneUptime से नई हो सकती है।
@@ -636,7 +647,7 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 
 कंटेनर के अंदर कोई पोर्ट दूसरी मशीनों से केवल होस्ट नेटवर्किंग के साथ या उसे पब्लिश करने पर ही पहुँच में होता है।
 
-Syslog रिसीवर एक मिनट में अधिकतम `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` संदेश आगे भेजता है, डिफ़ॉल्ट रूप से `600`। उसके बाद भी वह उन संदेशों को आगे भेजता रहता है जिन्हें वह नेटवर्क इवेंट के रूप में पढ़ता है, उतने ही और, बाकी को छोड़ देता है और लॉग में लिखता है कि उसने कितने छोड़े।
+Syslog रिसीवर एक मिनट में अधिकतम `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` संदेश आगे भेजता है, डिफ़ॉल्ट रूप से `600`। उसके बाद भी वह उस डिवाइस के संदेश आगे भेजता रहता है जिसने इसके दसवें हिस्से से कम भेजे हों, उतने ही और, और वे संदेश भी जिन्हें वह नेटवर्क इवेंट के रूप में पढ़ता है, उतने ही और। बाकी को वह छोड़ देता है और लॉग में लिखता है कि उसने कितने छोड़े, और किस पते ने सबसे ज़्यादा भेजे।
 
 जब तक OneUptime तक पहुँचा नहीं जा सकता, और तब भी जब प्रोब OneUptime से पहले शुरू होता है, प्रोब आने वाले SNMP ट्रैप, syslog संदेश और फ़्लो रिकॉर्ड अपने पास रखता है और OneUptime के जवाब देते ही उन्हें भेज देता है, सबसे पुराने पहले। वह 2,000 ट्रैप, 5,000 संदेश और 15,000 फ़्लो रिकॉर्ड तक रखता है, बड़े होने पर कम; उससे ज़्यादा होने पर वह सबसे पुराने छोड़ देता है और लॉग में लिखता है कि कितने। वे केवल प्रोब की मेमोरी में रहते हैं, इसलिए प्रोब को रीस्टार्ट करने पर वे खो जाते हैं।
 
@@ -653,11 +664,11 @@ Syslog रिसीवर एक मिनट में अधिकतम `PROB
 :::steps
 #### शुरू होने पर प्रिंट हुआ एनवायरनमेंट ब्लॉक पढ़ें
 
-हर प्रोब बूट होने पर एक JSON ब्लॉक प्रिंट करता है, जिसमें वह OneUptime URL होता है जिसका वह इस्तेमाल कर रहा है, उसकी अनुरोध समय-सीमा, उसकी प्रॉक्सी सेटिंग्स, उसे विरासत में मिले DNS रिज़ॉल्वर, Node/OS संस्करण, और यह कि TLS सत्यापन बंद किया गया है या नहीं। उसका पेज इसे **स्टार्टअप सेटिंग्स** के अंतर्गत दिखाता है। जब भी आप कोई समस्या रिपोर्ट करें, यह ब्लॉक शामिल करें।
+हर प्रोब बूट होने पर अपनी सेटिंग्स एक लाइन में प्रिंट करता है, जो `Settings of this probe` से शुरू होती है: वह OneUptime URL जिसका वह इस्तेमाल कर रहा है, उसकी अनुरोध समय-सीमा, उसकी प्रॉक्सी सेटिंग्स, उसे विरासत में मिले DNS रिज़ॉल्वर, उसका संस्करण और वह ऑपरेटिंग सिस्टम जिस पर वह चलता है। उसका पेज इन्हें **स्टार्टअप सेटिंग्स** के अंतर्गत दिखाता है। जब भी आप कोई समस्या रिपोर्ट करें, इन्हें शामिल करें।
 
 #### विफलता रिपोर्ट ढूँढें
 
-OneUptime को भेजा हर विफल अनुरोध `stalledAt` और `whatThisMeans` वाला एक ब्लॉक लॉग करता है। `stalledAt` वह चरण है जिसे अनुरोध कभी पार नहीं कर सका:
+OneUptime को भेजा हर विफल अनुरोध `stalledAt` और उसके मतलब वाली एक लाइन लॉग करता है। `stalledAt` वह चरण है जिसे अनुरोध कभी पार नहीं कर सका:
 
 | `stalledAt` | इसका मतलब |
 | --- | --- |
@@ -668,8 +679,6 @@ OneUptime को भेजा हर विफल अनुरोध `stalledAt`
 | `WaitingForServerResponse` | अनुरोध पहुँच गया और सर्वर ने कुछ वापस नहीं भेजा। **प्रोब का नेटवर्क ठीक है** : OneUptime सर्वर, उसका लोड बैलेंसर और उसकी रिवर्स प्रॉक्सी जाँचें। |
 | `ResponseBody` | सर्वर ने जवाब देना शुरू किया और बीच में अटक गया। |
 | `Unknown` | प्रोब यह नहीं बता सका कि अनुरोध कहाँ रुका। आगे नीचे दिया कनेक्टिविटी सेल्फ़-टेस्ट पढ़ें। |
-
-वही ब्लॉक `deadlineOverrunInMs` भी बताता है। अगर 45000ms की समय-सीमा में असल घड़ी के हिसाब से 45000ms से बहुत ज़्यादा लगा, तो प्रोब की प्रोसेस खुद अटकी हुई थी: नेटवर्क की जाँच से पहले ब्लॉक में `probeProcess.eventLoopMaxDriftInMs` देखें।
 
 #### कनेक्टिविटी सेल्फ़-टेस्ट पढ़ें
 

@@ -18,7 +18,7 @@ mod way;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::ConnectOptions;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::pin;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -34,15 +34,56 @@ const READ_BYTES: usize = 16 * 1024;
 const PATIENCE: Duration = Duration::from_secs(60);
 /// How long a relay may take to end that has hung up on the driver.
 const MOMENT: Duration = Duration::from_secs(1);
+/// PostgreSQL's code for a client that no line of its `pg_hba.conf` lets in.
+const NOT_LET_IN: &str = "28000";
 
 /// Connects to the server `options` name as the driver does itself, and answers as it does when
 /// that fails.
 pub async fn connect(options: &PgConnectOptions) -> Result<PgConnection, sqlx::Error> {
+    reach(options, None).await
+}
+
+/// The same at the first of `approved` that answers: addresses of the host `options` name, which
+/// the caller looked up and may connect to.
+pub async fn connect_at(
+    options: &PgConnectOptions,
+    approved: &[IpAddr],
+) -> Result<PgConnection, sqlx::Error> {
+    reach(options, Some(approved)).await
+}
+
+async fn reach(
+    options: &PgConnectOptions,
+    approved: Option<&[IpAddr]>,
+) -> Result<PgConnection, sqlx::Error> {
     // A server of this machine's own, reached by a file, is nobody else's.
     if options.get_socket().is_some() || options.get_host().starts_with('/') {
         return options.connect().await;
     }
-    let server = way::to_server(options).await?;
+    let is_preferred = matches!(options.get_ssl_mode(), PgSslMode::Prefer);
+    match through_a_port(options, approved).await {
+        Err(error) if is_preferred && is_because_of_tls(&error) => {
+            through_a_port(&options.clone().ssl_mode(PgSslMode::Disable), approved).await
+        }
+        connected => connected,
+    }
+}
+
+/// Whether a connection might succeed without TLS: the server's cannot be used, or the server
+/// lets nobody in over it. libpq tries again without it then where TLS is only preferred.
+fn is_because_of_tls(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Tls(_) => true,
+        sqlx::Error::Database(refusal) => refusal.code().as_deref() == Some(NOT_LET_IN),
+        _ => false,
+    }
+}
+
+async fn through_a_port(
+    options: &PgConnectOptions,
+    approved: Option<&[IpAddr]>,
+) -> Result<PgConnection, sqlx::Error> {
+    let server = way::to_server(options, approved).await?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let through = options
         .clone()

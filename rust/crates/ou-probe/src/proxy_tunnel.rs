@@ -7,21 +7,21 @@
 //!     `PinnedHttpsProxyAgent` opened it. reqwest opens a tunnel to the URL's name only, so it
 //!     is handed a proxy of the probe's own on 127.0.0.1 ([`PinnedTunnel`]) that opens this one.
 
+use crate::trusted_ca::roots_with;
+use axum::serve::Listener;
 use base64::Engine;
+use ou_http_kit::connect_to_one_of;
+use ou_tls::{Check, Connector, Options, TlsStream};
 use parking_lot::Mutex;
 use percent_encoding::percent_decode_str;
-use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::CertificateDer;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_rustls::client::TlsStream;
-use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -117,29 +117,19 @@ fn basic_credentials(proxy: &Url) -> Option<String> {
     Some(base64::engine::general_purpose::STANDARD.encode(pair))
 }
 
-/// A TLS client trusting the public certificate authorities and `extra_roots`.
-fn tls_connector(extra_roots: &[CertificateDer<'static>]) -> Result<TlsConnector, rustls::Error> {
-    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for root in extra_roots {
-        let _ = roots.add(root.clone());
-    }
-    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConnector::from(Arc::new(config)))
-}
-
-/// TLS over `tcp` to the proxy at `host`, trusting `extra_roots` beside the public
-/// certificate authorities.
+/// TLS over `tcp` to the proxy at `host`, trusting `extra_roots` beside what the probe trusts and
+/// checking as the installation says.
 async fn tls_to_proxy(
     host: &str,
     tcp: TcpStream,
     extra_roots: &[CertificateDer<'static>],
-) -> Result<TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
-    let name = ServerName::try_from(host.to_string())?;
-    let connector = tls_connector(extra_roots)?;
-    Ok(connector.connect(name, tcp).await?)
+) -> std::io::Result<TlsStream<TcpStream>> {
+    let options = Options {
+        check: Check::of_process(),
+        ..Options::default()
+    };
+    let connector = Connector::new(&roots_with(extra_roots), options)?;
+    connector.connect(host, tcp).await
 }
 
 /// Reads an HTTP head, to the blank line that ends it, a byte at a time: whatever follows it
@@ -175,12 +165,14 @@ pub async fn open_tunnel(
     let host = proxy.host_str().unwrap_or_default();
     let bare_host = host.trim_start_matches('[').trim_end_matches(']');
     let port = proxy.port_or_known_default().unwrap_or(80);
-    let tcp = TcpStream::connect((bare_host, port))
-        .await
-        .map_err(|e| TunnelError {
-            message: format!("could not connect to the proxy {address}: {e}"),
-            kind: TunnelErrorKind::ConnectFailed { io_kind: e.kind() },
-        })?;
+    let connecting = async {
+        let addresses: Vec<SocketAddr> = lookup_host((bare_host, port)).await?.collect();
+        connect_to_one_of(&addresses).await
+    };
+    let tcp = connecting.await.map_err(|e| TunnelError {
+        message: format!("could not connect to the proxy {address}: {e}"),
+        kind: TunnelErrorKind::ConnectFailed { io_kind: e.kind() },
+    })?;
     let mut stream: Box<dyn Tunnel> = if proxy.scheme() == "https" {
         let tls = tls_to_proxy(bare_host, tcp, extra_roots).await;
         Box::new(tls.map_err(|e| TunnelError {
@@ -323,15 +315,15 @@ impl Drop for PinnedTunnel {
     }
 }
 
-/// Answers the connections to `listener` until `closed`; those still open close with it.
-async fn serve(listener: TcpListener, gate: Arc<Gate>, closed: CancellationToken) {
+/// Answers the connections to `listener` until `closed`; those still open close with it. One that
+/// cannot be accepted is said in the log, and the next is tried a moment later.
+async fn serve(mut listener: TcpListener, gate: Arc<Gate>, closed: CancellationToken) {
     let mut relays = JoinSet::new();
     loop {
-        let accepted = tokio::select! {
+        let (stream, _) = tokio::select! {
             () = closed.cancelled() => break,
-            accepted = listener.accept() => accepted,
+            accepted = Listener::accept(&mut listener) => accepted,
         };
-        let Ok((stream, _)) = accepted else { break };
         relays.spawn(relay(stream, Arc::clone(&gate)));
     }
 }
@@ -392,8 +384,11 @@ async fn carry(local: &mut TcpStream, tunnel: &mut Box<dyn Tunnel>) -> std::io::
 pub(crate) mod tests {
     use super::*;
     use crate::test_support::{localhost_leaf, TestCa};
-    use rustls::pki_types::PrivateKeyDer;
+    use ou_testkit::FailingListener;
+    use rustls::crypto::aws_lc_rs;
+    use rustls_pki_types::PrivateKeyDer;
     use std::net::IpAddr;
+    use std::time::Duration;
     use tokio::io::AsyncBufReadExt;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -597,7 +592,7 @@ pub(crate) mod tests {
             .ok_or("opened")?;
         assert!(
             error.to_string().starts_with(&format!(
-                "the TLS handshake with the proxy localhost:{port} failed: invalid peer certificate"
+                "the TLS handshake with the proxy localhost:{port} failed: unable to verify the first certificate"
             )),
             "{error}"
         );
@@ -728,6 +723,35 @@ pub(crate) mod tests {
 
         tunnel.close().await?;
         echo.abort();
+        Ok(())
+    }
+
+    /// The system can fail to hand a connection over, as while the probe has too many files open:
+    /// the check that waits for its tunnel does not fail for it.
+    #[tokio::test]
+    async fn the_probe_s_own_proxy_takes_the_next_connection_when_one_cannot_be_accepted(
+    ) -> TestResult {
+        let (failing, listener) = FailingListener::new()?;
+        let gate = Gate {
+            credentials: "a key".to_string(),
+            target: "example.com:443".to_string(),
+            pinned: "93.184.216.34:443".to_string(),
+            proxy: Url::parse("http://proxy.example.com:3128")?,
+            extra_roots: Vec::new(),
+            refusal: Arc::default(),
+        };
+        let closed = CancellationToken::new();
+        let serving = tokio::spawn(serve(listener, Arc::new(gate), closed.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!serving.is_finished());
+
+        failing.recovers()?;
+        let mut check = TcpStream::connect(failing.address()).await?;
+        let request = b"CONNECT example.com:443 HTTP/1.1\r\n\r\n";
+        check.write_all(request).await?;
+        assert_eq!(read_head(&mut check).await?, NOT_ITS_KEY);
+        closed.cancel();
+        serving.await?;
         Ok(())
     }
 

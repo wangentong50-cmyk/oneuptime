@@ -71,6 +71,7 @@ async fn seed(pool: &sqlx::PgPool, env: &ou_config::EnvSource) -> TestResult<See
             name: "Owner".into(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: String::new(),
             password_salt: None,
@@ -218,6 +219,7 @@ async fn the_composed_server_holds_the_real_part_of_every_feature() -> TestResul
             longest_retry: Duration::from_millis(20),
         },
         datastore_wait: Duration::from_secs(5),
+        clickhouse_tables: Default::default(),
         health_interval: Duration::from_millis(50),
         enterprise: Some(Arc::clone(&module) as Arc<dyn EnterpriseModule>),
         migrations: None,
@@ -354,7 +356,8 @@ async fn the_composed_server_holds_the_real_part_of_every_feature() -> TestResul
     // A probe's heartbeat, written as the probe ingest writes it, is what the Dashboard
     // reads of the probe's self-checks. The key's form is Node's: the probe's id is new.
     let diagnostics_key = format!("{PROBE_REPLICA_DIAGNOSTICS_KEY_PREFIX}{}", seeded.probe);
-    let written = ProbeReplicaDiagnosticsStore::new(Some(valkey.client().clone()))
+    let cache = ValkeyCacheBackend::connect(&valkey_url).await?;
+    let written = ProbeReplicaDiagnosticsStore::new(Arc::new(cache))
         .record(
             &seeded.probe,
             &json!({

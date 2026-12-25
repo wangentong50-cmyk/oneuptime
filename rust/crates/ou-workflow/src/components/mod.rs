@@ -3,12 +3,16 @@
 //! PLUS dynamic BaseModel triggers and CRUD actions generated straight from `ou-schema-ir`.
 
 use crate::principal::RunPrincipal;
+use crate::record_attachments::RecordAttachments;
+use crate::step_log::StepLog;
 use crate::types::{IncidentSeveritySummary, WorkflowError};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ou_base_api::MarkdownFiles;
+use ou_config::js_json::{JsObject, JsValue};
 use ou_http_kit::SsrfPolicy;
 use ou_sandbox::{DnsLookup, HttpBridge, SandboxRunner, TokioDnsLookup};
-use ou_schema_ir::pg_tables;
+use ou_schema_ir::{pg_tables, PgTableDescriptor};
 #[cfg(any(test, feature = "testkit"))]
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -16,6 +20,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
 use std::sync::Arc;
+use uuid::Uuid;
 
 pub use crate::approval::{ApprovalDecision, ApprovalRecord, ApprovalStatus, ApprovalStore};
 pub use crate::base_model::base_model_descriptors_for_table;
@@ -159,7 +164,7 @@ impl ComponentDescriptor {
 #[derive(Clone)]
 pub struct ComponentRunOutcome {
     /// Output values stored under `local.components.<nodeId>.returnValues`.
-    pub return_values: Value,
+    pub return_values: JsValue,
     /// Active output port ID to follow in the DAG.
     pub execute_port: String,
     /// Optional human-readable explanation for why this port was taken.
@@ -172,8 +177,7 @@ pub struct ComponentRunOutcome {
 
 impl fmt::Debug for ComponentRunOutcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let return_keys: Option<Vec<&String>> =
-            self.return_values.as_object().map(|m| m.keys().collect());
+        let return_keys = self.return_values.as_object().map(JsObject::keys);
         f.debug_struct("ComponentRunOutcome")
             .field("execute_port", &self.execute_port)
             .field("execute_port_reason", &self.execute_port_reason)
@@ -190,9 +194,9 @@ impl fmt::Debug for ComponentRunOutcome {
 
 impl ComponentRunOutcome {
     /// Helper for a normal immediate transition to `port`.
-    pub fn ok(port: impl Into<String>, return_values: Value) -> Self {
+    pub fn ok(port: impl Into<String>, return_values: impl Into<JsValue>) -> Self {
         Self {
-            return_values,
+            return_values: return_values.into(),
             execute_port: port.into(),
             execute_port_reason: None,
             suspend_for_ms: None,
@@ -208,7 +212,7 @@ pub trait ChildWorkflowInvoker: Send + Sync + Debug {
     async fn invoke_child(
         &self,
         target_workflow_id: &str,
-        payload: Value,
+        payload: JsValue,
     ) -> Result<(), WorkflowError>;
 }
 
@@ -344,19 +348,6 @@ pub struct CustomFieldMergeUpdate<'a> {
     pub limit: usize,
 }
 
-/// Binary file record loaded from the `"File"` table for workflow file/attachment steps.
-#[derive(Debug, Clone)]
-pub struct StoredWorkflowFile {
-    /// File UUID.
-    pub id: String,
-    /// Original file name.
-    pub name: String,
-    /// MIME type (`fileType`).
-    pub mime_type: String,
-    /// Raw file bytes (`file` column).
-    pub bytes: Vec<u8>,
-}
-
 /// What records are looked for by ([`BaseModelStore::find_called`]), every ID and name of it in
 /// lower case.
 #[derive(Debug, Clone, Copy)]
@@ -369,6 +360,11 @@ pub struct CalledAnyOf<'a> {
     pub texts: &'a [&'a str],
     /// The columns holding values separated by commas, one of which is one of `names`.
     pub lists: &'a [&'a str],
+}
+
+/// What a store that keeps no files says when it is asked for some: never that there are none.
+fn no_files_stored() -> WorkflowError {
+    WorkflowError::Internal("The files of records are not stored here.".to_string())
 }
 
 /// Abstract data store backing dynamic BaseModel triggers and CRUD workflow steps.
@@ -413,25 +409,40 @@ pub trait BaseModelStore: Send + Sync + Debug {
             .await
     }
 
-    /// Updates matching records in `table_name` in the run's project, as the run's caller.
-    /// Returns how many it changed.
+    /// Updates up to `limit` of the records in `table_name` that match `query`, after the first
+    /// `skip`, in the run's project, as the run's caller: records it may not change are not among
+    /// them. Returns how many it changed.
     async fn update_many(
         &self,
         table_name: &str,
         principal: &RunPrincipal,
         query: &Map<String, Value>,
         data: &Map<String, Value>,
+        skip: usize,
         limit: usize,
     ) -> Result<usize, WorkflowError>;
 
-    /// Deletes matching records in `table_name` in the run's project, as the run's caller.
+    /// Deletes up to `limit` of the records in `table_name` that match `query`, after the first
+    /// `skip`, in the run's project, as the run's caller, all in one delete. Returns how many went.
     async fn delete_many(
         &self,
         table_name: &str,
         principal: &RunPrincipal,
         query: &Map<String, Value>,
+        skip: usize,
         limit: usize,
     ) -> Result<usize, WorkflowError>;
+
+    /// How many of the records that match `query` a delete by it leaves, whatever its limit: a
+    /// timeline always keeps some (`ou_db_pg::rows_kept`).
+    async fn count_kept_on_delete(
+        &self,
+        _table_name: &str,
+        _principal: &RunPrincipal,
+        _query: &Map<String, Value>,
+    ) -> Result<u64, WorkflowError> {
+        Ok(0)
+    }
 
     /// Lists `IncidentSeverity` records in `project_id` ordered by `order` ascending
     /// (as root, matching `HuntressWorkflowTrigger.getIncidentSeverityId`).
@@ -460,7 +471,7 @@ pub trait BaseModelStore: Send + Sync + Debug {
     async fn update_many_merging_custom_fields(
         &self,
         req: CustomFieldMergeUpdate<'_>,
-        _logs: &mut Vec<String>,
+        _logs: &mut StepLog,
     ) -> Result<usize, WorkflowError> {
         let CustomFieldMergeUpdate {
             table_name,
@@ -490,7 +501,7 @@ pub trait BaseModelStore: Send + Sync + Debug {
             row_patch.insert("customFields".to_string(), Value::Object(merged_cf));
             let by_id = Map::from_iter([("_id".to_string(), id)]);
             updated += self
-                .update_many(table_name, principal, &by_id, &row_patch, 1)
+                .update_many(table_name, principal, &by_id, &row_patch, 0, 1)
                 .await?;
         }
         Ok(updated)
@@ -507,24 +518,26 @@ pub trait BaseModelStore: Send + Sync + Debug {
         Ok(user_ids.to_vec())
     }
 
-    /// Loads a stored `"File"` row belonging to `project_id` by file ID for
-    /// `get-files-from-markdown` and `get-attachments-from-record`.
-    async fn load_file_by_id(
+    /// The pictures the Markdown of `table`'s record `record_id` shows, as the run's caller may
+    /// have them. A record they do not reach is not found. A store without files fails.
+    async fn markdown_files(
         &self,
-        _project_id: &str,
-        _file_id: &str,
-    ) -> Result<Option<StoredWorkflowFile>, WorkflowError> {
-        Ok(None)
+        _table: &'static PgTableDescriptor,
+        _principal: &RunPrincipal,
+        _record_id: Uuid,
+    ) -> Result<MarkdownFiles, WorkflowError> {
+        Err(no_files_stored())
     }
 
-    /// Loads a stored `"File"` row belonging to `project_id` by its `accessToken`
-    /// (`/file/image/access-token/<token>`) for `get-files-from-markdown`.
-    async fn load_file_by_access_token(
+    /// The files `table`'s record `record_id` holds, as the run's caller may have them. A record
+    /// they do not reach is not found. A store without files fails.
+    async fn attachments(
         &self,
-        _project_id: &str,
-        _access_token: &str,
-    ) -> Result<Option<StoredWorkflowFile>, WorkflowError> {
-        Ok(None)
+        _table: &'static PgTableDescriptor,
+        _principal: &RunPrincipal,
+        _record_id: Uuid,
+    ) -> Result<RecordAttachments, WorkflowError> {
+        Err(no_files_stored())
     }
 
     /// Finds an existing `Label` in `project_id` matching `label_name` (case-insensitively,
@@ -585,7 +598,7 @@ pub struct ComponentRunContext<'a> {
     /// Child workflow invoker for `workflow-run`.
     pub child_invoker: Arc<dyn ChildWorkflowInvoker>,
     /// Log sink collecting step log lines.
-    pub logs: &'a mut Vec<String>,
+    pub logs: &'a mut StepLog,
 }
 
 /// Complete registry of static built-in components + dynamic `ou-schema-ir` BaseModel components.
@@ -640,7 +653,7 @@ impl ComponentRegistry {
     pub fn execute<'a>(
         &'a self,
         component_id: &'a str,
-        args: &'a Map<String, Value>,
+        args: &'a JsObject,
         ctx: &'a mut ComponentRunContext<'_>,
     ) -> crate::engine::BoxFuture<'a, Result<ComponentRunOutcome, WorkflowError>> {
         Box::pin(self.dispatch(component_id, args, ctx))
@@ -649,9 +662,11 @@ impl ComponentRegistry {
     async fn dispatch(
         &self,
         component_id: &str,
-        args: &Map<String, Value>,
+        args: &JsObject,
         ctx: &mut ComponentRunContext<'_>,
     ) -> Result<ComponentRunOutcome, WorkflowError> {
+        // For the steps that hand on none of the objects in their settings.
+        let fields = || Map::from(args.clone());
         // Dynamic BaseModel triggers & CRUD actions generated from ou-schema-ir
         let table_name = self
             .get(component_id)
@@ -660,7 +675,7 @@ impl ComponentRegistry {
             return crate::base_model::run_base_model_component(
                 component_id,
                 table_name,
-                args,
+                &fields(),
                 ctx.model_store.as_ref(),
                 ctx.principal,
                 ctx.logs,
@@ -670,24 +685,26 @@ impl ComponentRegistry {
 
         match component_id {
             // --- 5 Static Triggers ---
-            "webhook" | "manual" | "schedule" => {
-                Ok(ComponentRunOutcome::ok("out", Value::Object(args.clone())))
-            }
+            "webhook" => Ok(ComponentRunOutcome::ok("out", args.clone())),
+            "manual" => Ok(ComponentRunOutcome::ok("success", args.clone())),
+            "schedule" => Ok(ComponentRunOutcome::ok("execute", args.clone())),
             "incoming-email" => Ok(ComponentRunOutcome::ok(
                 "out",
-                crate::incoming_email::trigger_return_values(args, ctx.now),
+                crate::incoming_email::trigger_return_values(&fields(), ctx.now),
             )),
-            "huntress-incident-report" => crate::huntress::run_huntress_trigger(args, ctx).await,
+            "huntress-incident-report" => {
+                crate::huntress::run_huntress_trigger(&fields(), ctx).await
+            }
 
             // --- 8 Control Flow & Orchestration ---
-            "if-else" => crate::condition::run_if_else(args, ctx.logs),
-            "switch" => crate::condition::run_switch(args, ctx.logs),
+            "if-else" => crate::condition::run_if_else(&fields(), ctx.logs),
+            "switch" => crate::condition::run_switch(&fields(), ctx.configured_arguments, ctx.logs),
             "for-each" => Ok(crate::for_each::run_for_each(args, ctx.logs)),
-            "sleep" => Ok(crate::sleep::run_sleep(args, ctx.logs)),
-            "request-approval" => Ok(crate::approval::run_request_approval(args, ctx).await),
+            "sleep" => Ok(crate::sleep::run_sleep(&fields(), ctx.logs)),
+            "request-approval" => Ok(crate::approval::run_request_approval(&fields(), ctx).await),
             "workflow-run" => Ok(crate::child_workflow::run_workflow_run(args, ctx).await),
             "runbook-run" => {
-                crate::integration_step::run_integration_step(component_id, args, ctx).await
+                crate::integration_step::run_integration_step(component_id, &fields(), ctx).await
             }
             "log" => Ok(crate::json_steps::run_log(args, ctx.logs)),
 
@@ -726,7 +743,7 @@ impl ComponentRegistry {
             | "alert-from-another-tool"
             | "openstack-propose-fix"
             | "zabbix-update-problem" => {
-                crate::integration_step::run_integration_step(component_id, args, ctx).await
+                crate::integration_step::run_integration_step(component_id, &fields(), ctx).await
             }
 
             _ => Err(WorkflowError::BadData(

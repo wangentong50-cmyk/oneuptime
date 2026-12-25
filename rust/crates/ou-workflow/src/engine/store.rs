@@ -2,9 +2,13 @@
 //! and in-memory test doubles.
 
 use crate::api::StepSampleRun;
+use crate::engine::run_log::{test_run_line, RunLog};
 use crate::engine::{kept_trigger_values, WORKFLOW_TURNED_OFF_MESSAGE};
 use crate::principal::RunAsGrant;
+use crate::redaction::DEFAULT_MAX_WORKFLOW_LOG_CHARS;
+use crate::run_as::RunAsAction;
 use crate::run_records::RunRecordRead;
+use crate::step_trace::{serialize_step_trace, WorkflowStepTrace};
 #[cfg(any(test, feature = "testkit"))]
 use crate::template::OAuth2TokenRefresher;
 use crate::types::{
@@ -20,7 +24,6 @@ use ou_schema_ir::PgTableDescriptor;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-#[cfg(any(test, feature = "testkit"))]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::Duration;
@@ -68,8 +71,7 @@ impl PgWorkflowQueue {
     /// matching `PgRunQueue::workflow_run_job` so `WorkerRuntime` dispatches it to
     /// `WorkflowJobExecutor`.
     pub fn build_enqueue_job(job: &QueuedWorkflowJob) -> ou_jobs::EnqueueJob {
-        // Text, flags and JSON values only, so the request always serializes.
-        let mut data = serde_json::to_value(&job.request).unwrap_or_default();
+        let mut data = job.request.to_job();
         data["isResume"] = Value::Bool(job.is_resume);
         let delay_i64 = i64::try_from(job.delay_ms).unwrap_or(i64::MAX);
         let due_at = Utc::now() + chrono::Duration::milliseconds(delay_i64);
@@ -294,17 +296,41 @@ pub trait WorkflowStore: Send + Sync + Debug {
         Ok(crate::run_as::grant_from_workflow_run_as(&workflow.run_as))
     }
 
-    /// Whether the caller `access.props` stands for may start a run of `workflow` by hand - the
-    /// whole of it, again, or one step - past the permission the route asked first
-    /// (`WorkflowRunAccess.assertMayRunWorkflow`, `assertMayRunStep`): they hold what the
-    /// workflow runs as, and the workflow is one their grant reaches. Refused with
-    /// [`WorkflowError::NotAuthorized`]. A store with no database has nothing more to ask.
+    /// What a person can be called: their name, then their email address. Nothing when they
+    /// cannot be read, for a run is not refused over a line of its log.
+    async fn names_of_person(&self, _user_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Of the workflows `ids` (in lower case) of `project_id`, those the caller `access.props`
+    /// stands for may not run by hand - the whole of it, again, or one step - each with why,
+    /// past the permission that was asked first (`WorkflowRunAccess.assertMayRunWorkflow`,
+    /// `assertMayRunStep`): they hold what a workflow runs as, and it is one their grant
+    /// reaches. A store with no database has nothing more to ask.
+    async fn refused_by_hand(
+        &self,
+        _project_id: &str,
+        _ids: &BTreeSet<String>,
+        _access: &RunByHand<'_>,
+    ) -> Result<BTreeMap<String, String>, WorkflowError> {
+        Ok(BTreeMap::new())
+    }
+
+    /// Refuses, with [`WorkflowError::NotAuthorized`], who may not run `workflow` by hand
+    /// ([`Self::refused_by_hand`]).
     async fn assert_may_run_by_hand(
         &self,
-        _workflow: &WorkflowDefinition,
-        _access: &RunByHand<'_>,
+        workflow: &WorkflowDefinition,
+        access: &RunByHand<'_>,
     ) -> Result<(), WorkflowError> {
-        Ok(())
+        let ids = BTreeSet::from([workflow.id.to_lowercase()]);
+        let refused = self
+            .refused_by_hand(&workflow.project_id, &ids, access)
+            .await?;
+        match refused.into_values().next() {
+            Some(why) => Err(WorkflowError::NotAuthorized(why)),
+            None => Ok(()),
+        }
     }
 
     /// The rows of `table` that `read` asks for - its query in its project, with the caller's
@@ -363,14 +389,14 @@ pub trait WorkflowStore: Send + Sync + Debug {
             .take(limit)
             .map(|log| StepSampleRun {
                 created_at: Some(log.created_at),
-                step_trace: crate::step_trace::serialize_step_trace(&log),
+                step_trace: serialize_step_trace(&log),
             })
             .collect())
     }
 }
 
-/// Who starts a run of a workflow by hand, and with which of their grants
-/// ([`WorkflowStore::assert_may_run_by_hand`]).
+/// Who starts a run of a workflow by hand, or decides what a run of it asks for approval, and
+/// with which of their grants ([`WorkflowStore::refused_by_hand`]).
 #[derive(Debug, Clone, Copy)]
 pub struct RunByHand<'a> {
     /// The caller, as the request's session read them.
@@ -383,7 +409,10 @@ pub struct RunByHand<'a> {
     pub run_only_permissions: &'a [&'a str],
     /// One step on its own, which only an editor runs.
     pub one_step: bool,
-    /// What a refusal says (`WORKFLOW_RUN_REFUSED_MESSAGE`, `WORKFLOW_STEP_RUN_REFUSED_MESSAGE`).
+    /// What they do with it, for the refusal of who does not hold what it runs as.
+    pub action: RunAsAction,
+    /// What any other refusal says (`WORKFLOW_RUN_REFUSED_MESSAGE`,
+    /// `WORKFLOW_STEP_RUN_REFUSED_MESSAGE`).
     pub refusal: &'a str,
 }
 
@@ -462,17 +491,26 @@ pub(crate) async fn admit_workflow_run(
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let trigger_values = kept_trigger_values(request);
+    let started_by = request.started_by_user_id.as_deref();
+    let test_run_line = test_run_line(store, request.is_test_run, started_by).await;
+    // The row's lines: a test run's say first that it is one.
+    let log_of = |line: String| {
+        let mut log = RunLog::going_on("", DEFAULT_MAX_WORKFLOW_LOG_CHARS);
+        for line in test_run_line.iter().chain([&line]) {
+            log.say(now, line, &[]);
+        }
+        log.text(&[])
+    };
 
     if let Some(refusal) = store.check_plan_refusal(&wf.project_id).await? {
-        let log_line = format!("{}: {refusal}", crate::run_queue::run_log_time(now));
         store
             .save_log(WorkflowLogRecord {
                 id: log_id.clone(),
                 project_id: wf.project_id.clone(),
                 workflow_id: wf.id.clone(),
                 workflow_status: WorkflowStatus::WorkflowCountExceeded,
-                logs: log_line,
-                step_trace: Vec::new(),
+                logs: log_of(refusal.clone()),
+                step_trace: WorkflowStepTrace::default(),
                 trigger_values,
                 resume_data: None,
                 resume_at: None,
@@ -495,19 +533,14 @@ pub(crate) async fn admit_workflow_run(
         });
     }
 
-    let scheduled_line = format!(
-        "{}: Workflow {} Scheduled.",
-        crate::run_queue::run_log_time(now),
-        wf.id
-    );
     store
         .save_log(WorkflowLogRecord {
             id: log_id.clone(),
             project_id: wf.project_id.clone(),
             workflow_id: wf.id.clone(),
             workflow_status: WorkflowStatus::Scheduled,
-            logs: scheduled_line,
-            step_trace: Vec::new(),
+            logs: log_of(format!("Workflow {} Scheduled.", wf.id)),
+            step_trace: WorkflowStepTrace::default(),
             trigger_values,
             resume_data: None,
             resume_at: None,

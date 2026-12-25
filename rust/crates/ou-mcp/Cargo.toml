@@ -32,7 +32,7 @@ ou-cache.workspace = true
 ou-crypto.workspace = true
 ou-db-ch.workspace = true
 ou-db-pg.workspace = true
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 ou-log-redaction = { version = "18.8.0", path = "../ou-log-redaction" }
 ou-model-hooks = { version = "18.8.0", path = "../ou-model-hooks" }
 ou-monitor.workspace = true
@@ -55,6 +55,7 @@ sqlx.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -81,4 +82,3 @@ ou-workflow = { version = "18.8.0", path = "../ou-workflow" }
 # get_change_details reads a repository's history from a GitLab server of a test's own.
 ou-code-host = { workspace = true, features = ["testing"] }
 ou-testkit.workspace = true
-tower.workspace = true

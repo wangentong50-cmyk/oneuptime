@@ -34,11 +34,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ou_delivery_ledger::DeliveryConfig;
-use ou_http_kit::SsrfPolicy;
+use ou_http_kit::{connect_to_one_of, SsrfPolicy};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -83,6 +82,18 @@ const ESME_RINVCMDID: u32 = 0x0000_0003;
 /// The statuses after which a `submit_sm` is sent again (`isRetryableSmppStatus`):
 /// `ESME_RMSGQFUL`, `ESME_RSYSERR`, `ESME_RSUBMITFAIL`, `ESME_RTHROTTLED`.
 const RETRYABLE_STATUSES: [u32; 4] = [0x0000_0014, 0x0000_0008, 0x0000_0045, 0x0000_0058];
+
+/// `ESME_RALYBND`: the account has as many sessions as it may.
+const ESME_RALYBND: u32 = 0x0000_0005;
+
+/// The HTTP status that says the same as an SMSC's refusal: that it cannot now, or `refused`.
+fn status_of_refusal(command_status: u32, refused: u16) -> u16 {
+    if command_status == ESME_RALYBND || RETRYABLE_STATUSES.contains(&command_status) {
+        503
+    } else {
+        refused
+    }
+}
 
 /// A `deliver_sm` the SMSC sent (`SmppDeliverSm`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -446,12 +457,12 @@ impl Shared {
     async fn write(&self, pdu: &[u8]) -> Result<(), TelephonyError> {
         let mut writer = self.writer.lock().await;
         let Some(stream) = writer.as_mut() else {
-            return Err(TelephonyError::Transport(
+            return Err(TelephonyError::NotReached(
                 "SMPP socket is not connected.".to_owned(),
             ));
         };
         stream.write_all(pdu).await.map_err(|err| {
-            TelephonyError::Transport(format!(
+            TelephonyError::NotReached(format!(
                 "OneUptime could not write to its connection to the SMPP server ({err}). Check that the SMPP server is reachable and accepts connections."
             ))
         })
@@ -497,12 +508,12 @@ impl SmppSession {
         receipts: Option<Arc<dyn SmppReceipts>>,
     ) -> Result<Arc<Self>, TelephonyError> {
         let timeout = account.response_timeout;
-        let address =
+        let addresses =
             resolve_validated_tcp_target(policy, &account.host, account.port, "SMPP").await?;
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(address))
+        let tcp = tokio::time::timeout(timeout, connect_to_one_of(&addresses))
             .await
             .map_err(|_| {
-                TelephonyError::Transport(format!(
+                TelephonyError::NotReached(format!(
                     "SMPP connection to {}:{} failed (Connection timed out after {}ms).",
                     account.host,
                     account.port,
@@ -510,7 +521,7 @@ impl SmppSession {
                 ))
             })?
             .map_err(|err| {
-                TelephonyError::Transport(format!(
+                TelephonyError::NotReached(format!(
                     "SMPP connection to {}:{} failed ({err}).",
                     account.host, account.port
                 ))
@@ -565,6 +576,11 @@ impl SmppSession {
         });
         let answer = match session.request(sequence, &bind).await {
             Ok(answer) => answer,
+            // Whatever became of the sign-in, no message went out.
+            Err(TelephonyError::Transport(why)) => {
+                session.shared.end();
+                return Err(TelephonyError::NotReached(why));
+            }
             Err(err) => {
                 session.shared.end();
                 return Err(err);
@@ -574,7 +590,7 @@ impl SmppSession {
             session.shared.end();
             return Err(TelephonyError::Provider {
                 provider: "Smpp".to_owned(),
-                status_code: 401,
+                status_code: status_of_refusal(answer.command_status, 401),
                 message: format!(
                     "SMPP bind failed: {}.",
                     describe_smpp_status(answer.command_status)
@@ -609,7 +625,7 @@ impl SmppSession {
         // A connection that ended before the request was waited for answers nothing.
         if !self.is_alive() {
             self.shared.pending.lock().remove(&sequence);
-            return Err(TelephonyError::Transport(
+            return Err(TelephonyError::NotReached(
                 "SMPP TCP connection closed.".to_owned(),
             ));
         }
@@ -650,7 +666,7 @@ impl SmppSession {
         let mut attempt: u32 = 1;
         loop {
             if !self.is_alive() {
-                return Err(TelephonyError::Transport(
+                return Err(TelephonyError::NotReached(
                     "SMPP session is not bound.".to_owned(),
                 ));
             }
@@ -670,7 +686,7 @@ impl SmppSession {
             }
             let rejected = TelephonyError::Provider {
                 provider: "Smpp".to_owned(),
-                status_code: 400,
+                status_code: status_of_refusal(answer.command_status, 400),
                 message: format!(
                     "SMPP submit_sm rejected: {}.",
                     describe_smpp_status(answer.command_status)

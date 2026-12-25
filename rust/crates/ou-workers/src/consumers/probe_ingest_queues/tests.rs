@@ -13,9 +13,8 @@ use super::helpers::{
     XcpNgTelemetryImporterQueue,
 };
 use super::{
-    count_pcap_packets, extract_data_security_findings, register_probe_ingest_queue_consumers,
-    resolve_agentless_collection_status, resolve_data_probe_status, ProbeIngestQueueConsumer,
-    ProbeIngestQueueKind, PROBE_INGEST_RAW_QUEUES,
+    count_pcap_packets, register_probe_ingest_queue_consumers, resolve_agentless_collection_status,
+    ProbeIngestQueueConsumer, ProbeIngestQueueKind, PROBE_INGEST_RAW_QUEUES,
 };
 use crate::cron::{WorkerJobContext, WorkerJobHandler};
 use crate::execution::JobDeadline;
@@ -24,6 +23,7 @@ use crate::queues::QueueName;
 use crate::runtime::{WorkerConfig, WorkerRuntime};
 use crate::test_helpers::{seed_row, test_deps};
 use ou_model_hooks::xcp_ng_events::XcpNgProbeEventsQueue;
+use ou_telemetry::otlp_codec::OtlpMetricsRequest;
 
 #[test]
 fn probe_ingest_raw_queues_has_all_16_entries() {
@@ -106,111 +106,6 @@ fn canonical_probe_result_statuses_never_emit_healthy_or_error() {
         ),
         ("Failed", false)
     );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "succeeded": true })),
-        ("Succeeded", true)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "succeeded": false, "error": "timeout" })),
-        ("Failed", false)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "status": "PartiallySucceeded" })),
-        ("PartiallySucceeded", true)
-    );
-    assert_eq!(
-        resolve_data_probe_status(
-            &json!({ "succeeded": false, "errorCode": "AuthenticationFailed" })
-        ),
-        ("AuthFailed", false)
-    );
-    assert_eq!(
-        resolve_data_probe_status(
-            &json!({ "succeeded": false, "errorCode": "CertificateChanged" })
-        ),
-        ("UntrustedIdentity", false)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({
-            "dataStoreId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "startedAt": "2026-12-20T00:00:00.000Z",
-            "snapshot": { "engine": "postgresql", "tables": [] }
-        })),
-        ("Succeeded", true)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({
-            "dataStoreId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "startedAt": "2026-12-20T00:00:00.000Z",
-            "error": "The probe has no environment variable ORDERS_DB_URL."
-        })),
-        ("Failed", false)
-    );
-}
-
-#[test]
-fn data_security_probe_result_envelope_status_and_findings_are_extracted() {
-    let ok_report = json!({
-        "dataStoreId": "11111111-1111-1111-1111-111111111111",
-        "startedAt": "2026-01-01T00:00:00.000Z",
-        "result": {
-            "locations": [
-                {
-                    "location": "public.users.email",
-                    "locationKind": "Column",
-                    "classifications": [
-                        { "dataTypeId": "email-address", "confidence": "High" },
-                        { "dataTypeId": "custom:emp-id", "confidence": "Medium" }
-                    ]
-                },
-                {
-                    "location": "orders-* › customer.phone",
-                    "locationKind": "IndexField",
-                    "classifications": [
-                        { "dataTypeId": "phone-number", "confidence": "High" }
-                    ]
-                }
-            ],
-            "objectsRead": 2,
-            "rowsRead": 50,
-            "bytesRead": 2048,
-            "isComplete": true
-        }
-    });
-    assert_eq!(resolve_data_probe_status(&ok_report), ("Succeeded", true));
-
-    let findings = extract_data_security_findings(&ok_report);
-    assert_eq!(findings.len(), 3);
-    assert_eq!(findings[0].location, "public.users.email");
-    assert_eq!(findings[0].location_kind, "Column");
-    assert_eq!(findings[0].data_type_id, "email-address");
-    assert_eq!(findings[0].data_category, "Contact and identity");
-    assert_eq!(findings[0].data_type_name, "Email address");
-
-    assert_eq!(findings[1].data_type_id, "custom:emp-id");
-    assert_eq!(findings[1].data_category, "Custom");
-
-    assert_eq!(findings[2].location, "orders-* › customer.phone");
-    assert_eq!(findings[2].location_kind, "IndexField");
-    assert_eq!(findings[2].data_type_id, "phone-number");
-
-    let err_report = json!({
-        "dataStoreId": "11111111-1111-1111-1111-111111111111",
-        "startedAt": "2026-01-01T00:00:00.000Z",
-        "error": "The probe has no environment variable PROD_PG."
-    });
-    assert_eq!(resolve_data_probe_status(&err_report), ("Failed", false));
-    assert!(extract_data_security_findings(&err_report).is_empty());
-
-    let empty_malformed = json!({
-        "dataStoreId": "11111111-1111-1111-1111-111111111111",
-        "startedAt": "2026-01-01T00:00:00.000Z",
-        "result": {}
-    });
-    assert_eq!(
-        resolve_data_probe_status(&empty_malformed),
-        ("Failed", false)
-    );
 }
 
 #[derive(Debug, Default)]
@@ -233,6 +128,17 @@ impl TelemetryImporter for RecordingTelemetryImporter {
         Ok(1)
     }
 
+    async fn import_decoded_metrics(
+        &self,
+        project_id: Uuid,
+        source_id: &str,
+        request: &OtlpMetricsRequest,
+        _bytes: u64,
+    ) -> Result<usize, String> {
+        self.import_metrics(project_id, source_id, &json!(request))
+            .await
+    }
+
     async fn import_logs(
         &self,
         project_id: Uuid,
@@ -251,36 +157,10 @@ impl TelemetryImporter for RecordingTelemetryImporter {
 }
 
 #[test]
-fn probe_ingest_helpers_cover_legacy_findings_xcp_ng_tokens_hosts_and_watermarks() {
+fn probe_ingest_helpers_cover_statuses_xcp_ng_tokens_hosts_and_watermarks() {
     assert_eq!(clip_chars("  hello world  ", 5), "hello");
 
-    // Legacy findings with and without schemaName.
-    let legacy = json!({
-        "findings": [
-            { "schemaName": "public", "tableName": "users", "columnName": "ssn", "category": "PII", "dataTypeId": "SSN" },
-            { "tableName": "orders", "columnName": "card", "category": "Payment" }
-        ]
-    });
-    let extracted = extract_data_security_findings(&legacy);
-    assert_eq!(extracted.len(), 2);
-    assert_eq!(extracted[0].location, "public.users.ssn");
-    assert_eq!(extracted[0].data_type_id, "ssn");
-    assert_eq!(extracted[1].location, "orders.card");
-
-    // Modern locations with blank/missing fields skipped.
-    let sparse = json!({
-        "locations": [
-            { "location": "  ", "classifications": [] },
-            { "location": "tbl.col" },
-            { "location": "tbl.col", "classifications": [{ "dataTypeId": " " }, { "dataTypeId": "custom:x", "category": "Internal", "name": "Code" }] }
-        ]
-    });
-    let sparse_out = extract_data_security_findings(&sparse);
-    assert_eq!(sparse_out.len(), 1);
-    assert_eq!(sparse_out[0].data_category, "Internal");
-    assert_eq!(sparse_out[0].data_type_name, "Code");
-
-    // Explicit statuses for agentless & data probes.
+    // Explicit statuses for agentless collections.
     assert_eq!(
         resolve_agentless_collection_status(
             ProbeIngestQueueKind::HostCollection,
@@ -316,29 +196,6 @@ fn probe_ingest_helpers_cover_legacy_findings_xcp_ng_tokens_hosts_and_watermarks
         ),
         ("Failed", false)
     );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "contentScanStatus": "Completed" })),
-        ("Succeeded", true)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "tableHealthStatus": "AuthFailed" })),
-        ("AuthFailed", false)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "status": "UntrustedIdentity" })),
-        ("UntrustedIdentity", false)
-    );
-    assert_eq!(
-        resolve_data_probe_status(
-            &json!({ "status": "Error", "errorCode": "AuthenticationFailed" })
-        ),
-        ("AuthFailed", false)
-    );
-    assert_eq!(
-        resolve_data_probe_status(&json!({ "result": { "tables": [] } })),
-        ("Succeeded", true)
-    );
-
     // XCP-ng token expiry parser: RFC3339, epoch millis, epoch seconds, blank.
     assert!(extract_xcp_ng_token_expires_at(&json!({
         "summary": { "apiToken": { "expiresAt": "2030-01-01T00:00:00Z" } }
@@ -393,7 +250,7 @@ async fn xcp_ng_importer_queue_errors_when_importer_missing() {
 }
 
 #[tokio::test]
-async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
+async fn live_pg_probe_ingest_queue_consumers_cover_all_14_queues(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
         return Ok(());
@@ -404,7 +261,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
     let importer = Arc::new(RecordingTelemetryImporter::default());
     let deps = test_deps(pool.clone()).with_telemetry_importer(importer.clone());
 
-    // Register all 16 consumers onto a runtime.
+    // Register all 14 consumers onto a runtime.
     let runtime = WorkerRuntime::in_memory(WorkerConfig::from_env(&EnvSource::new()));
     register_probe_ingest_queue_consumers(&runtime, &deps);
 
@@ -599,7 +456,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
         "Host",
         json!({
             "_id": host_id, "projectId": project_id, "name": "host-1", "slug": "host-1",
-            "hostIdentifier": "host-1", "collectionProbeId": probe_id, "collectionMethod": "Agentless",
+            "hostIdentifier": "host-1", "collectionProbeId": probe_id, "collectionMethod": "Probe",
             "collectionSettingsVersion": 2, "aiRemediationMode": "Disabled",
             "isAiInvestigationEnabled": false, "isArchived": false, "isCollectorConfigPinned": false
         }),
@@ -611,7 +468,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
         "VMwareVCenter",
         json!({
             "_id": vcenter_id, "projectId": project_id, "name": "vc-1", "slug": "vc-1",
-            "collectionProbeId": probe_id, "collectionMethod": "Agentless",
+            "collectionProbeId": probe_id, "collectionMethod": "Probe",
             "collectionIntervalInMinutes": 5, "collectionSettingsVersion": 1,
             "isVCenterPasswordSet": true, "aiRemediationMode": "Disabled",
             "isAiInvestigationEnabled": false, "isArchived": false
@@ -624,7 +481,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
         "StorageArrayConnection",
         json!({
             "_id": storage_id, "projectId": project_id, "name": "san-1",
-            "address": "https://san.local", "storageSystem": "NetAppOntap", "username": "admin",
+            "address": "https://san.local", "storageSystem": "dell.powermax", "username": "admin",
             "isPasswordSet": true, "collectionProbeId": probe_id,
             "collectionIntervalInMinutes": 5, "collectionSettingsVersion": 1
         }),
@@ -637,7 +494,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
         json!({
             "_id": os_cloud_id, "projectId": project_id, "name": "os-1", "slug": "os-1",
             "endpointInterface": "public", "isCredentialSet": true, "collectionProbeId": probe_id,
-            "collectionMethod": "Agentless", "collectionIntervalInMinutes": 5,
+            "collectionMethod": "Probe", "collectionIntervalInMinutes": 5,
             "collectionSettingsVersion": 1, "aiRemediationMode": "Disabled",
             "isAiInvestigationEnabled": false, "isArchived": false
         }),
@@ -745,7 +602,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
         .process_payload(&json!({ "probeId": probe_id, "result": { "storageArrayConnectionTestId": san_test_id, "succeeded": true } }))
         .await?;
     ProbeIngestQueueConsumer::new(deps.clone(), ProbeIngestQueueKind::OpenStackTest)
-        .process_payload(&json!({ "probeId": probe_id, "result": { "openStackConnectionTestId": os_test_id, "succeeded": true } }))
+        .process_payload(&json!({ "probeId": probe_id, "result": { "openStackCloudConnectionTestId": os_test_id, "succeeded": true } }))
         .await?;
 
     let wiped_secret: Option<String> =
@@ -842,7 +699,7 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
         }))
         .await?;
 
-    // 7. OpenStackChecks (api by checkId + lifecycle by cloudId).
+    // 7. OpenStackChecks (what the checks of the API found).
     let os_check_id = Uuid::new_v4();
     seed_row(
         &pool,
@@ -861,92 +718,23 @@ async fn live_pg_probe_ingest_queue_consumers_cover_all_16_queues(
     os_checks
         .process_payload(&json!({
             "probeId": probe_id,
-            "report": { "openStackCloudCheckId": os_check_id, "kind": "api", "succeeded": true, "durationMs": 42, "runs": [] }
-        }))
-        .await?;
-    os_checks
-        .process_payload(&json!({
-            "probeId": probe_id,
-            "report": { "openStackCloudId": os_cloud_id, "kind": "lifecycle", "succeeded": false, "errorMessage": "quota exceeded", "runs": [{ "step": "boot" }] }
-        }))
-        .await?;
-
-    // 8. DataSecurity (insert findings, update existing finding, failed scan) & DataObservability (success + failure).
-    let store_id = Uuid::new_v4();
-    seed_row(
-        &pool,
-        &project_id.to_string(),
-        "DataStore",
-        json!({
-            "_id": store_id, "projectId": project_id, "name": "Orders PG", "kind": "PostgreSQL",
-            "storeKey": "pg:orders", "environment": "Production", "exposure": "Private",
-            "sensitivity": "Unknown", "riskScore": 0, "findingCount": 0, "openIssueCount": 0,
-            "isAiData": false, "isArchived": false, "isContentScanEnabled": true,
-            "isPublicByDesign": false, "isTableHealthEnabled": true, "scanProbeId": probe_id
-        }),
-    )
-    .await?;
-    let ds_consumer =
-        ProbeIngestQueueConsumer::new(deps.clone(), ProbeIngestQueueKind::DataSecurity);
-    let ds_payload = json!({
-        "probeId": probe_id,
-        "dataStoreId": store_id,
-        "startedAt": Utc::now().to_rfc3339(),
-        "result": {
-            "scannedAt": Utc::now().to_rfc3339(),
-            "locations": [{
-                "location": "public.users.email",
-                "locationKind": "Column",
-                "classifications": [{ "dataTypeId": "email-address" }]
-            }]
-        }
-    });
-    // First run inserts finding; second run updates existing finding!
-    ds_consumer.process_payload(&ds_payload).await?;
-    ds_consumer.process_payload(&ds_payload).await?;
-    // Failed scan.
-    ds_consumer
-        .process_payload(&json!({
-            "probeId": probe_id,
-            "dataStoreId": store_id,
-            "error": "connection refused"
-        }))
-        .await?;
-    let finding_cnt: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "DataStoreFinding" WHERE "dataStoreId" = $1 AND "deletedAt" IS NULL"#,
-    )
-    .bind(store_id)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(finding_cnt, 1);
-
-    let do_consumer =
-        ProbeIngestQueueConsumer::new(deps.clone(), ProbeIngestQueueKind::DataObservability);
-    do_consumer
-        .process_payload(&json!({
-            "probeId": probe_id,
-            "result": {
-                "dataStoreId": store_id,
-                "collectedAt": Utc::now().to_rfc3339(),
-                "snapshot": { "tables": [{ "name": "orders" }, { "name": "items" }] }
+            "report": {
+                "openStackCloudCheckId": os_check_id, "settingsVersion": 1, "kind": "api",
+                "api": {
+                    "startedAt": Utc::now(), "durationInMs": 500, "regionNames": ["north"],
+                    "token": { "status": "Passed", "durationInMs": 500 },
+                    "services": [], "certificates": [], "warnings": []
+                }
             }
         }))
         .await?;
-    let (th_status, th_cnt): (Option<String>, Option<i32>) = sqlx::query_as(
-        r#"SELECT "tableHealthStatus", "tableHealthAssetCount" FROM "DataStore" WHERE "_id" = $1"#,
+    let is_kept: bool = sqlx::query_scalar(
+        r#"SELECT "apiCheckResult" IS NOT NULL FROM "OpenStackCloudCheck" WHERE "_id" = $1"#,
     )
-    .bind(store_id)
+    .bind(os_check_id)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(th_status.as_deref(), Some("Succeeded"));
-    assert_eq!(th_cnt, Some(2));
-
-    do_consumer
-        .process_payload(&json!({
-            "probeId": probe_id,
-            "result": { "dataStoreId": store_id, "error": "timeout" }
-        }))
-        .await?;
+    assert!(is_kept);
 
     Ok(())
 }

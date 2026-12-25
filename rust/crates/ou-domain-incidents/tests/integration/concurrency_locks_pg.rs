@@ -247,6 +247,8 @@ async fn wake_waiting_execution_is_atomic_against_concurrent_wake_and_acknowledg
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
             passed_on_user_ids: Vec::new(),
             user_notification_event_count: 0,
         })
@@ -317,6 +319,8 @@ async fn wake_waiting_execution_is_atomic_against_concurrent_wake_and_acknowledg
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
             passed_on_user_ids: Vec::new(),
             user_notification_event_count: 0,
         })
@@ -372,6 +376,8 @@ async fn wake_waiting_execution_is_atomic_against_concurrent_wake_and_acknowledg
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
             passed_on_user_ids: Vec::new(),
             user_notification_event_count: 0,
         })
@@ -464,7 +470,17 @@ async fn parallel_alerts_with_group_into_existing_incident_create_exactly_one_in
         let b = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
             b.wait().await;
-            evaluate_alert_incident_rules(&p, &svc, TEST_SECRET, project_id, aid, now).await
+            let dashboard_url = ou_model_hooks::DashboardUrl::default();
+            evaluate_alert_incident_rules(
+                &p,
+                &svc,
+                TEST_SECRET,
+                &dashboard_url,
+                project_id,
+                aid,
+                now,
+            )
+            .await
         }));
     }
 

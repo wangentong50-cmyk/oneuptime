@@ -469,6 +469,15 @@ impl TwinStore {
         }));
     }
 
+    /// Signs `user` in to the session `session_id` too. In memory no session needs a row.
+    pub async fn open_session(&self, user: &str, session_id: &str) -> Result<(), DomainError> {
+        let Some(pg) = self.pg().await? else {
+            return Ok(());
+        };
+        let id = |id: &str| Uuid::parse_str(id).map_err(|e| DomainError::BadData(e.to_string()));
+        insert_session(pg.pool(), id(user)?, id(session_id)?).await
+    }
+
     /// Whether the session `session_id` has been ended.
     pub async fn is_session_revoked(&self, session_id: &str) -> Result<bool, DomainError> {
         let Some(pg) = self.pg().await? else {
@@ -1022,20 +1031,26 @@ async fn seed_sessions(pool: &PgPool, user: &str, count: u32) -> Result<(), Doma
     for _ in live..i64::from(count) {
         let id = if first_made { Uuid::new_v4() } else { first };
         first_made = true;
-        sqlx::query(
-            r#"INSERT INTO "UserSession" ("_id", "userId", "refreshToken", "refreshTokenExpiresAt",
-               "isRevoked", "additionalInfo", "version", "createdByActorType", "createdAt",
-               "updatedAt") VALUES ($1, $2, $3, now() + interval '30 days', false,
-               '{"isGlobalLogin": true}'::jsonb, 1, 'System', now(), now())
-               ON CONFLICT ("_id") DO NOTHING"#,
-        )
-        .bind(id)
-        .bind(user_id)
-        .bind(Uuid::new_v4().simple().to_string())
-        .execute(pool)
-        .await
-        .map_err(sql)?;
+        insert_session(pool, user_id, id).await?;
     }
+    Ok(())
+}
+
+/// The session `id` of `user_id`, made with a password, unless there is one.
+async fn insert_session(pool: &PgPool, user_id: Uuid, id: Uuid) -> Result<(), DomainError> {
+    sqlx::query(
+        r#"INSERT INTO "UserSession" ("_id", "userId", "refreshToken", "refreshTokenExpiresAt",
+           "isRevoked", "additionalInfo", "version", "createdByActorType", "createdAt",
+           "updatedAt") VALUES ($1, $2, $3, now() + interval '30 days', false,
+           '{"isGlobalLogin": true}'::jsonb, 1, 'System', now(), now())
+           ON CONFLICT ("_id") DO NOTHING"#,
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(Uuid::new_v4().simple().to_string())
+    .execute(pool)
+    .await
+    .map_err(sql)?;
     Ok(())
 }
 
@@ -1285,25 +1300,6 @@ impl ProjectStore for TwinStore {
             None => {
                 self.memory
                     .is_active_project_member(project_id, user_id)
-                    .await
-            }
-        }
-    }
-
-    async fn record_deleted_project(
-        &self,
-        project: &ProjectRecord,
-        deletion_reason: Option<&str>,
-        deleted_by_user_id: Option<&str>,
-    ) -> Result<(), DomainError> {
-        match self.pg().await? {
-            Some(pg) => {
-                pg.record_deleted_project(project, deletion_reason, deleted_by_user_id)
-                    .await
-            }
-            None => {
-                self.memory
-                    .record_deleted_project(project, deletion_reason, deleted_by_user_id)
                     .await
             }
         }

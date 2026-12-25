@@ -25,6 +25,7 @@ use crate::approval_storage::InMemoryApprovalStorage;
 use crate::approval_storage::{ApprovalStorage, StoredApproval};
 use crate::components::{ComponentRunContext, ComponentRunOutcome, IntegrationBackend};
 use crate::js;
+use crate::step_log::StepLog;
 use crate::types::WorkflowError;
 use chrono::{DateTime, SecondsFormat, Utc};
 use regex_automata::meta::Regex;
@@ -175,7 +176,10 @@ pub struct ApprovalRecord {
 }
 
 /// A date as Node keeps it (`Date.prototype.toISOString`).
-fn iso_date<S: Serializer>(at: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn iso_date<S: Serializer>(
+    at: &DateTime<Utc>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&iso_string(*at))
 }
 
@@ -591,7 +595,7 @@ impl ApprovalStore {
 }
 
 /// `Date.prototype.toISOString`.
-fn iso_string(at: DateTime<Utc>) -> String {
+pub(crate) fn iso_string(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
@@ -646,7 +650,7 @@ pub(crate) async fn run_request_approval(
 async fn request_approval(
     args: &Map<String, Value>,
     step: &ApprovalStep<'_>,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> ComponentRunOutcome {
     match decide(args, step, logs).await {
         Ok(outcome) => outcome,
@@ -663,7 +667,8 @@ async fn request_approval(
                     "decided-at": iso_string(step.now),
                     "plan-fingerprint": "",
                     "notified-channels": [],
-                }),
+                })
+                .into(),
                 execute_port: "rejected".to_string(),
                 execute_port_reason: Some(message),
                 suspend_for_ms: None,
@@ -679,7 +684,7 @@ async fn request_approval(
 async fn decide(
     args: &Map<String, Value>,
     step: &ApprovalStep<'_>,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<ComponentRunOutcome, String> {
     let node_id = match js::js_trim(step.node_id) {
         "" => "request-approval",
@@ -712,7 +717,8 @@ async fn decide(
                 "decided-at": iso_string(step.now),
                 "plan-fingerprint": "",
                 "notified-channels": [],
-            }),
+            })
+            .into(),
             execute_port: "timed-out".to_string(),
             execute_port_reason: Some(GONE_ON_RESUME_REASON.to_string()),
             suspend_for_ms: None,
@@ -738,16 +744,12 @@ fn return_values(record: &ApprovalRecord) -> Value {
 
 /// `routeForRecord`: the port of a decided request, or waiting for the
 /// time it has left.
-fn route(
-    record: &ApprovalRecord,
-    now: DateTime<Utc>,
-    logs: &mut Vec<String>,
-) -> ComponentRunOutcome {
+fn route(record: &ApprovalRecord, now: DateTime<Utc>, logs: &mut StepLog) -> ComponentRunOutcome {
     let decider = record.decided_by_user_id.as_deref().unwrap_or("approver");
-    let decided = |port: &str, reason: String, logs: &mut Vec<String>| {
+    let decided = |port: &str, reason: String, logs: &mut StepLog| {
         logs.push(reason.clone());
         ComponentRunOutcome {
-            return_values: return_values(record),
+            return_values: return_values(record).into(),
             execute_port: port.to_string(),
             execute_port_reason: Some(reason),
             suspend_for_ms: None,
@@ -789,7 +791,7 @@ fn route(
                 remaining_ms.div_ceil(1_000)
             ));
             ComponentRunOutcome {
-                return_values: return_values(record),
+                return_values: return_values(record).into(),
                 // Node takes no port while it waits.
                 execute_port: String::new(),
                 execute_port_reason: None,
@@ -912,7 +914,7 @@ async fn make_request(
     step: &ApprovalStep<'_>,
     approval_id: String,
     node_id: &str,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<ComponentRunOutcome, String> {
     let title = read_text(args, "title", "Title", MAX_TITLE_LENGTH)?;
     if title.is_empty() {
@@ -1000,7 +1002,7 @@ async fn make_request(
         .await
         .map_err(|error| error.to_string())?;
 
-    if let Some(raw) = args.get("notify-channels").filter(|raw| js::is_truthy(raw)) {
+    if let Some(raw) = args.get("notify-channels").filter(js::is_truthy) {
         notify(raw, &mut record, step, logs).await?;
     }
 
@@ -1012,7 +1014,7 @@ async fn make_request(
         record.plan_fingerprint
     ));
     Ok(ComponentRunOutcome {
-        return_values: return_values(&record),
+        return_values: return_values(&record).into(),
         execute_port: String::new(),
         execute_port_reason: None,
         suspend_for_ms: Some(timeout_ms.max(1_000.0) as u64),
@@ -1120,7 +1122,7 @@ async fn notify(
     raw: &Value,
     record: &mut ApprovalRecord,
     step: &ApprovalStep<'_>,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<(), String> {
     let mut delivered: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
@@ -1246,10 +1248,10 @@ mod tests {
             store,
             notifier,
         };
-        let mut logs = Vec::new();
+        let mut logs = StepLog::default();
         let args = args.as_object().cloned().unwrap_or_default();
         let outcome = request_approval(&args, &step, &mut logs).await;
-        (outcome, logs)
+        (outcome, logs.to_vec())
     }
 
     /// Runs the step of node `node_id` `ms` into a run that did not resume.
@@ -1572,6 +1574,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_link_of_an_approval_opens_a_page_of_the_dashboard() -> std::io::Result<()> {
+        let routes = ou_testkit::DashboardRoutes::read()?;
+        let link = format!("/dashboard/{PROJECT}/workflows/{WORKFLOW}/logs");
+        assert!(routes.has(&link, &[PROJECT, WORKFLOW]), "{link}");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn settings_are_read_as_node_reads_them() {
         // (settings, risk level, approvals, timeout as logged, wait, fingerprint)
@@ -1770,7 +1780,7 @@ mod tests {
             let store = ApprovalStore::default();
             let (outcome, _) = run_node(&settings(json!({})), node_id, &store, &notifier, 0).await;
             let approval_id = format!("{LOG}:{approval_id}");
-            assert_eq!(outcome.return_values["approval-id"], approval_id);
+            assert_eq!(outcome.return_values["approval-id"], approval_id.as_str());
             assert_eq!(outcome.return_values["plan-fingerprint"], fingerprint);
             let record = store.get(PROJECT, &approval_id).await.ok().flatten();
             assert_eq!(

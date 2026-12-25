@@ -186,25 +186,6 @@ pub fn is_closed_loop_tool(name: &str) -> bool {
 /// The closed-loop tools this server offers, as Node's `CLOSED_LOOP_TOOL_SPECS` describe them.
 pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![McpToolDescriptor {
-        name: RECORD_DEPLOYMENT_TOOL_NAME.to_owned(),
-        description: "Record a deployment or change event marker in OneUptime for deploy regression and incident correlation.".to_owned(),
-        input_schema: record_deployment_input_schema(),
-        // `writeToolAnnotations({ openWorld: false })`.
-        annotations: ToolAnnotations {
-            title: "Record Deployment".to_owned(),
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: false,
-            open_world_hint: false,
-        },
-        access: McpToolAccess::Write,
-        operation: McpOperation::Custom,
-        table_name: None,
-        crud_api_path: None,
-        required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
-        is_analytics: false,
-    }, McpToolDescriptor {
         name: LIST_AI_INSIGHTS_TOOL_NAME.to_owned(),
         description: "List proactive AI Insights findings (deploy regressions, exceptions, latency, drift) or fetch one insight by insightId with evidence and triage summary.".to_owned(),
         input_schema: list_ai_insights_input_schema(),
@@ -221,7 +202,6 @@ pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
         table_name: None,
         crud_api_path: None,
         required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
         is_analytics: false,
     }, McpToolDescriptor {
         name: LIST_CODE_TASKS_TOOL_NAME.to_owned(),
@@ -240,7 +220,6 @@ pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
         table_name: None,
         crud_api_path: None,
         required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
         is_analytics: false,
     }, McpToolDescriptor {
         name: LIST_AUTO_REMEDIATION_SUGGESTIONS_TOOL_NAME.to_owned(),
@@ -259,45 +238,6 @@ pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
         table_name: None,
         crud_api_path: None,
         required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
-        is_analytics: false,
-    }, McpToolDescriptor {
-        name: CONFIRM_OR_DISMISS_INSIGHT_TOOL_NAME.to_owned(),
-        description: "Record a Confirmed or Dismissed verdict on an AI Insight. Dismissing closes the insight; confirming a dismissed insight reopens it.".to_owned(),
-        input_schema: confirm_or_dismiss_insight_input_schema(),
-        // `writeToolAnnotations({ idempotent: true, openWorld: false })`.
-        annotations: ToolAnnotations {
-            title: "Confirm or Dismiss AI Insight".to_owned(),
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: true,
-            open_world_hint: false,
-        },
-        access: McpToolAccess::Write,
-        operation: McpOperation::Custom,
-        table_name: None,
-        crud_api_path: None,
-        required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
-        is_analytics: false,
-    }, McpToolDescriptor {
-        name: START_CODE_TASK_TOOL_NAME.to_owned(),
-        description: "Start an AI Code Task in a connected repository to investigate or fix code and open a pull request. Checks CodeTaskAccess and Project.enableAi.".to_owned(),
-        input_schema: start_code_task_input_schema(),
-        // `writeToolAnnotations({ openWorld: true })`.
-        annotations: ToolAnnotations {
-            title: "Start Code Task".to_owned(),
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: false,
-            open_world_hint: true,
-        },
-        access: McpToolAccess::Write,
-        operation: McpOperation::Custom,
-        table_name: None,
-        crud_api_path: None,
-        required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
         is_analytics: false,
     }, McpToolDescriptor {
         name: GET_AI_OUTCOMES_TOOL_NAME.to_owned(),
@@ -316,45 +256,6 @@ pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
         table_name: None,
         crud_api_path: None,
         required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
-        is_analytics: false,
-    }, McpToolDescriptor {
-        name: TRIGGER_RUNBOOK_TOOL_NAME.to_owned(),
-        description: "Start a Runbook execution in this project, optionally linked to an incident, alert, or maintenance event, with optional JSON inputs.".to_owned(),
-        input_schema: trigger_runbook_input_schema(),
-        // `writeToolAnnotations({ openWorld: true })`.
-        annotations: ToolAnnotations {
-            title: "Trigger Runbook".to_owned(),
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: false,
-            open_world_hint: true,
-        },
-        access: McpToolAccess::Write,
-        operation: McpOperation::Custom,
-        table_name: None,
-        crud_api_path: None,
-        required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
-        is_analytics: false,
-    }, McpToolDescriptor {
-        name: TRIGGER_WORKFLOW_TOOL_NAME.to_owned(),
-        description: "Schedule an immediate Workflow execution in this project with optional trigger data and dry-run mode.".to_owned(),
-        input_schema: trigger_workflow_input_schema(),
-        // `writeToolAnnotations({ openWorld: true })`.
-        annotations: ToolAnnotations {
-            title: "Trigger Workflow".to_owned(),
-            read_only_hint: false,
-            destructive_hint: true,
-            idempotent_hint: false,
-            open_world_hint: true,
-        },
-        access: McpToolAccess::Write,
-        operation: McpOperation::Custom,
-        table_name: None,
-        crud_api_path: None,
-        required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
         is_analytics: false,
     }, McpToolDescriptor {
         name: GET_PULL_REQUEST_PRODUCTION_VERDICT_TOOL_NAME.to_owned(),
@@ -373,7 +274,96 @@ pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
         table_name: None,
         crud_api_path: None,
         required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
+        is_analytics: false,
+    }, McpToolDescriptor {
+        name: RECORD_DEPLOYMENT_TOOL_NAME.to_owned(),
+        description: "Record a deployment or change event marker in OneUptime for deploy regression and incident correlation.".to_owned(),
+        input_schema: record_deployment_input_schema(),
+        // `writeToolAnnotations({ openWorld: false })`.
+        annotations: ToolAnnotations {
+            title: "Record Deployment".to_owned(),
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: false,
+        },
+        access: McpToolAccess::Write,
+        operation: McpOperation::Custom,
+        table_name: None,
+        crud_api_path: None,
+        required_permissions: Vec::new(),
+        is_analytics: false,
+    }, McpToolDescriptor {
+        name: TRIGGER_RUNBOOK_TOOL_NAME.to_owned(),
+        description: "Start a Runbook execution in this project, optionally linked to an incident, alert, or maintenance event, with optional JSON inputs.".to_owned(),
+        input_schema: trigger_runbook_input_schema(),
+        // `writeToolAnnotations({ openWorld: true })`.
+        annotations: ToolAnnotations {
+            title: "Trigger Runbook".to_owned(),
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+        access: McpToolAccess::Write,
+        operation: McpOperation::Custom,
+        table_name: None,
+        crud_api_path: None,
+        required_permissions: Vec::new(),
+        is_analytics: false,
+    }, McpToolDescriptor {
+        name: TRIGGER_WORKFLOW_TOOL_NAME.to_owned(),
+        description: "Schedule an immediate Workflow execution in this project with optional trigger data and dry-run mode.".to_owned(),
+        input_schema: trigger_workflow_input_schema(),
+        // `writeToolAnnotations({ openWorld: true })`.
+        annotations: ToolAnnotations {
+            title: "Trigger Workflow".to_owned(),
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+        access: McpToolAccess::Write,
+        operation: McpOperation::Custom,
+        table_name: None,
+        crud_api_path: None,
+        required_permissions: Vec::new(),
+        is_analytics: false,
+    }, McpToolDescriptor {
+        name: CONFIRM_OR_DISMISS_INSIGHT_TOOL_NAME.to_owned(),
+        description: "Record a Confirmed or Dismissed verdict on an AI Insight. Dismissing closes the insight; confirming a dismissed insight reopens it.".to_owned(),
+        input_schema: confirm_or_dismiss_insight_input_schema(),
+        // `writeToolAnnotations({ idempotent: true, openWorld: false })`.
+        annotations: ToolAnnotations {
+            title: "Confirm or Dismiss AI Insight".to_owned(),
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: true,
+            open_world_hint: false,
+        },
+        access: McpToolAccess::Write,
+        operation: McpOperation::Custom,
+        table_name: None,
+        crud_api_path: None,
+        required_permissions: Vec::new(),
+        is_analytics: false,
+    }, McpToolDescriptor {
+        name: START_CODE_TASK_TOOL_NAME.to_owned(),
+        description: "Start an AI Code Task in a connected repository to investigate or fix code and open a pull request. Checks CodeTaskAccess and Project.enableAi.".to_owned(),
+        input_schema: start_code_task_input_schema(),
+        // `writeToolAnnotations({ openWorld: true })`.
+        annotations: ToolAnnotations {
+            title: "Start Code Task".to_owned(),
+            read_only_hint: false,
+            destructive_hint: true,
+            idempotent_hint: false,
+            open_world_hint: true,
+        },
+        access: McpToolAccess::Write,
+        operation: McpOperation::Custom,
+        table_name: None,
+        crud_api_path: None,
+        required_permissions: Vec::new(),
         is_analytics: false,
     }, McpToolDescriptor {
         name: WATCH_PULL_REQUEST_IN_PRODUCTION_TOOL_NAME.to_owned(),
@@ -392,7 +382,6 @@ pub fn closed_loop_tool_descriptors() -> Vec<McpToolDescriptor> {
         table_name: None,
         crud_api_path: None,
         required_permissions: Vec::new(),
-        readable_columns: Vec::new(),
         is_analytics: false,
     }]
 }
@@ -934,16 +923,9 @@ async fn create_change_event(
     Err(route_refusal(&response))
 }
 
-/// What a route refused, as `mapErrorToApiError` tells what the service threw: the route
-/// answers a refused permission with OneUptime's 422, which a closed-loop tool tells as a 403
-/// (`NotAuthorizedException`).
+/// What a route refused, as `mapErrorToApiError` tells what the service threw.
 fn route_refusal(response: &McpApiResponse) -> McpToolFailure {
-    let status = if response.status == 422 {
-        403
-    } else {
-        response.status
-    };
-    redacted_refusal(status, &response.error_message())
+    redacted_refusal(response.status, &response.error_message())
 }
 
 /// A link to `sub_path` of the project's dashboard (`buildDashboardUrl`); none without a
@@ -964,8 +946,10 @@ fn dashboard_url(base: Option<&str>, project_id: &str, sub_path: &str) -> Option
 // Refusals
 // ============================================================================
 
-/// A refusal met while running, as `mapErrorToApiError` tells one: its words redacted.
+/// A refusal met while running, as `mapErrorToApiError` tells one: its words redacted, and a
+/// refused permission, OneUptime's 422, a 403, whose advice is to ask for the permission.
 fn redacted_refusal(status: u16, message: &str) -> McpToolFailure {
+    let status = if status == 422 { 403 } else { status };
     let message = if message.is_empty() {
         "Closed-loop tool execution failed."
     } else {

@@ -33,6 +33,8 @@ struct ClaimedAdvanceContext<'a> {
     rules: &'a [EscalationRuleRecord],
     options: AdvanceOptions<'a>,
     claim_at: DateTime<Utc>,
+    /// When the wait of the level the run is on would have run out.
+    wait_ends_at: DateTime<Utc>,
     default_due_at: DateTime<Utc>,
     now: DateTime<Utc>,
 }
@@ -69,13 +71,12 @@ impl LevelsAhead {
                 .first()
                 .is_some_and(|first| log.last_executed_escalation_rule_order > first.order),
         };
-        // A test page that does not walk the policy (#13876) pages its first level that reaches
-        // somebody, and ends once that one's wait is over.
-        let levels = if log.is_test_page && !log.walks_escalation && on_rule_id.is_some() {
-            Vec::new()
-        } else {
-            next_rules_after(rules, log.last_executed_escalation_rule_order, on_rule_id)
-        };
+        let last_order = log.last_executed_escalation_rule_order;
+        let mut levels = next_rules_after(rules, last_order, on_rule_id);
+        if log.tests_first_level_only() {
+            let is_on_no_level_yet = on_rule_id.is_none() && last_order == 0;
+            levels.truncate(usize::from(is_on_no_level_yet));
+        }
         Self {
             levels,
             pass_reached: on_rule_id.is_some()
@@ -140,6 +141,8 @@ struct LinesSoFar {
     skipped: HashSet<(String, Option<String>, PagedThrough)>,
     /// Its lines about people it was paging, by person.
     sending: HashMap<String, String>,
+    /// Whom it paged, in that order.
+    paged: Vec<String>,
 }
 
 impl LinesSoFar {
@@ -203,6 +206,10 @@ impl EscalationEngine {
         execution_log_id: &str,
         options: AdvanceOptions<'_>,
     ) -> Result<AdvanceOutcome, DomainError> {
+        let options = AdvanceOptions {
+            cache: options.cache.or(self.cache.as_deref()),
+            ..options
+        };
         let AdvanceOptions {
             immediate,
             not_delivered,
@@ -241,28 +248,22 @@ impl EscalationEngine {
             .await?
             .ok_or_else(|| DomainError::NotFound("On-call duty policy not found.".to_string()))?;
         let rules = self.oncall_store.list_escalation_rules(&policy.id).await?;
-        if let Some(level) = not_delivered {
-            let is_on_it = log
-                .last_executed_escalation_rule_id
-                .as_deref()
-                .is_some_and(|on| on.eq_ignore_ascii_case(&level.rule_id));
+        if not_delivered.is_some() {
             let is_last = next_rules_after(
                 &rules,
                 log.last_executed_escalation_rule_order,
                 log.last_executed_escalation_rule_id.as_deref(),
             )
             .is_empty();
-            if !is_on_it || is_last || log.is_test_page {
+            if is_last || log.is_test_page {
                 return Ok(unclaimed(log));
             }
         }
 
         // Atomic CAS claim on `last_escalation_rule_executed_at`.
         let prev_at = log.last_escalation_rule_executed_at;
-        let default_due_at = timing::get_due_moment(
-            Some(wait_from(prev_at.unwrap_or(log.created_at)).ends_at()),
-            now,
-        );
+        let wait_ends_at = wait_from(prev_at.unwrap_or(log.created_at)).ends_at();
+        let default_due_at = timing::get_due_moment(Some(wait_ends_at), now);
         // Guarantee a strictly fresh claim timestamp if the clock didn't move yet.
         let claim_at = match prev_at {
             Some(prev) if now <= prev => prev + Duration::milliseconds(1),
@@ -271,12 +272,13 @@ impl EscalationEngine {
         let claimed = self
             .oncall_store
             .claim_escalation_advance(&log.id, prev_at, claim_at)
-            .await?;
-        if !claimed {
+            .await;
+        if matches!(claimed, Ok(false)) {
             let latest = self.oncall_store.get_execution_log(&log.id).await?;
             return Ok(unclaimed(latest.unwrap_or(log)));
         }
-        // Kept by whoever won the claim alone: the marker is the run's, not the claim's.
+        // Kept by whoever won the claim alone: the marker is the run's, not the claim's. Or by
+        // one whom the database did not answer: the claim may stand, and the job gives it back.
         if let Some(c) = cache {
             let move_on_marker = MoveOnInFlight {
                 claimed_at: claim_at,
@@ -289,6 +291,7 @@ impl EscalationEngine {
             };
             keep_move_on_in_flight(c, &log.id, &move_on_marker).await;
         }
+        claimed?;
         let before_claim = log.clone();
         let res = self
             .advance_claimed(
@@ -298,6 +301,7 @@ impl EscalationEngine {
                     rules: &rules,
                     options,
                     claim_at,
+                    wait_ends_at,
                     default_due_at,
                     now,
                 },
@@ -329,6 +333,7 @@ impl EscalationEngine {
             rules,
             options,
             claim_at,
+            wait_ends_at,
             default_due_at,
             now,
         } = ctx;
@@ -344,11 +349,10 @@ impl EscalationEngine {
         let mut level_at = claim_at;
         // The level none of whose pages was delivered says so, before the next: best-effort,
         // the next is paged regardless.
-        let undelivered = not_delivered.and_then(|level| {
-            rules
-                .iter()
-                .find(|rule| rule.id.eq_ignore_ascii_case(&level.rule_id))
-        });
+        let undelivered = not_delivered
+            .filter(|level| !level.is_escalated)
+            .and_then(|level| level.place.rule_id.as_deref())
+            .and_then(|id| rules.iter().find(|rule| rule.id.eq_ignore_ascii_case(id)));
         if let Some(rule) = undelivered {
             if let Err(err) = self
                 .add_level_line(
@@ -491,8 +495,8 @@ impl EscalationEngine {
                 }
 
                 // An answer, or a move to another level, that came while it paged stands.
-                cur_log.status_message = page_again_message
-                    .unwrap_or_else(|| format!("Executed level '{}'.", rule.name));
+                cur_log.status_message =
+                    page_again_message.unwrap_or_else(|| level_paged_message(&cur_log, &rule));
                 let status = if self
                     .oncall_store
                     .write_run_progress(&cur_log, &place)
@@ -519,9 +523,9 @@ impl EscalationEngine {
             // From a level none of whose pages was delivered, past levels that paged nobody, to
             // the end of the pass: the run goes on from here when that level's own wait would
             // have run out, as it would have.
-            if let Some(level) = not_delivered {
+            if not_delivered.is_some() {
                 cur_log.execute_next_escalation_rule_in_minutes =
-                    whole_minutes_until(claim_at, level.wait_ends_at);
+                    whole_minutes_until(claim_at, wait_ends_at);
                 cur_log.status_message = NOBODY_LATER_PAGED_MESSAGE.to_string();
                 if !self
                     .oncall_store
@@ -718,6 +722,7 @@ impl EscalationEngine {
                 }),
             ..LevelPaging::default()
         };
+        let mut people = std::mem::take(&mut so_far.paged);
         for step in steps {
             // In the order it takes them, each with the moment it does.
             let at = self.clock.now().max(level_started_at);
@@ -736,14 +741,14 @@ impl EscalationEngine {
                 target,
                 rule: Some(rule),
                 level_started_at: Some(level_started_at),
-                may_merge: !log.is_test_page,
             };
             match self.page_person(log, person, at).await? {
-                PersonPaged::Reached => paging.paged_user_ids.push(uid),
-                PersonPaged::Merged { .. } => paging.merged_user_ids.push(uid),
+                PersonPaged::Reached => paging.paged_user_ids.push(uid.clone()),
+                PersonPaged::Merged { .. } => paging.merged_user_ids.push(uid.clone()),
                 PersonPaged::NotSent => {}
                 PersonPaged::RunOver => break,
             }
+            people.push(uid);
             if let (Some(c), Some(level)) = (cache, in_flight.as_deref_mut()) {
                 let now = self.clock.now();
                 if now - level.heartbeat_at >= HEARTBEAT_EVERY {
@@ -752,15 +757,33 @@ impl EscalationEngine {
                 }
             }
         }
+        self.oncall_store.give_role_of_policy(log, &people);
         // Record `firstPagedAt` on the Incident/Alert/Episode once the first real page goes out
         // (`#14414` Finding 4h).
         if !log.is_test_page && !log.is_observer_page && !paging.reached_nobody() {
-            let _ = self
-                .oncall_store
-                .record_first_paged_at(log.record_kind, &log.record_id, now)
-                .await;
+            self.keep_first_page(log, now).await;
         }
         Ok(paging)
+    }
+
+    /// Keeps when somebody was first paged about the record of `run`, unless a page before this
+    /// one did. The page went out: what goes wrong is logged.
+    pub(in crate::escalation) async fn keep_first_page(
+        &self,
+        run: &ExecutionLogRecord,
+        at: DateTime<Utc>,
+    ) {
+        let kept = self
+            .oncall_store
+            .record_first_paged_at(run.record_kind, &run.record_id, at)
+            .await;
+        if let Err(err) = kept {
+            tracing::error!(
+                execution_log_id = %run.id,
+                error = %err,
+                "Could not record when the record was first paged"
+            );
+        }
     }
 
     /// The lines of the level `rule` the run has written since it started.
@@ -794,8 +817,12 @@ impl EscalationEngine {
                 so_far
                     .skipped
                     .insert((line.status_message, user_id, through));
-            } else if let Some(user_id) = user_id.filter(|_| line.status == "Executing") {
-                so_far.sending.insert(user_id, line.id);
+            } else if let Some(user_id) = user_id {
+                if line.status == "Executing" {
+                    so_far.sending.insert(user_id, line.id);
+                } else {
+                    so_far.paged.push(user_id);
+                }
             }
         }
         Ok(so_far)
@@ -808,7 +835,7 @@ impl EscalationEngine {
     /// naming that line), and only then is the page handed to the dispatcher, which finds it
     /// and runs the person's notification rules that are due: each rule claims its run on the
     /// page and writes its own notification. Their open page about the same record from another
-    /// run stands for it when it may (`person.may_merge`): both say which run is paging them
+    /// run stands for it when it may ([`Self::cover_of`]): both say which run is paging them
     /// already, and nothing is sent. A page that reaches nobody ends in error with its line,
     /// saying so (`isOnCallPageLineReached`); one whose start failed stays open and is started
     /// again, so the level is paging the person.
@@ -873,24 +900,17 @@ impl EscalationEngine {
         if is_paged_by_level {
             return Ok(PageWritten::Settled(PersonPaged::Reached));
         }
-        let cover = if person.may_merge {
-            self.page_standing_for(log, uid, &pages).await?
-        } else {
-            None
-        };
-        // What the line and the page say: a merged page says, on both, which policy is
-        // paging the person already (`recordMergedPage`); any other is sending, and
-        // scheduled (`startUserNotificationRulesExecution`).
+        let cover = self.cover_of(log, uid, &pages).await;
+        // What the line and the page say: a merged page says, on both, what is paging the
+        // person already (`recordMergedPage`); any other is sending, and scheduled
+        // (`startUserNotificationRulesExecution`).
         let (status, page_message, line_status, line_message) = match &cover {
-            Some((_, of_run)) => {
-                let merged = self.merged_line_of(of_run.as_ref()).await?;
-                (
-                    UserNotificationExecutionStatus::AlreadyPaged,
-                    merged.clone(),
-                    "Already Paged",
-                    merged,
-                )
-            }
+            Some(cover) => (
+                UserNotificationExecutionStatus::AlreadyPaged,
+                cover.message.clone(),
+                "Already Paged",
+                cover.message.clone(),
+            ),
             None => (
                 UserNotificationExecutionStatus::Scheduled,
                 PAGE_SCHEDULED_MESSAGE.to_string(),
@@ -947,7 +967,7 @@ impl EscalationEngine {
                 status,
                 merged_into_user_on_call_log_id: cover
                     .as_ref()
-                    .map(|(primary, _)| primary.id.clone()),
+                    .map(|cover| cover.user_on_call_log_id.clone()),
                 status_message: Some(page_message),
                 seen_at: None,
                 acknowledged_at: None,
@@ -956,8 +976,8 @@ impl EscalationEngine {
             })
             .await?;
         Ok(match cover {
-            Some((primary, _)) => PageWritten::Settled(PersonPaged::Merged {
-                cover_execution_log_id: primary.execution_log_id.clone(),
+            Some(cover) => PageWritten::Settled(PersonPaged::Merged {
+                cover_execution_log_id: cover.execution_log_id,
             }),
             None => PageWritten::ToSend { page_id, line_id },
         })
@@ -995,7 +1015,7 @@ impl EscalationEngine {
                 true
             }
             Ok(DispatchPageOutcome::StartsLater) => true,
-            Ok(DispatchPageOutcome::NotSent(_)) => false,
+            Ok(DispatchPageOutcome::NotSent) => false,
             Err(error) => {
                 tracing::error!(execution_log_id = %log.id, user_id = %uid, %error, "Could not start a person's page; it is started again");
                 true
@@ -1044,57 +1064,6 @@ impl EscalationEngine {
                 .await?;
         }
         Ok(())
-    }
-
-    /// The person's open page about the run's record from another run that stands for a page of
-    /// theirs in `log`, the first written, and the run it is of. Never an observer's or a
-    /// test's: whoever they reach is not asked to answer.
-    async fn page_standing_for<'a>(
-        &self,
-        log: &ExecutionLogRecord,
-        user_id: &str,
-        pages: &'a [UserOnCallLogRecord],
-    ) -> Result<Option<(&'a UserOnCallLogRecord, Option<ExecutionLogRecord>)>, DomainError> {
-        for page in open_pages_about_run_record(log, user_id, pages) {
-            let run = self
-                .oncall_store
-                .get_execution_log(&page.execution_log_id)
-                .await?;
-            if run
-                .as_ref()
-                .is_none_or(|run| !run.is_observer_page && !run.is_test_page)
-            {
-                return Ok(Some((page, run)));
-            }
-        }
-        Ok(None)
-    }
-
-    /// The line of a page merged into one of `run`, naming who is paging the person already
-    /// (`getOnCallPageMergedLine`): the policy whose run it is, or the workflow whose step paged
-    /// them directly.
-    async fn merged_line_of(
-        &self,
-        run: Option<&ExecutionLogRecord>,
-    ) -> Result<String, DomainError> {
-        let workflow_name = run
-            .filter(|run| run.on_call_duty_policy_id.trim().is_empty())
-            .and_then(|run| run.triggered_by_workflow_name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        if let Some(name) = workflow_name {
-            return Ok(get_on_call_page_merged_line(&OnCallPageCoverName {
-                kind: OnCallPageCoverKind::WorkflowPage,
-                name: Some(name.to_string()),
-            }));
-        }
-        let policy_id = run
-            .map(|run| run.on_call_duty_policy_id.as_str())
-            .unwrap_or_default();
-        let policy = self.oncall_store.get_policy(policy_id).await?;
-        Ok(merged_page_message(
-            policy.as_ref().map(|policy| policy.name.as_str()),
-        ))
     }
 
     /// Ends a page the dispatcher could not send, when the dispatcher wrote nothing about it -
@@ -1155,9 +1124,10 @@ impl EscalationEngine {
             .await
     }
 
-    /// How a run that went through every level ends (`OnCallEscalationAdvance.endAfterEveryRule`):
-    /// as one that reached nobody when no line of it reached anybody, else completed - in a
-    /// test's words for a test page, and saying so when everybody it reached passed it on.
+    /// How a run that went through every level it had to page ends
+    /// (`OnCallEscalationAdvance.endAfterEveryRule`): as one that reached nobody when no line of
+    /// it reached anybody, else completed - in a test's words for a test page, and saying so
+    /// when everybody it reached passed it on.
     pub(in crate::escalation) async fn ending_of(
         &self,
         log: &ExecutionLogRecord,
@@ -1177,9 +1147,15 @@ impl EscalationEngine {
             })
             .collect();
         if reached.is_empty() {
+            let was_on_level = log.last_executed_escalation_rule_id.is_some();
+            let message = if log.tests_first_level_only() && was_on_level {
+                TEST_PAGE_FIRST_LEVEL_REACHED_NOBODY_MESSAGE
+            } else {
+                RUN_NOBODY_NOTIFIED_MESSAGE
+            };
             return Ok((
                 OnCallDutyPolicyStatus::ExecutionCompletedNoOneNotified,
-                RUN_NOBODY_NOTIFIED_MESSAGE,
+                message,
             ));
         }
         let passed_on: HashSet<&str> = reached
@@ -1192,7 +1168,7 @@ impl EscalationEngine {
             .all(|(user, _)| passed_on.contains(user.as_str()))
         {
             "Execution completed: everybody it paged escalated it."
-        } else if log.is_test_page {
+        } else if log.is_test_page && log.walks_escalation {
             "Test ended: it went through every escalation level and nobody acknowledged it."
         } else {
             RUN_WENT_THROUGH_EVERY_RULE_MESSAGE
@@ -1201,13 +1177,25 @@ impl EscalationEngine {
     }
 }
 
+/// What a run says once `rule`, its level, was paged.
+pub(super) fn level_paged_message(log: &ExecutionLogRecord, rule: &EscalationRuleRecord) -> String {
+    if log.tests_first_level_only() {
+        TEST_PAGE_SENT_TO_FIRST_LEVEL_MESSAGE.to_string()
+    } else {
+        format!("Executed level '{}'.", rule.name)
+    }
+}
+
 /// How long a run waits on a level for an answer before it moves on. A test page never waits
-/// longer than two minutes (`TEST_PAGE_MAX_ESCALATE_AFTER_MINUTES`, #14414 F4i).
+/// longer than two minutes (`TEST_PAGE_MAX_ESCALATE_AFTER_MINUTES`, #14414 F4i) - but a test of
+/// the first level alone, which has no level to move on to, waits as long as a test does.
 pub(in crate::escalation) fn level_wait(
     log: &ExecutionLogRecord,
     rule: &EscalationRuleRecord,
 ) -> i64 {
-    if log.is_test_page {
+    if log.tests_first_level_only() {
+        TEST_PAGE_ANSWER_MINUTES
+    } else if log.is_test_page {
         rule.escalate_after_in_minutes.min(2)
     } else {
         rule.escalate_after_in_minutes

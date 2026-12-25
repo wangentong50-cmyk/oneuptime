@@ -42,7 +42,8 @@ use ou_notifications::email_store::PgEmailStore;
 use ou_notifications::email_templates::{EmailEnvelope, EmailRenderSettings};
 use ou_notifications::messaging_push::{ExpoPushClient, TelegramClient};
 use ou_notifications::model_hooks::{
-    register_model_hooks, INCOMING_CALL_POLICY_ESCALATION_RULE_TABLE, INCOMING_CALL_POLICY_TABLE,
+    register_model_hooks, INCOMING_CALL_POLICY_ESCALATION_RULE_TABLE,
+    INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL, INCOMING_CALL_POLICY_TABLE,
     USER_INCOMING_CALL_NUMBER_TABLE, WORKSPACE_NOTIFICATION_SUMMARY_TABLE,
     WORKSPACE_USER_GROUP_TABLE,
 };
@@ -294,7 +295,7 @@ async fn telegram_setup_routes_gate_master_admin_and_webhook_links_user_from_glo
         &app,
         "/api/notification/telegram/connect",
         &owner_hdr_refs,
-        &json!({ "botToken": "123456:ABCDEF-bot-token" }),
+        &json!({ "botToken": "123456:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789" }),
     )
     .await?;
     assert_eq!(forbidden.status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -309,7 +310,7 @@ async fn telegram_setup_routes_gate_master_admin_and_webhook_links_user_from_glo
         &app,
         "/api/notification/telegram/connect",
         &admin_hdr_refs,
-        &json!({ "botToken": "123456:ABCDEF-bot-token" }),
+        &json!({ "botToken": "123456:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789" }),
     )
     .await?;
     assert_eq!(
@@ -753,12 +754,13 @@ async fn wave3_model_hooks_validate_hotline_workspace_and_incoming_call_numbers(
         .unwrap_or_default();
     assert_eq!(code.len(), 64);
 
-    // 2. IncomingCallPolicyHooks rejects invalid repeatPolicyIfNoOneAnswersTimes (9)
+    // 2. IncomingCallPolicyHooks rejects a policy that rings again no times
     let mut bad_policy = PgRow::new();
     bad_policy.insert("projectId".to_owned(), json!(project_id.to_string()));
     bad_policy.insert("name".to_owned(), json!("Bad Policy"));
     bad_policy.insert("slug".to_owned(), json!("bad-policy"));
-    bad_policy.insert("repeatPolicyIfNoOneAnswersTimes".to_owned(), json!(9));
+    bad_policy.insert("repeatPolicyIfNoOneAnswers".to_owned(), json!(true));
+    bad_policy.insert("repeatPolicyIfNoOneAnswersTimes".to_owned(), json!(0));
     let err = service
         .create(
             table_desc(INCOMING_CALL_POLICY_TABLE)?,
@@ -767,13 +769,16 @@ async fn wave3_model_hooks_validate_hotline_workspace_and_incoming_call_numbers(
             vec![],
         )
         .await;
-    assert!(err.is_err(), "repeatPolicyIfNoOneAnswersTimes=9 must fail");
+    assert_eq!(
+        err.err().map(|err| err.to_string()).as_deref(),
+        Some(INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL)
+    );
 
     let mut good_policy = PgRow::new();
     good_policy.insert("projectId".to_owned(), json!(project_id.to_string()));
     good_policy.insert("name".to_owned(), json!("Hotline Main"));
     good_policy.insert("slug".to_owned(), json!("hotline-main"));
-    good_policy.insert("greetingLanguage".to_owned(), json!("en-US"));
+    good_policy.insert("greetingLanguage".to_owned(), json!("en"));
     good_policy.insert("repeatPolicyIfNoOneAnswersTimes".to_owned(), json!(2));
     let created_policy = service
         .create(
@@ -888,7 +893,7 @@ async fn wave3_model_hooks_validate_hotline_workspace_and_incoming_call_numbers(
     bad_sum.insert("summaryItems".to_owned(), json!(["ActiveIncidents"]));
     bad_sum.insert(
         "recurringInterval".to_owned(),
-        json!({ "intervalType": "Weeks", "intervalCount": 1 }),
+        json!({ "_type": "Recurring", "value": { "intervalType": "Week", "intervalCount": 1 } }),
     );
     bad_sum.insert("numberOfDaysOfData".to_owned(), json!(400));
     assert!(service
@@ -910,7 +915,7 @@ async fn wave3_model_hooks_validate_hotline_workspace_and_incoming_call_numbers(
     good_sum.insert("summaryItems".to_owned(), json!(["ActiveIncidents"]));
     good_sum.insert(
         "recurringInterval".to_owned(),
-        json!({ "intervalType": "Weeks", "intervalCount": 1 }),
+        json!({ "_type": "Recurring", "value": { "intervalType": "Week", "intervalCount": 1 } }),
     );
     good_sum.insert("numberOfDaysOfData".to_owned(), json!(7));
     good_sum.insert("isEnabled".to_owned(), json!(true));

@@ -3,9 +3,10 @@
 use super::*;
 use crate::aws_firehose_metrics::StreamedSeriesMemory;
 use crate::dsym::{DsymStore, DsymStoreBackend, DsymUploadWorker, PgDsymStore};
+use crate::kubernetes_cost::KubernetesCostTable;
 use crate::secondary_stores::{
-    DedupClaimOutcome, DedupNamespace, DedupStore, PgSecondaryFeedStore, SecondaryFeedStore,
-    ValkeyDedupStore,
+    CacheDedupStore, DedupClaimOutcome, DedupNamespace, DedupStore, PgSecondaryFeedStore,
+    SecondaryFeedStore,
 };
 use crate::telemetry_writer::{
     WriterSheds, DEFAULT_WRITER_CONCURRENT_INSERTS, DEFAULT_WRITER_MAX_INFLIGHT_BYTES,
@@ -13,11 +14,11 @@ use crate::telemetry_writer::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ou_cache::{CacheBackend, LocalCacheBackend, ServerCache};
 use ou_db_ch::{ClickHouseError, IngestBuffer, WalRecord};
 use ou_jobs::{list_job, EnqueueJob, JobError, ListItems, PgJobQueue};
 use ou_monitor::snmp_trap_queue::SNMP_TRAP_LISTS_QUEUE;
 use ou_telemetry::auth::{BudgetSignal, IngestionBudgetGate, QueueShedder};
-use ou_telemetry::cloud_stream_readings::{CloudStreamReadingsStore, ValkeyStreamReadingsStore};
 use ou_telemetry::ingest_refusals::{
     count_key_refusal, queue_refusal_surface, TelemetryIngestRefusalReason,
 };
@@ -361,13 +362,12 @@ impl From<JobError> for JobEnqueueError {
 /// on its MonitorIngest queue, whose backlog the ingest's
 /// `/metrics/queue-size` answers. The Worker, Workflow and other queues are
 /// another tier's, counted by its own endpoint, as Node counts them.
-pub const INGEST_JOB_QUEUES: [&str; 22] = [
+pub const INGEST_JOB_QUEUES: [&str; 21] = [
     "MonitorIngest",
     "probe-offline-report",
     SNMP_TRAP_LISTS_QUEUE,
     "probe-monitor-test",
     "probe-network-device-poll",
-    "probe-network-device-poll-batch",
     "probe-network-device-diagnostic",
     "probe-packet-capture-capability",
     "probe-packet-capture",
@@ -693,7 +693,7 @@ pub struct TelemetryState {
     pub dsym_store: Option<Arc<dyn DsymStoreBackend>>,
     /// Serialized off-loop worker bounding concurrent dSYM uploads (429 + Retry-After).
     pub dsym_worker: Arc<DsymUploadWorker>,
-    /// Optional distributed deduplication store (e.g. [`ValkeyDedupStore`]); overrides in-memory ledgers when set.
+    /// Optional deduplication store (e.g. [`CacheDedupStore`]); overrides in-memory ledgers when set.
     pub distributed_dedup: Option<Arc<dyn DedupStore>>,
     /// Optional production specialized-feed store (e.g. [`PgSecondaryFeedStore`]); overrides `side_effects` when set.
     pub feed_store: Option<Arc<dyn SecondaryFeedStore>>,
@@ -724,12 +724,15 @@ pub struct TelemetryState {
     /// The project's threat intelligence, which marks the security events that name one of its
     /// indicators. `None` marks none.
     pub threat_stamps: Option<Arc<dyn crate::secondary::ThreatStamps>>,
+    /// The table of Kubernetes costs, looked at before a cluster's report is added to it. `None`
+    /// adds each report as it comes.
+    pub kubernetes_costs: Option<KubernetesCostTable>,
     /// Per-process memory of each connection's resources' fewest streamed AWS dimensions
     /// (`StreamedSeriesMemory`, 1h TTL, 20,000 entries).
     pub aws_stream_series_memory: Arc<Mutex<StreamedSeriesMemory>>,
-    /// Optional Valkey/in-memory store for AWS metric stream reading minutes
-    /// (`CloudStreamReadings`).
-    pub stream_readings: Option<Arc<dyn CloudStreamReadingsStore>>,
+    /// The server's cache, which keeps the readings that AWS metric streams deliver until the
+    /// connection is read (`CloudStreamReadings`).
+    pub stream_readings: Arc<dyn CacheBackend>,
 }
 
 impl std::fmt::Debug for TelemetryState {
@@ -790,30 +793,25 @@ impl TelemetryState {
             writer_insert_turns: Arc::new(Semaphore::new(DEFAULT_WRITER_CONCURRENT_INSERTS)),
             pushed_alerts: None,
             threat_stamps: None,
+            kubernetes_costs: None,
             aws_stream_series_memory: Arc::new(Mutex::new(StreamedSeriesMemory::new())),
-            stream_readings: None,
+            stream_readings: Arc::new(LocalCacheBackend::new(1_000)),
         };
         (state, key_store, buffer, enqueuer, oidc)
     }
 
     /// Constructs a `TelemetryState` backed by PostgreSQL (`PgJobEnqueuer`,
-    /// `PgDsymStore`, `PgSecondaryFeedStore`) and optional Valkey
-    /// (`ValkeyDedupStore`, `ValkeyStreamReadingsStore`), falling back to local
-    /// in-memory dedup/stream ledgers when Valkey is unconfigured.
+    /// `PgDsymStore`, `PgSecondaryFeedStore`) and the server's `cache`.
     pub fn postgres(
         key_store: Arc<dyn TelemetryKeyStore>,
         ingest_buffer: Arc<dyn IngestBuffer>,
         pool: PgPool,
-        valkey: Option<fred::prelude::Client>,
+        cache: Arc<dyn ServerCache>,
         gcp_oidc: Arc<dyn GcpOidcVerifier>,
         shedding: Arc<SheddingController>,
     ) -> Self {
-        let distributed_dedup: Option<Arc<dyn DedupStore>> = valkey
-            .as_ref()
-            .map(|c| Arc::new(ValkeyDedupStore::new(c.clone())) as Arc<dyn DedupStore>);
-        let stream_readings: Option<Arc<dyn CloudStreamReadingsStore>> = valkey.as_ref().map(|c| {
-            Arc::new(ValkeyStreamReadingsStore::new(c.clone())) as Arc<dyn CloudStreamReadingsStore>
-        });
+        let stream_readings: Arc<dyn CacheBackend> = cache.clone();
+        let distributed_dedup: Arc<dyn DedupStore> = Arc::new(CacheDedupStore::new(cache));
         let dsym_store: Arc<dyn DsymStoreBackend> = Arc::new(PgDsymStore::new(pool.clone()));
         let feed_store: Arc<dyn SecondaryFeedStore> =
             Arc::new(PgSecondaryFeedStore::new(pool.clone()));
@@ -830,7 +828,7 @@ impl TelemetryState {
             dsyms: Arc::new(DsymStore::new()),
             dsym_store: Some(dsym_store),
             dsym_worker: Arc::new(DsymUploadWorker::new()),
-            distributed_dedup,
+            distributed_dedup: Some(distributed_dedup),
             feed_store: Some(feed_store),
             vercel_marketplace_client_secret: None,
             otlp_service: None,
@@ -841,29 +839,16 @@ impl TelemetryState {
             writer_insert_turns: Arc::new(Semaphore::new(DEFAULT_WRITER_CONCURRENT_INSERTS)),
             pushed_alerts: None,
             threat_stamps: None,
+            kubernetes_costs: None,
             aws_stream_series_memory: Arc::new(Mutex::new(StreamedSeriesMemory::new())),
             stream_readings,
         }
     }
 
-    /// Attaches a [`CloudStreamReadingsStore`] (used by tests to inspect or inject AWS streamed
-    /// readings).
-    pub fn with_stream_readings(mut self, store: Arc<dyn CloudStreamReadingsStore>) -> Self {
-        self.stream_readings = Some(store);
-        self
-    }
-
-    /// Hands each data pipeline the PostgreSQL specialized-feed store records for the first
-    /// time to `first_seen` - the project's data pipeline owner rules, in production.
-    pub fn with_data_pipeline_first_seen(
-        mut self,
-        first_seen: Arc<dyn crate::secondary_stores::DataPipelineFirstSeen>,
-    ) -> Self {
-        if let Some(pool) = self.pg_pool.clone() {
-            self.feed_store = Some(Arc::new(
-                PgSecondaryFeedStore::new(pool).with_data_pipeline_first_seen(first_seen),
-            ));
-        }
+    /// Keeps what the specialized feeds send in `store`: in production one that writes through
+    /// the app's database service.
+    pub fn with_feed_store(mut self, store: Arc<dyn SecondaryFeedStore>) -> Self {
+        self.feed_store = Some(store);
         self
     }
 
@@ -902,6 +887,13 @@ impl TelemetryState {
         self
     }
 
+    /// Counts each window of a cluster's costs once, by what `table` holds of it.
+    #[must_use]
+    pub fn with_kubernetes_costs(mut self, table: KubernetesCostTable) -> Self {
+        self.kubernetes_costs = Some(table);
+        self
+    }
+
     /// Configures `VERCEL_MARKETPLACE_CLIENT_SECRET` used to verify Vercel Marketplace log drain signatures.
     pub fn with_vercel_marketplace_client_secret(mut self, secret: Option<String>) -> Self {
         self.vercel_marketplace_client_secret = secret
@@ -930,8 +922,8 @@ impl TelemetryState {
         self
     }
 
-    /// Claims a deduplication key using `distributed_dedup` (Valkey) when configured,
-    /// falling back to the per-feed in-memory [`DeduplicationLedger`] otherwise.
+    /// Claims a deduplication key in the server's cache, or in the per-feed in-memory
+    /// [`DeduplicationLedger`] of a state made without one.
     pub async fn claim_dedup(&self, namespace: DedupNamespace, key: &str) -> DedupClaimOutcome {
         if let Some(ref store) = self.distributed_dedup {
             return store.claim(namespace, key, namespace.default_ttl()).await;
@@ -947,8 +939,7 @@ impl TelemetryState {
         }
     }
 
-    /// Releases a claimed deduplication key in `distributed_dedup` (Valkey) or the
-    /// in-memory fallback ledger.
+    /// Releases a claimed deduplication key where [`Self::claim_dedup`] claimed it.
     pub async fn release_dedup(&self, namespace: DedupNamespace, key: &str) {
         if let Some(ref store) = self.distributed_dedup {
             store.release(namespace, key).await;

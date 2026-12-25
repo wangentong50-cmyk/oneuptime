@@ -1,6 +1,7 @@
 //! Two-factor authentication (TOTP, backup codes), security keys, passkey sign-in/enrolment, and WebAuthn registration.
 
 use super::*;
+use crate::authenticator_codes::{use_authenticator_code, EnteredCode, USED_CODE_MESSAGE};
 
 pub(super) fn primary_method_of(data: &Value) -> SignInMethod {
     if read_magic_link_token(data).is_some() {
@@ -25,11 +26,11 @@ pub(super) async fn handle_verify_totp_auth(
         Err(refusal) => return Ok(*refusal),
     };
     if let Err(refusal) = check_authenticator_code(&state, &user, data).await {
-        // Counted as a wrong code, whichever way it went wrong.
-        let reason = SignInFailureReason::WrongAuthenticatorCode;
-        let sign_in = AttemptedSignIn::by(primary_method_of(data));
-        state.record_failed_sign_in(&user.id, reason, sign_in, &meta.origin);
-        tell_owner_of_wrong_codes(&state, &user, in_a_row, data, &meta.origin).await;
+        // Refused - not a store that failed - it counts as a wrong code, whatever was wrong with it.
+        if matches!(refusal, AuthError::BadData(_)) {
+            record_wrong_authenticator_code(&state, &user, data, &meta.origin);
+            tell_owner_of_wrong_codes(&state, &user, in_a_row, data, &meta.origin).await;
+        }
         return Err(refusal);
     }
     spend_link_carried(&state, &mut user, data).await?;
@@ -40,9 +41,44 @@ pub(super) async fn handle_verify_totp_auth(
     sign_in_answer(&state, &user, &headers, &meta, device, sign_in, None).await
 }
 
+/// Records a sign-in that failed at the code of `user`'s authenticator app.
+fn record_wrong_authenticator_code(
+    state: &IdentityAppState,
+    user: &UserRecord,
+    data: &Value,
+    origin: &RequestOrigin,
+) {
+    let reason = SignInFailureReason::WrongAuthenticatorCode;
+    let sign_in = AttemptedSignIn::by(primary_method_of(data));
+    state.record_failed_sign_in(&user.id, reason, sign_in, origin);
+}
+
+/// Uses `code` up as one of `app`'s: refused when the app does not show it
+/// now, or when it was used before.
+async fn take_authenticator_code(
+    state: &IdentityAppState,
+    app: &TotpAuthenticatorRecord,
+    code: &str,
+) -> Result<(), AuthError> {
+    let used = state.challenges.as_ref();
+    let now = Utc::now().timestamp() as u64;
+    let entered = use_authenticator_code(used, &app.id, &app.secret, code, now)
+        .await
+        .map_err(|_| {
+            let (_, unavailable) = IdentityRateLimitBucket::TwoFactor.refusal_messages();
+            AuthError::ServiceUnavailable(unavailable.to_string())
+        })?;
+    let refusal = match entered {
+        EnteredCode::Right => return Ok(()),
+        EnteredCode::Wrong => TWO_FACTOR_WRONG_CODE_MESSAGE,
+        EnteredCode::Used => USED_CODE_MESSAGE,
+    };
+    Err(AuthError::BadData(refusal.to_string()))
+}
+
 /// Whether `data`'s code is one the app it names (`twoFactorAuthId`) of
-/// `user`'s shows now.
-pub(super) async fn check_authenticator_code(
+/// `user`'s shows now: it is used up by this.
+async fn check_authenticator_code(
     state: &IdentityAppState,
     user: &UserRecord,
     data: &Value,
@@ -57,12 +93,7 @@ pub(super) async fn check_authenticator_code(
         .filter(|a| a.is_verified)
         .find(|a| named.is_none_or(|id| a.id.eq_ignore_ascii_case(id)))
         .ok_or_else(|| AuthError::BadData(TWO_FACTOR_AUTHENTICATOR_GONE_MESSAGE.to_string()))?;
-    if !verify_totp_code(&authenticator.secret, code, Utc::now().timestamp() as u64) {
-        return Err(AuthError::BadData(
-            TWO_FACTOR_WRONG_CODE_MESSAGE.to_string(),
-        ));
-    }
-    Ok(())
+    take_authenticator_code(state, &authenticator, code).await
 }
 
 pub(super) async fn handle_verify_totp_enrolment(
@@ -88,13 +119,11 @@ pub(super) async fn handle_verify_totp_enrolment(
         .into_iter()
         .find(|a| !a.is_verified && a.id.eq_ignore_ascii_case(named))
         .ok_or_else(|| AuthError::BadData(TWO_FACTOR_AUTHENTICATOR_GONE_MESSAGE.to_string()))?;
-    if !verify_totp_code(&pending.secret, code, Utc::now().timestamp() as u64) {
-        let reason = SignInFailureReason::WrongAuthenticatorCode;
-        let sign_in = AttemptedSignIn::by(primary_method_of(data));
-        state.record_failed_sign_in(&user.id, reason, sign_in, &meta.origin);
-        return Err(AuthError::BadData(
-            TWO_FACTOR_WRONG_CODE_MESSAGE.to_string(),
-        ));
+    if let Err(refusal) = take_authenticator_code(&state, &pending, code).await {
+        if matches!(refusal, AuthError::BadData(_)) {
+            record_wrong_authenticator_code(&state, &user, data, &meta.origin);
+        }
+        return Err(refusal);
     }
     // Spend any carried sign-in link BEFORE mutating TOTP enrolment or backup codes (#14490).
     spend_link_carried(&state, &mut user, data).await?;
@@ -191,7 +220,10 @@ pub(super) fn tell_owner_of_backup_code_used(
     after_answer.run(async move {
         match state.store.count_unused_backup_codes(&user.id).await {
             Ok(remaining) => {
-                let event = AccountSecurityEvent::BackupCodeUsed { remaining };
+                let event = AccountSecurityEvent::BackupCodeUsed {
+                    remaining,
+                    used_for: BackupCodeUse::SignIn,
+                };
                 tell_owner(&state, &user, event, &origin);
             }
             Err(error) => {
@@ -321,7 +353,7 @@ pub(super) async fn handle_mobile_passkey_enrolment_options(
     State(state): State<Arc<IdentityAppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, ThrownRefusal> {
     assert_passkey_origin(
         headers
             .get(http::header::ORIGIN)
@@ -418,7 +450,7 @@ pub(super) async fn handle_passkey_login_options(
     headers: HeaderMap,
     meta: RequestMeta,
     body: Option<Json<Value>>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, ThrownRefusal> {
     assert_passkey_origin(
         headers
             .get(http::header::ORIGIN)
@@ -426,22 +458,24 @@ pub(super) async fn handle_passkey_login_options(
         &state.rp.origin,
     )?;
     let mobile_ctx = match body.as_ref().and_then(|Json(b)| b.get("mobileAuth")) {
-        Some(v) if !v.is_null() => {
-            let req: MobilePasskeyRequest = serde_json::from_value(v.clone()).map_err(|_| {
-                AuthError::BadData(crate::passkeys::MOBILE_PASSKEY_HANDOFF_ERROR.to_string())
-            })?;
+        Some(asked) => {
+            let req: MobilePasskeyRequest =
+                serde_json::from_value(asked.clone()).map_err(|_| {
+                    AuthError::BadData(crate::passkeys::MOBILE_PASSKEY_HANDOFF_ERROR.to_string())
+                })?;
             Some(MobilePasskeyLogin::validate_request(&req, &state.rp)?)
         }
-        _ => None,
+        None => None,
     };
 
     let (options, challenge_id) =
         generate_passkey_authentication_options(state.challenges.as_ref(), &state.rp).await?;
-    if let Some(ctx) = mobile_ctx {
-        MobilePasskeyLogin::store_challenge_context(state.challenges.as_ref(), &challenge_id, &ctx)
+    if let Some(ctx) = &mobile_ctx {
+        MobilePasskeyLogin::store_challenge_context(state.challenges.as_ref(), &challenge_id, ctx)
             .await?;
     }
-    let cookie = build_passkey_login_cookie(&challenge_id, meta.cookie_protocol);
+    let cookie =
+        build_passkey_login_cookie(&challenge_id, mobile_ctx.is_some(), meta.cookie_protocol);
     Ok(json_with_cookies(
         StatusCode::OK,
         json!({ "options": options }),
@@ -454,16 +488,32 @@ pub(super) async fn handle_passkey_login(
     headers: HeaderMap,
     meta: RequestMeta,
     Json(body): Json<Value>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, ThrownRefusal> {
     assert_passkey_origin(
         headers
             .get(http::header::ORIGIN)
             .and_then(|v| v.to_str().ok()),
         &state.rp.origin,
     )?;
-    let cookies = request_cookies(&headers);
-    let challenge_id = cookies
+    let answer = sign_in_with_passkey(&state, &headers, &meta, &body).await;
+    // The cookie is good for one sign-in, whatever became of it.
+    let spent = BuiltCookie::removal(cookie_names::PASSKEY_LOGIN, "/", meta.cookie_protocol, true);
+    Ok(attach_cookies(
+        answer.unwrap_or_else(AuthError::into_thrown_response),
+        &[spent],
+    ))
+}
+
+async fn sign_in_with_passkey(
+    state: &Arc<IdentityAppState>,
+    headers: &HeaderMap,
+    meta: &RequestMeta,
+    body: &Value,
+) -> Result<Response, AuthError> {
+    let cookies = request_cookies(headers);
+    let (challenge_id, is_mobile) = cookies
         .get(cookie_names::PASSKEY_LOGIN)
+        .map(|cookie| read_passkey_login_cookie(cookie))
         .ok_or_else(|| AuthError::BadData(crate::passkeys::PASSKEY_LOGIN_ERROR.to_string()))?;
     let expected_challenge = state
         .challenges
@@ -471,7 +521,7 @@ pub(super) async fn handle_passkey_login(
         .await?
         .ok_or_else(|| AuthError::BadData(crate::passkeys::PASSKEY_LOGIN_ERROR.to_string()))?;
 
-    let data = payload_data(&body);
+    let data = payload_data(body);
     let assertion = AuthenticationAssertionPayload::from_browser_json(&data["credential"])
         .ok_or_else(|| AuthError::BadData(crate::passkeys::PASSKEY_LOGIN_ERROR.to_string()))?;
 
@@ -489,7 +539,9 @@ pub(super) async fn handle_passkey_login(
         &cred,
         &assertion,
         true,
-    )?;
+    )
+    // What did not hold is not told: the asker has proved nothing yet.
+    .map_err(|_| AuthError::BadData(crate::passkeys::PASSKEY_LOGIN_ERROR.to_string()))?;
     if !state.store.set_webauthn_counter(&cred.id, new_cnt).await? {
         return Err(AuthError::BadData(
             crate::passkeys::PASSKEY_LOGIN_ERROR.to_string(),
@@ -503,15 +555,21 @@ pub(super) async fn handle_passkey_login(
         .filter(|u| u.is_email_verified && !u.is_blocked)
         .ok_or_else(|| AuthError::BadData(crate::passkeys::PASSKEY_LOGIN_ERROR.to_string()))?;
     // Before a mobile sign-in is handed its code.
-    assert_non_sso_sign_in_allowed(&state, &user).await?;
+    assert_non_sso_sign_in_allowed(state, &user).await?;
 
-    if let Some(mobile_ctx) = MobilePasskeyLogin::consume_challenge_context(
+    let mobile_ctx = MobilePasskeyLogin::consume_challenge_context(
         state.challenges.as_ref(),
         challenge_id,
         &state.rp,
     )
-    .await?
-    {
+    .await?;
+    // What the app started never signs the phone's browser in instead, nor the other way round.
+    if mobile_ctx.is_some() != is_mobile {
+        return Err(AuthError::BadData(
+            crate::passkeys::PASSKEY_LOGIN_ERROR.to_string(),
+        ));
+    }
+    if let Some(mobile_ctx) = mobile_ctx {
         let (_, callback_url) = MobilePasskeyLogin::create_authorization_code(
             state.challenges.as_ref(),
             &user.id,
@@ -522,14 +580,14 @@ pub(super) async fn handle_passkey_login(
         let answer = json!({ "mobileAuth": { "callbackUrl": callback_url } });
         return Ok((StatusCode::OK, Json(answer)).into_response());
     }
-    refresh_all_permissions(&state, &user).await?;
-    let device = extract_device_info(&headers, Some(&body));
+    refresh_all_permissions(state, &user).await?;
+    let device = extract_device_info(headers, Some(body));
     let (session, access_token, cookies) = issue_user_session(
-        &state,
+        state,
         &user,
         true,
-        &headers,
-        &meta,
+        headers,
+        meta,
         device,
         Some(SessionSignIn::simple(SignInMethod::Passkey)),
     )
@@ -557,7 +615,11 @@ pub(super) async fn handle_mobile_passkey_exchange(
     headers: HeaderMap,
     meta: RequestMeta,
     Json(body): Json<Value>,
-) -> Result<Response, AuthError> {
+) -> Result<Response, ThrownRefusal> {
+    // The app sends no origin. A browser does, and has to be on OneUptime's own page.
+    if let Some(origin) = headers.get(http::header::ORIGIN) {
+        assert_passkey_origin(origin.to_str().ok(), &state.rp.origin)?;
+    }
     let req: MobilePasskeyExchangeRequest = serde_json::from_value(body.clone()).map_err(|_| {
         AuthError::BadData(crate::passkeys::MOBILE_PASSKEY_HANDOFF_ERROR.to_string())
     })?;

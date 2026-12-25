@@ -18,15 +18,20 @@
 //! Not as Node: a dry run is kept as any other run (the table has no column for it); and a step
 //! trace Node wrote in a shape this crate does not read is read as none.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ou_base_api::{AuthResolver, ProjectPlan, SubscriptionPlan};
-use ou_db_pg::{find_table, DbError, FindBy, InteractionProps, PgRow, PgService, PlanType};
+use ou_config::js_json;
+use ou_db_pg::{
+    find_table, DbError, FindBy, InteractionProps, PgRow, PgService, PlanType, UpdateBy,
+};
 use ou_schema_ir::PgTableDescriptor;
+use ou_wire::{storable_json, storable_text};
 use ou_workers::executors::data_migration_markers::{read_markers, record_marker};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
@@ -425,13 +430,55 @@ impl PgWorkflowStore {
         }))
     }
 
+    /// Those of the workflows `ids` of `project_id` that a grant of `access` which runs
+    /// workflows reaches.
+    async fn reached_by_hand(
+        &self,
+        project_id: &str,
+        ids: &BTreeSet<String>,
+        access: &RunByHand<'_>,
+    ) -> Result<BTreeSet<String>, WorkflowError> {
+        let mut reached = BTreeSet::new();
+        if ids.is_empty() {
+            return Ok(reached);
+        }
+        let table = table_of("Workflow")?;
+        let query = object(json!({ "_id": { "_type": "Includes", "value": ids } }));
+        let select = object(json!({ "_id": true }));
+        let limit = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        // An editor runs the workflows they may change: the update scope of their grants -
+        // labels, owned scope, and a block on a label the workflow carries.
+        if access.may_edit {
+            let mut change = UpdateBy::new(query.clone(), Map::new(), access.props.clone());
+            change.limit = limit;
+            let found = self
+                .service
+                .find_rows_and_hold_update_to_them(table, &mut change, &select)
+                .await;
+            reached.extend(ids_found(found)?);
+        }
+        // A Workflow Member runs the workflows their Workflow Member grant alone reaches, read
+        // with that grant's rows only, so a grant that only shows workflows widens nothing.
+        if access.may_run_only && !access.one_step && reached.len() < ids.len() {
+            let held = props_holding_only(access.props, project_id, access.run_only_permissions);
+            let mut read = FindBy::new(query, held);
+            read.select = Some(select);
+            read.limit = limit;
+            let found = self.service.find_with(table, read).await;
+            reached.extend(ids_found(found.map(|found| found.rows))?);
+        }
+        Ok(reached)
+    }
+
     /// A run as Node's runner first writes it (`WorkflowLogService.create`): who it is of,
     /// whether it can be run again and with what, and what it runs as. A column with no
     /// value is left to its default.
     fn new_log_row(log: &WorkflowLogRecord) -> Result<PgRow, WorkflowError> {
         // Null for a test of one step, and for a run started with more than its row keeps
         // (`kept_trigger_values`): neither can be run again.
-        let kept = log.trigger_values.as_object().and_then(run_again_values);
+        let kept = Some(&log.trigger_values)
+            .filter(|values| values.as_object().is_some())
+            .and_then(run_again_values);
         let (run_as, role_name) = match &log.run_as {
             WorkflowRunAs::Default => ("Default", None),
             WorkflowRunAs::ProjectOwner => ("ProjectOwner", None),
@@ -445,7 +492,7 @@ impl PgWorkflowStore {
             "workflowStatus".into(),
             json!(status_text(log.workflow_status)),
         );
-        row.insert("logs".into(), json!(log.logs));
+        row.insert("logs".into(), json!(storable_text(&log.logs)));
         row.insert("isTestRun".into(), json!(log.is_test_run));
         row.insert("canRunAgain".into(), json!(kept.is_some()));
         row.insert("triggerValues".into(), json!(kept));
@@ -464,9 +511,8 @@ impl PgWorkflowStore {
             "runAsGivenByApiKeyName".into(),
             json!(log.run_as_given_by_api_key_name),
         );
-        let step_trace = serialize_step_trace(log);
-        row.insert("stepTrace".into(), step_trace);
-        row.insert("resumeData".into(), json!(log.resume_data));
+        row.insert("stepTrace".into(), stored_trace(log));
+        row.insert("resumeData".into(), json!(stored_resume_data(log)));
         row.insert("resumeAt".into(), time(log.resume_at));
         row.insert("startedAt".into(), time(log.started_at));
         row.insert("completedAt".into(), time(log.completed_at));
@@ -621,7 +667,6 @@ impl WorkflowStore for PgWorkflowStore {
             .map_err(|_| WorkflowError::Internal(format!("A run's id is not an id: {}", log.id)))?;
         // A run written on as Node's runner writes it on: its columns, without hooks
         // (`updateColumnsByIdWithoutHooks`), including Run-As audit attribution.
-        let step_trace = serialize_step_trace(&log);
         let (run_as, role_name) = match &log.run_as {
             WorkflowRunAs::Default => ("Default", None),
             WorkflowRunAs::ProjectOwner => ("ProjectOwner", None),
@@ -645,9 +690,9 @@ impl WorkflowStore for PgWorkflowStore {
         )
         .bind(id)
         .bind(status_text(log.workflow_status))
-        .bind(&log.logs)
-        .bind(sqlx::types::Json(step_trace))
-        .bind(log.resume_data.clone().map(sqlx::types::Json))
+        .bind(storable_text(&log.logs))
+        .bind(sqlx::types::Json(stored_trace(&log)))
+        .bind(stored_resume_data(&log).map(sqlx::types::Json))
         .bind(log.resume_at)
         .bind(log.started_at)
         .bind(log.completed_at)
@@ -763,6 +808,27 @@ impl WorkflowStore for PgWorkflowStore {
             .fetch_all(&self.pool)
             .await
             .map_err(stored)
+    }
+
+    async fn names_of_person(&self, user_id: &str) -> Vec<String> {
+        const COLUMNS: [&str; 2] = ["name", "email"];
+        if Uuid::parse_str(user_id).is_err() {
+            return Vec::new();
+        }
+        let query = json!({ "_id": user_id });
+        match self.find_rows("User", query, &COLUMNS, None, 1).await {
+            Ok(rows) => {
+                let person = rows.first();
+                let names = COLUMNS
+                    .iter()
+                    .filter_map(|column| optional_text(person?, column));
+                names.collect()
+            }
+            Err(err) => {
+                tracing::error!(%err, "could not read who started a test run of a workflow");
+                Vec::new()
+            }
+        }
     }
 
     async fn mark_timed_out_atomic(
@@ -1022,82 +1088,60 @@ impl WorkflowStore for PgWorkflowStore {
         }
     }
 
-    async fn assert_may_run_by_hand(
+    async fn refused_by_hand(
         &self,
-        workflow: &WorkflowDefinition,
+        project_id: &str,
+        ids: &BTreeSet<String>,
         access: &RunByHand<'_>,
-    ) -> Result<(), WorkflowError> {
-        let refused = || WorkflowError::NotAuthorized(access.refusal.to_string());
-        let Ok(id) = Uuid::parse_str(&workflow.id) else {
-            return Err(refused());
-        };
-        // What it runs as, read as OneUptime: a run by hand decides what the workflow starts
+    ) -> Result<BTreeMap<String, String>, WorkflowError> {
+        // Refused, one that is gone too, until something lets them run it.
+        let mut refused: BTreeMap<String, String> = ids
+            .iter()
+            .map(|id| (id.clone(), access.refusal.to_string()))
+            .collect();
+        // What each runs as, read as OneUptime: a run by hand decides what the workflow starts
         // with, and its steps act with the workflow's permissions, so only someone who holds
-        // what it runs as starts one (`assertHoldsWhatItRunsAs`).
-        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT \"runAs\", \"runAsCustomRoleId\"::text FROM \"Workflow\" \
-             WHERE \"_id\" = $1 AND \"deletedAt\" IS NULL",
+        // what it runs as starts one (`assertHoldsWhatItRunsAs`). Who approves lets its next
+        // steps act with them.
+        let known: Vec<Uuid> = ids
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect();
+        let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT \"_id\"::text, \"runAs\", \"runAsCustomRoleId\"::text FROM \"Workflow\" \
+             WHERE \"_id\" = ANY($1) AND \"deletedAt\" IS NULL",
         )
-        .bind(id)
-        .fetch_optional(&self.pool)
+        .bind(known)
+        .fetch_all(&self.pool)
         .await
         .map_err(stored)?;
-        let Some((run_as, custom_role_id)) = row else {
-            return Err(refused());
-        };
-        let run_as = run_as.map(Value::String);
-        crate::run_as::assert_may_act(
-            &self.service,
-            run_as.as_ref(),
-            custom_role_id.as_deref(),
-            &workflow.project_id,
-            access.props,
-            crate::run_as::RunAsAction::Run,
-        )
-        .await
-        .map_err(|refusal| match refusal {
-            ou_db_pg::DbError::NotAuthorized(words) => WorkflowError::NotAuthorized(words),
-            other => stored(other),
-        })?;
-        if access.props.is_master_admin || access.props.is_root {
-            return Ok(());
-        }
-        let table = table_of("Workflow")?;
-        let select: Map<String, Value> = [("_id".to_string(), Value::Bool(true))]
-            .into_iter()
-            .collect();
-        // An editor runs the workflows they may change: the update scope of their grants -
-        // labels, owned scope, and a block on a label the workflow carries.
-        if access.may_edit {
-            match self
-                .service
-                .find_one_updatable_by_id(table, id, &select, access.props)
-                .await
-            {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) | Err(ou_db_pg::DbError::NotAuthorized(_)) => {}
-                Err(other) => return Err(stored(other)),
-            }
-        }
-        // A Workflow Member runs the workflows their Workflow Member grant alone reaches, read
-        // with that grant's rows only, so a grant that only shows workflows widens nothing.
-        if access.may_run_only && !access.one_step {
-            let held = props_holding_only(
+        let mut held = BTreeSet::new();
+        for (id, run_as, custom_role_id) in rows {
+            let run_as = run_as.map(Value::String);
+            let may_act = crate::run_as::assert_may_act(
+                &self.service,
+                run_as.as_ref(),
+                custom_role_id.as_deref(),
+                project_id,
                 access.props,
-                &workflow.project_id,
-                access.run_only_permissions,
+                access.action,
             );
-            match self
-                .service
-                .find_one_by_id(table, id, Some(&select), &held)
-                .await
-            {
-                Ok(Some(_)) => return Ok(()),
-                Ok(None) | Err(ou_db_pg::DbError::NotAuthorized(_)) => {}
+            match may_act.await {
+                Ok(()) => {
+                    held.insert(id);
+                }
+                Err(DbError::NotAuthorized(words)) => {
+                    refused.insert(id, words);
+                }
                 Err(other) => return Err(stored(other)),
             }
         }
-        Err(refused())
+        let reached = match access.props.is_master_admin || access.props.is_root {
+            true => held,
+            false => self.reached_by_hand(project_id, &held, access).await?,
+        };
+        refused.retain(|id, _| !reached.contains(id));
+        Ok(refused)
     }
 
     async fn find_run_records(
@@ -1280,6 +1324,17 @@ fn props_holding_only(
     held
 }
 
+/// The trace of a run's steps as its row keeps it, without the null characters that a step can be
+/// handed and PostgreSQL does not store.
+fn stored_trace(log: &WorkflowLogRecord) -> Value {
+    storable_json(&serialize_step_trace(log)).into_owned()
+}
+
+/// What a run that waits goes on with, as its row keeps it ([`stored_trace`]).
+fn stored_resume_data(log: &WorkflowLogRecord) -> Option<Cow<'_, Value>> {
+    log.resume_data.as_ref().map(storable_json)
+}
+
 /// A store failure, as the engine reports one.
 fn stored(error: impl std::fmt::Display) -> WorkflowError {
     WorkflowError::Internal(error.to_string())
@@ -1301,6 +1356,15 @@ fn read_refusal(error: DbError) -> WorkflowError {
         DbError::BadData(words) => WorkflowError::BadData(words),
         DbError::NotFound(words) => WorkflowError::NotFound(words),
         other => stored(other),
+    }
+}
+
+/// The ids of the rows a caller's own read found: none when they may make no such read.
+fn ids_found(found: Result<Vec<PgRow>, DbError>) -> Result<Vec<String>, WorkflowError> {
+    match found {
+        Ok(rows) => Ok(rows.iter().map(|row| text(row, "_id")).collect()),
+        Err(DbError::NotAuthorized(_)) => Ok(Vec::new()),
+        Err(other) => Err(stored(other)),
     }
 }
 
@@ -1409,8 +1473,8 @@ fn log_record(row: &PgRow) -> WorkflowLogRecord {
     let trigger_values = row
         .get("triggerValues")
         .and_then(Value::as_str)
-        .and_then(|kept| serde_json::from_str(kept).ok())
-        .unwrap_or(Value::Null);
+        .and_then(js_json::parse)
+        .unwrap_or_default();
     let run_as = match row.get("runAs").and_then(Value::as_str) {
         Some("ProjectOwner") => WorkflowRunAs::ProjectOwner,
         Some("CustomRole") => WorkflowRunAs::CustomRole {

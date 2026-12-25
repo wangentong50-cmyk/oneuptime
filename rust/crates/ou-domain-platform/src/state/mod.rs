@@ -41,6 +41,7 @@ use ou_db_pg::{
 use ou_domain_core::message_limits::{MessageLimitConfig, MessageLimits};
 use ou_monitor::receiving_coverage::ReceivingCoverage;
 use ou_notifications::email_service::MailService;
+use ou_notifications::on_call_answers::OnCallKeypadAnswersRelay;
 use ou_notifications::workspace_bot_posts::WorkspaceBotPosts;
 use ou_notifications::workspace_user_groups::WorkspaceUserGroupSync;
 use ou_security::malware_scan::{MalwareScanner, CLAMAV_DEFAULT_PORT};
@@ -613,6 +614,9 @@ pub struct PlatformDomainState {
     /// composed it; those routes then refuse as they did before they were
     /// served.
     pub hooked_service: Option<Arc<PgService>>,
+    /// What answers the on-call pages of whoever presses Acknowledge in Mattermost or Matrix;
+    /// empty where no server composed it.
+    pub on_call_answers: OnCallKeypadAnswersRelay,
     /// Auth resolver used for enriching chat member props (plan & edition) when
     /// drawing the Slack Home tab after OAuth connect.
     pub auth_resolver: Option<Arc<dyn AuthResolver>>,
@@ -634,6 +638,10 @@ pub struct PlatformDomainState {
     /// Where a decided playbook step's approval messages are drawn again, in Slack and Microsoft
     /// Teams; `None` where no server composed it, whose copies then stay as they were.
     pub workspace_messaging: Option<Arc<dyn ou_db_pg::workspace_messaging::WorkspaceMessaging>>,
+    /// What decides a press of a public note's Approve or Reject in Mattermost: what its page
+    /// decides with. `None` where no server composed it, which answers to try again.
+    pub public_note_approvals:
+        Option<Arc<dyn ou_notifications::public_note_approval::PublicNoteApprovalPresses>>,
     /// When OneUptime itself was not receiving data (`ReceivingCoverage`),
     /// read from the store's PostgreSQL database; `None` without one.
     pub receiving_coverage: Option<ReceivingCoverage>,
@@ -785,6 +793,7 @@ impl PlatformDomainState {
             workspace_cache: Arc::clone(&workspace_cache) as Arc<dyn CacheBackend>,
             workspace_lock_cache: workspace_cache,
             hooked_service: None,
+            on_call_answers: OnCallKeypadAnswersRelay::default(),
             auth_resolver: None,
             rule_runs: None,
             external_calendar_reader: None,
@@ -792,6 +801,7 @@ impl PlatformDomainState {
             one_step_block_run_starter: None,
             bi_transport: None,
             workspace_messaging: None,
+            public_note_approvals: None,
             receiving_coverage,
             import_query_converter: None,
             form_automations: Default::default(),
@@ -966,6 +976,12 @@ impl PlatformDomainState {
         self
     }
 
+    /// Answers on-call pages with `answers`, the server's own.
+    pub fn with_on_call_answers(mut self, answers: OnCallKeypadAnswersRelay) -> Self {
+        self.on_call_answers = answers;
+        self
+    }
+
     /// Replaces the platform's live subscriber notifier and shared `MailService`
     /// with the server's fully wired mail & SMS stack (`#16627`).
     pub fn with_live_subscriber_notifier(mut self, notifier: Arc<LiveSubscriberNotifier>) -> Self {
@@ -1046,6 +1062,16 @@ impl PlatformDomainState {
         transport: Arc<dyn ou_security_connectors::ConnectorTransport>,
     ) -> Self {
         self.bi_transport = Some(transport);
+        self
+    }
+
+    /// Sets what decides public notes for whoever presses Approve or Reject in Mattermost.
+    #[must_use]
+    pub fn with_public_note_approvals(
+        mut self,
+        presses: Arc<dyn ou_notifications::public_note_approval::PublicNoteApprovalPresses>,
+    ) -> Self {
+        self.public_note_approvals = Some(presses);
         self
     }
 
@@ -1953,7 +1979,7 @@ mod tests {
             .is_some());
         assert_eq!(
             store
-                .list_subscribers_full(&page_id)
+                .list_subscribers_with(&page_id, "subscriberEmail", "")
                 .await
                 .ok()
                 .map(|v| v.len()),

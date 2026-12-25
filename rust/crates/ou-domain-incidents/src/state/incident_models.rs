@@ -464,101 +464,6 @@ pub struct NoteRecord {
     pub created_by_user_id: Option<String>,
 }
 
-/// Public note approval status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PublicNoteApprovalStatus {
-    /// Waiting on a step's approver.
-    PendingApproval,
-    /// All steps approved and note published.
-    Approved,
-    /// Rejected by an approver; may be resubmitted.
-    Rejected,
-}
-
-/// One step in a project's public note approval policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicNoteApprovalPolicyStep {
-    /// Step UUID, by which an approval names the step it was given for wherever the step is
-    /// moved to; none in a store that tells steps apart by their order alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    /// Step order (1-based).
-    pub order: u32,
-    /// Step display name.
-    pub name: String,
-    /// Named approver user UUIDs.
-    pub approver_user_ids: Vec<String>,
-    /// Named approver team UUIDs.
-    pub approver_team_ids: Vec<String>,
-}
-
-/// Public note approval policy for a project and note kind.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicNoteApprovalPolicy {
-    /// Project UUID.
-    pub project_id: String,
-    /// Whether approval is enabled.
-    pub is_enabled: bool,
-    /// Ordered approval steps.
-    pub steps: Vec<PublicNoteApprovalPolicyStep>,
-}
-
-/// Individual step decision history entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicNoteApprovalStepRecord {
-    /// Step UUID; none in a store that tells steps apart by their order alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_id: Option<String>,
-    /// Step order (1-based) as the steps are now; 0 for a step that was taken out since.
-    pub order: u32,
-    /// Decision (`"Approved"`, `"Rejected"`, or `"Pending"`).
-    pub status: String,
-    /// Acting user UUID.
-    pub decided_by_user_id: Option<String>,
-    /// Comment or rejection reason.
-    pub text: Option<String>,
-    /// Decision timestamp.
-    pub decided_at: Option<DateTime<Utc>>,
-}
-
-impl PublicNoteApprovalStepRecord {
-    /// Whether the decision was made for `step`, wherever the step is among the steps now.
-    pub(crate) fn is_for(&self, step: &PublicNoteApprovalPolicyStep) -> bool {
-        match (&self.step_id, &step.id) {
-            (Some(decided), Some(id)) => decided.eq_ignore_ascii_case(id),
-            _ => self.order == step.order,
-        }
-    }
-}
-
-/// Stored approval request for a public note.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublicNoteApprovalRequestRecord {
-    /// Request UUID.
-    pub id: String,
-    /// Project UUID.
-    pub project_id: String,
-    /// Note kind.
-    pub note_kind: NoteKind,
-    /// Target note UUID.
-    pub note_id: String,
-    /// Current approval status.
-    pub status: PublicNoteApprovalStatus,
-    /// Current pending step order (1-based).
-    pub current_step_order: u32,
-    /// Per-step decision log.
-    pub step_records: Vec<PublicNoteApprovalStepRecord>,
-    /// Who sent the note for approval in this round (`round.submittedByUserId`): its author,
-    /// or the person who sent it again. They may not decide it themselves. `None` when no
-    /// person sent it (an API key).
-    #[serde(default)]
-    pub submitted_by_user_id: Option<String>,
-}
-
 /// Feed item written for an incident/alert/episode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -595,7 +500,7 @@ pub struct PostmortemActionItemRecord {
     pub title: String,
     /// Optional due date string.
     pub due_date: Option<String>,
-    /// Whether completed.
+    /// Whether it is closed: done, or decided against.
     pub is_completed: bool,
 }
 
@@ -722,7 +627,7 @@ pub struct MonitorSummary {
     pub monitor_steps: Option<Value>,
 }
 
-/// Status page subscriber summary (for `subscriber-audience` and `public-note-reach`).
+/// Status page subscriber summary (for `subscriber-audience`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StatusPageSummary {
@@ -952,16 +857,17 @@ pub struct AiPreventiveInsightRow {
     pub occurrence_count: Option<i64>,
 }
 
-/// Supplementary AI activity rows read from PostgreSQL for insights and outcomes (#14083).
+/// Supplementary AI activity rows for insights and outcomes (#14083).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiActivityStoreExtras {
     /// Recorded `aiInvestigationDecision.code` per `(subject_kind, subject_id_lower)`.
     pub not_started_codes: HashMap<(String, String), String>,
-    /// On-call execution runs with non-null `aiHoldOutcome`.
+    /// On-call execution runs with non-null `aiHoldOutcome`: those the reader may read, which the
+    /// routes ask with their permissions. A store on PostgreSQL gives none.
     pub held_pages: Vec<AiHeldPageRow>,
     /// Fix pull requests with non-null `productionStatus`.
     pub pull_request_fixes: Vec<AiPullRequestFixRow>,
-    /// Open preventive `AIInsight` rows.
+    /// Open preventive `AIInsight` rows: those the reader may read, asked in the same way.
     pub preventive_insights: Vec<AiPreventiveInsightRow>,
 }

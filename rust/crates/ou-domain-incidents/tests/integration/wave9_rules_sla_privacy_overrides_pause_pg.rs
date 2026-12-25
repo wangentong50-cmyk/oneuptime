@@ -18,6 +18,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use ou_base_api::InMemoryAuthResolver;
 use ou_cache::LocalCacheBackend;
 use ou_db_pg::metadata::find_table;
+use ou_db_pg::testing::ToldWorkflows;
 use ou_db_pg::{
     InteractionProps, PgHookRegistry, PgService, PgServiceConfig, SqlxPgExecutor, UserPermission,
     UserTenantAccessPermission,
@@ -46,11 +47,14 @@ use ou_domain_incidents::who_is_told::model::{
     Channels, Criteria, Event, OwnerIds, ProjectFacts, RecordKind as WhoRecordKind, WhoIsToldResult,
 };
 use ou_domain_incidents::who_is_told::reader::read_hidden_from_caller;
-use ou_model_hooks::{register_model_hooks as register_base_model_hooks, ModelHookDeps};
+use ou_model_hooks::{
+    register_model_hooks as register_base_model_hooks, DashboardUrl, ModelHookDeps,
+};
 use ou_workers::execution::JobDeadline;
 use ou_workers::executors::support::ExecutorDeps;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -392,8 +396,14 @@ async fn wave9_label_privacy_sla_recalc_and_delayed_grouped_alert_incident_rules
         .execute(&pool)
         .await?;
 
-    let added_labels =
-        apply_label_rules(&pool, RuleRecordKind::Incident, s.project_id, inc_id).await?;
+    let added_labels = apply_label_rules(
+        &pool,
+        &service,
+        RuleRecordKind::Incident,
+        s.project_id,
+        inc_id,
+    )
+    .await?;
     assert!(added_labels >= 2);
     let priv_res =
         apply_privacy_rules(&pool, RuleRecordKind::Incident, s.project_id, inc_id).await?;
@@ -438,6 +448,7 @@ async fn wave9_label_privacy_sla_recalc_and_delayed_grouped_alert_incident_rules
 
     let started = start_sla_for_incident(&pool, &service, s.project_id, inc_id).await?;
     assert!(started.is_some());
+    let workflows = ToldWorkflows::install(&pool);
     // Change severity to Sev2 and recalculate SLA deadlines!
     sqlx::query(r#"UPDATE "Incident" SET "incidentSeverityId" = $2 WHERE "_id" = $1"#)
         .bind(inc_id)
@@ -461,6 +472,21 @@ async fn wave9_label_privacy_sla_recalc_and_delayed_grouped_alert_incident_rules
         now + ChronoDuration::minutes(20),
     )
     .await?;
+    // The new deadlines, the answer and the end: each starts the workflows that watch the SLA.
+    let steps: Vec<BTreeSet<String>> = (workflows.updated("IncidentSla").into_iter())
+        .filter_map(|(_, columns)| Some(columns.as_object()?.keys().cloned().collect()))
+        .collect();
+    let expected = [
+        &[
+            "incidentSlaRuleId",
+            "resolutionDeadline",
+            "responseDeadline",
+        ][..],
+        &["respondedAt"],
+        &["resolvedAt", "status"],
+    ];
+    let expected = expected.map(|step| BTreeSet::from_iter(step.iter().map(ToString::to_string)));
+    assert_eq!(steps, expected);
 
     // 3. AlertIncidentRule with declareAfterInMinutes=5 + groupAlertsIntoExistingIncident=true ->
     //    wait scheduled -> declare_incidents_when_wait_is_up declares -> 2nd alert groups into existing!
@@ -499,7 +525,17 @@ async fn wave9_label_privacy_sla_recalc_and_delayed_grouped_alert_incident_rules
         .execute(&pool)
         .await?;
     }
-    let r1 = evaluate_alert_incident_rules(&pool, &service, SECRET, s.project_id, a1, now).await?;
+    let dashboard_url = DashboardUrl::default();
+    let r1 = evaluate_alert_incident_rules(
+        &pool,
+        &service,
+        SECRET,
+        &dashboard_url,
+        s.project_id,
+        a1,
+        now,
+    )
+    .await?;
     assert!(
         matches!(r1, AlertIncidentRuleResult::Waiting(_)),
         "r1={r1:?}"
@@ -522,7 +558,16 @@ async fn wave9_label_privacy_sla_recalc_and_delayed_grouped_alert_incident_rules
     let _ = declare_incidents_when_wait_is_up(&exec_deps, &JobDeadline::none()).await?;
 
     // Second matching alert groups into existing incident!
-    let r2 = evaluate_alert_incident_rules(&pool, &service, SECRET, s.project_id, a2, now).await?;
+    let r2 = evaluate_alert_incident_rules(
+        &pool,
+        &service,
+        SECRET,
+        &dashboard_url,
+        s.project_id,
+        a2,
+        now,
+    )
+    .await?;
     assert!(matches!(
         r2,
         AlertIncidentRuleResult::LinkedToExistingIncident(_) | AlertIncidentRuleResult::Waiting(_)

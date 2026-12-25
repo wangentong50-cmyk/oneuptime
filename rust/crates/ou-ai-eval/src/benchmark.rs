@@ -19,10 +19,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ou_ai::agentic::{
     AgenticStepRunRequest, AgenticStepRunner, LlmCompletionBackend, ObservabilityToolExecutor,
-    ToolExecutionOutcome,
+    RunEnd, ToolExecutionOutcome,
 };
 use ou_ai::governance::{AIAgentRunLimits, AIRunLane, AIRunTimeLimitSource};
-use ou_ai::insights_api::extract_root_cause_section;
 use ou_ai::investigation_engine::{
     investigation_question, investigation_system_instructions, offered_tools,
     INVESTIGATION_MAX_OUTPUT_TOKENS, INVESTIGATION_PERSONA,
@@ -31,6 +30,7 @@ use ou_ai::investigation_grading::AutoGrade;
 use ou_ai::investigation_impact::take_impact_numbers;
 use ou_ai::llm::{LLMMessage, LLMProviderConfig};
 use ou_ai::redaction::{RedactionOptions, SerializedResult, ToolResultSerializer};
+use ou_ai::report_text::extract_root_cause_section;
 use ou_ai::tool_frame::{fit_to_frame, frame};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -723,6 +723,7 @@ impl ObservabilityToolExecutor for ScenarioToolExecutor {
             text: frame(&citation_id, answered.row_count, &fitted),
             row_count: Some(answered.row_count),
             error_message: None,
+            details: None,
         })
     }
 }
@@ -878,6 +879,7 @@ impl InvestigationBenchmark {
         request.max_tokens = INVESTIGATION_MAX_OUTPUT_TOKENS;
         request.run_limits = Some(run_limits.unwrap_or(BENCHMARK_RUN_LIMITS));
         request.run_lane = Some(lane);
+        request.run_end = RunEnd::WithAnswer;
 
         let runner = AgenticStepRunner::new(model, executor.clone());
         let loop_result = runner.run(&request).await;

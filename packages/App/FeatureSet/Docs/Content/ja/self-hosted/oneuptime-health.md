@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse が応答しない
 
-ClickHouse には、ログ、メトリクス、トレース、モニターの結果が入っています。応答しない間は、どれも保存されません。よくある原因: コンテナーやポッドが止まった、ディスクがいっぱい、メモリ不足です。
+ClickHouse には、ログ、メトリクス、トレース、モニターの結果が入っています。応答しない間は、どれも保存されません。ログ、メトリクス、トレースのモニターは応答を待ちます。ほかのすべてのモニター、インシデント、オンコールの呼び出しは動き続けます。OneUptime はこれがなくても起動し、応答し始めるとすぐに使います。よくある原因: コンテナーやポッドが止まった、ディスクがいっぱい、メモリ不足です。
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey が応答しない
 
-Valkey は、OneUptime のキャッシュ、レート制限のカウンター、ロックを保持し、ライブ更新を伝えます。応答しない間は、ライブ更新が止まり、試行回数を数えられないため誰もサインインできません。モニター、オンコールの呼び出し、そのほかのバックグラウンドジョブは動き続けます。よくある原因: コンテナーやポッドが止まった、メモリ不足、OneUptime が接続に使うパスワードが Valkey のものと違う、です。
+Valkey は、OneUptime のキャッシュ、レート制限のカウンター、ロックを保持し、ライブ更新を伝えます。応答しない間は、ライブ更新が止まり、試行回数を数えられないため誰もサインインできません。モニター、オンコールの呼び出し、そのほかのバックグラウンドジョブは動き続けます。OneUptime はこれがなくても起動し、応答し始めるとすぐに使います。よくある原因: コンテナーやポッドが止まった、メモリ不足、OneUptime が接続に使うパスワードが Valkey のものと違う、です。
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 `DATABASE_SSL_REJECT_UNAUTHORIZED=true` を設定し、公開 CA が署名したのでなければ、PostgreSQL の証明書に署名した CA を `DATABASE_SSL_CA` に入れて、`npm start` を実行します。証明書が確認を通らない場合、OneUptime は接続せず、アプリのログにその理由が示されます:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 values からアプリが何を受け取っているかを確認します:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 `externalPostgres.ssl.verify: true` を設定し、公開 CA が署名したのでなければ、PostgreSQL の証明書に署名した CA を `externalPostgres.ssl.ca` に入れて、`helm upgrade` を実行します。証明書が確認を通らない場合、OneUptime は接続せず、アプリと migrate Job のログにその理由が示されます:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ Helm の values で `probes.<name>.monitorFetchLimit` を引き上げ (たとえ
 
 プローブがネイティブの ICMP ping を送れないため、ping モニターは代替手段に切り替わるか失敗します。プローブには `NET_RAW` ケーパビリティ、またはそのユーザーを含む `net.ipv4.ping_group_range` が必要です。
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-OneUptime のプローブ `probe-1` と `probe-2` には `NET_RAW` が与えられています。自分で動かすプローブでは: その `docker run` に `--cap-add NET_RAW` を、またはその Compose サービスに `cap_add: [NET_RAW]` を追加します。
+OneUptime のプローブ `probe-1` と `probe-2` には `NET_RAW` が与えられています。検出内容に `no-new-privileges` とある場合は、Compose ファイルがプローブのイメージより古くなっています: `npm run update` を実行すると、両方が同じリリースになります。自分で動かすプローブでは: その `docker run` に `--cap-add NET_RAW` を、またはその Compose サービスに `cap_add: [NET_RAW]` を追加します。
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-チャートはそのプローブに `NET_RAW` を与えます。それを落とす Pod Security admission のレベルやポリシーがあると、ping は動きません: プローブのポッドにそれを許可するか、ポッドのセキュリティコンテキストで sysctl `net.ipv4.ping_group_range` を `0 2147483647` に設定します。
+チャートはそのプローブに `NET_RAW` を与え、ポッドの sysctl `net.ipv4.ping_group_range` を `0 2147483647` に設定します。そのため、ポリシーがケーパビリティを外す環境でも ping を送れます。それでもプローブが ping を送れない場合は、Helm の値の `probes.<name>.podSecurityContext.sysctls` にこの sysctl を追加してください。そこに設定したリストはチャートのリストに置き換わります。
 :::
 
 ### プローブ シンセティックブラウザ

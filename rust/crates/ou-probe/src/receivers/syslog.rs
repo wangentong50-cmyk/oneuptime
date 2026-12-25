@@ -8,7 +8,7 @@ use crate::client::ProbeApiClient;
 use crate::receivers::waiting::{Forwarder, Forwards, Sent, Waiting};
 use crate::receivers::{
     accept_any, forward_with_retries, normalize_source_ip, receive_and_forward, recv_from_any,
-    ForwardFailure, RateLimiter,
+    DroppedInAWindow, ForwardFailure, RateLimiter,
 };
 use crate::wire::SyslogMessage;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Utc};
@@ -389,14 +389,15 @@ impl SyslogStreamFramer {
 }
 
 /// What the receiver says, once a minute, of what its limit dropped, in Node's words.
-fn dropped_warning(dropped: u64, limit_per_minute: u32, kept_past_limit: u32) -> String {
-    let past = if kept_past_limit > 0 {
-        format!("; forwarded {kept_past_limit} past the limit because they are network events")
-    } else {
-        String::new()
+fn dropped_warning(before: &DroppedInAWindow, limit_per_minute: u32) -> String {
+    let past = match before.passed_as_urgent {
+        0 => String::new(),
+        events => format!("; forwarded {events} past the limit because they are network events"),
     };
     format!(
-        "Syslog receiver dropped {dropped} messages in the last minute (rate limit: {limit_per_minute}/min){past}"
+        "Syslog receiver dropped {} messages in the last minute (rate limit: {limit_per_minute}/min){past}. {}",
+        before.dropped,
+        before.who_took_most()
     )
 }
 
@@ -486,16 +487,9 @@ impl SyslogReceiver {
         // Past the limit the probe still forwards what it reads as a network event, on an
         // allowance of the same size: the link that just went down is not shed as readily as
         // the thousand connection lines a firewall logs beside it.
-        let admission = self.limiter.take_or_past_limit(|| is_network_event(&msg));
-        if admission.dropped_before > 0 {
-            tracing::warn!(
-                "{}",
-                dropped_warning(
-                    admission.dropped_before,
-                    self.limiter.limit(),
-                    admission.kept_past_limit_before,
-                )
-            );
+        let admission = self.limiter.take_for(peer.ip(), || is_network_event(&msg));
+        if let Some(before) = &admission.dropped_before {
+            tracing::warn!("{}", dropped_warning(before, self.limiter.limit()));
         }
         if !admission.allowed {
             return false;
@@ -537,7 +531,7 @@ impl SyslogReceiver {
     pub async fn run_on(
         self,
         udp: Vec<UdpSocket>,
-        tcp: Vec<TcpListener>,
+        mut tcp: Vec<TcpListener>,
         flush_interval: Duration,
         shutdown: ShutdownSignal,
     ) {
@@ -555,7 +549,7 @@ impl SyslogReceiver {
                             take_one("A syslog message", peer, take).await;
                         }
                     }
-                    accepted = accept_any(&tcp) => self.on_tcp_accept(accepted),
+                    (stream, peer) = accept_any(&mut tcp) => self.on_tcp_accept(stream, peer),
                 }
             }
         };
@@ -568,18 +562,14 @@ impl SyslogReceiver {
         self.forwarder.say_lost_at_the_end(&self);
     }
 
-    /// Serves an accepted TCP syslog connection on its own task. A failed accept
-    /// is skipped.
+    /// Serves an accepted TCP syslog connection on its own task.
     ///
     /// As each of Node's two servers' `maxConnections` held them, at most
     /// [`MAX_SYSLOG_TCP_CONNECTIONS`] are open at once from IPv4 addresses and as many from IPv6
     /// ones: one past them is closed at once, so a sender that opens connections and leaves them
     /// idle cannot take every file descriptor the probe's checks need. Each is kept alive as Node
     /// kept it, so a peer that went away frees its slot.
-    fn on_tcp_accept(&self, res: std::io::Result<(TcpStream, SocketAddr)>) {
-        let Ok((stream, peer)) = res else {
-            return;
-        };
+    fn on_tcp_accept(&self, stream: TcpStream, peer: SocketAddr) {
         let slots = if peer.is_ipv4() {
             &self.ipv4_tcp_connections
         } else {
@@ -663,12 +653,13 @@ mod tests {
     use crate::config::ProbeConfig;
     use crate::receivers::{bind_tcp, bind_udp, ListenAddresses};
     use crate::test_support::{
-        failing_socket, joined, probe_client, spawn_changing_collector, spawn_ingest_collector,
-        wait_until,
+        capture_logs, failing_socket, joined, probe_client, spawn_changing_collector,
+        spawn_ingest_collector, wait_until,
     };
     use axum::http::StatusCode;
     use ou_config::EnvSource;
     use ou_runtime::ShutdownController;
+    use ou_testkit::FailingListener;
     use tokio::io::AsyncWriteExt;
 
     const SYSLOG_ROUTE: &str = "/probe-ingest/probe/syslog";
@@ -828,7 +819,7 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:5000".parse()?;
         assert!(recv.ingest_line("<14>first ok", peer));
         assert!(recv.ingest_line("<14>second ok, from the same sender", peer));
-        assert!(!recv.ingest_line("<14>rate limited", "127.0.0.2:5000".parse()?));
+        assert!(!recv.ingest_line("<14>rate limited", peer));
         assert!(!recv.ingest_line("\r\n", "127.0.0.2:5000".parse()?));
         // How many wait, and not what they say.
         let shown = format!("{recv:?}");
@@ -906,7 +897,7 @@ mod tests {
     #[test]
     fn the_oldest_message_is_evicted_once_the_buffer_is_full(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (logs, _guard) = crate::test_support::capture_logs();
+        let (logs, _guard) = capture_logs();
         let receiver = SyslogReceiver::new(probe_client("http://127.0.0.1:9")?, u32::MAX);
         let peer: SocketAddr = "10.0.0.1:514".parse()?;
         for i in 0..=MAX_BUFFERED_SYSLOG_MESSAGES {
@@ -989,7 +980,7 @@ mod tests {
         }
         assert_eq!(receiver.buffered_count(), SYSLOG_FLUSH_BATCH_SIZE - 1);
         let (udp, address, refused_at) = failing_socket().await?;
-        let tcp = TcpListener::bind("127.0.0.1:0").await?;
+        let (_failing, tcp) = FailingListener::new()?;
         let shutdown = ShutdownController::new();
         let running = receiver.clone().run_udp_and_tcp(
             udp,
@@ -998,7 +989,6 @@ mod tests {
             shutdown.subscribe(),
         );
         let running = tokio::spawn(running);
-        receiver.on_tcp_accept(Err(std::io::Error::other("accept failed")));
 
         let sender = UdpSocket::bind(refused_at).await?;
         let last = b"<14>the batch-completing message";
@@ -1010,8 +1000,39 @@ mod tests {
         Ok(())
     }
 
+    /// The system can fail to hand a connection over, as while the probe has too many files open.
+    /// That is said once and waited out, and the devices that connect after it are heard.
+    #[tokio::test]
+    async fn a_connection_that_cannot_be_accepted_is_not_the_last(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (logs, _guard) = capture_logs();
+        let (base_url, received) =
+            spawn_ingest_collector(SYSLOG_ROUTE, "syslogMessages", StatusCode::OK).await?;
+        let receiver = SyslogReceiver::new(probe_client(&base_url)?, 100);
+        let (failing, tcp) = FailingListener::new()?;
+        let shutdown = ShutdownController::new();
+        let running = receiver.run_on(
+            Vec::new(),
+            vec![tcp],
+            Duration::from_millis(40),
+            shutdown.subscribe(),
+        );
+        let running = tokio::spawn(running);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(logs.count("accept error"), 1, "{logs:?}");
+
+        failing.recovers()?;
+        let mut device = TcpStream::connect(failing.address()).await?;
+        let line = b"<131>Dec 11 22:00:01 fw-1 kernel: after the failure\n";
+        device.write_all(line).await?;
+        wait_until(&|| !received.lock().is_empty()).await?;
+        shutdown.trigger(&ou_runtime::StartupGate::new("OneUptime", "done"));
+        joined(running).await?;
+        Ok(())
+    }
+
     #[test]
-    fn one_sender_may_take_the_whole_limit_and_an_empty_line_spends_none(
+    fn one_sender_may_take_the_whole_limit_and_does_not_silence_the_others(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let receiver = SyslogReceiver::new(probe_client("http://127.0.0.1:9")?, 2);
         let firewall: SocketAddr = "10.0.0.1:514".parse()?;
@@ -1019,10 +1040,12 @@ mod tests {
         assert!(!receiver.ingest_line("\r\n", firewall));
         assert!(receiver.ingest_line("<14>one", firewall));
         assert!(receiver.ingest_line("<14>two", firewall));
-        // The probe's limit is spent, whoever sends next.
-        assert!(!receiver.ingest_line("<14>three", switch));
-        assert_eq!(receiver.limiter.dropped_total(), 1);
-        assert_eq!(receiver.buffered_count(), 2);
+        // The probe's limit is spent. Issue #17779: the switch was not heard any more either.
+        assert!(!receiver.ingest_line("<14>three", firewall));
+        assert!(receiver.ingest_line("<14>one", switch));
+        assert!(!receiver.ingest_line("<14>two", switch));
+        assert_eq!(receiver.limiter.dropped_total(), 2);
+        assert_eq!(receiver.buffered_count(), 3);
         Ok(())
     }
 
@@ -1086,15 +1109,23 @@ mod tests {
     }
 
     #[test]
-    fn the_dropped_warning_says_what_passed_as_network_events_in_nodes_words() {
+    fn the_dropped_warning_says_what_passed_as_network_events_and_who_sent_most(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut before = DroppedInAWindow {
+            dropped: 12,
+            passed_as_urgent: 0,
+            busiest: ("192.0.2.7".parse()?, 590),
+        };
         assert_eq!(
-            dropped_warning(12, 600, 0),
-            "Syslog receiver dropped 12 messages in the last minute (rate limit: 600/min)"
+            dropped_warning(&before, 600),
+            "Syslog receiver dropped 12 messages in the last minute (rate limit: 600/min). 192.0.2.7 had the largest share of those it took: 590."
         );
+        before.passed_as_urgent = 3;
         assert_eq!(
-            dropped_warning(12, 600, 3),
-            "Syslog receiver dropped 12 messages in the last minute (rate limit: 600/min); forwarded 3 past the limit because they are network events"
+            dropped_warning(&before, 600),
+            "Syslog receiver dropped 12 messages in the last minute (rate limit: 600/min); forwarded 3 past the limit because they are network events. 192.0.2.7 had the largest share of those it took: 590."
         );
+        Ok(())
     }
 
     #[tokio::test]
@@ -1278,7 +1309,7 @@ mod tests {
         let accepted = accepted.into_std()?;
         // The same socket, to read its options once the receiver serves the connection.
         let same_socket = accepted.try_clone()?;
-        receiver.on_tcp_accept(Ok((TcpStream::from_std(accepted)?, peer)));
+        receiver.on_tcp_accept(TcpStream::from_std(accepted)?, peer);
 
         let socket = SockRef::from(&same_socket);
         assert!(socket.keepalive()?);

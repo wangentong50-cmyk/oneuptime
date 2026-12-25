@@ -1,16 +1,20 @@
 //! WHERE clause, scope predicate, relation filter, and scalar column filter SQL compilation.
 
-use super::json_columns::{compile_json_keys, keys_asked};
+use super::json_columns::{compile_json_keys, keys_asked, text_of};
+use super::no_such_field::filter_refusal;
 use super::*;
+use crate::id_values::invalid_id_in_query;
 use crate::labelled_references::LabelJoin;
 use crate::metadata::{
     find_column, find_link_table_relation, find_relation, join_table_columns, target_table_of,
     OwnerTableRegistry,
 };
 use crate::props::{DbError, InteractionProps};
+use crate::rows_kept::RowsKept;
+use crate::typed_columns::compared_as_stored;
 use ou_schema_ir::{PgColumnDescriptor, PgRelationDescriptor, PgTableDescriptor};
 use ou_wire::ObjectType;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -150,6 +154,17 @@ pub enum ScopePredicate {
         /// Its column naming the row (`"metricTypeId"`).
         source_fk: String,
     },
+    /// The rows whose `column` is above another column of the same row times a factor (Node's
+    /// `QueryHelper.greaterThanOtherColumnTimes`): a host's load above twice its cores. A row
+    /// where either is empty is none of them.
+    AboveOtherColumnTimes {
+        /// The column compared (`"latestLoadAverage15m"`).
+        column: String,
+        /// The column it is compared with (`"cpuCores"`).
+        other: String,
+        /// The factor.
+        times: f64,
+    },
     /// Every row, when the project has a record of `table` that meets `predicates`, whichever row
     /// it is; none, when it has not. Asked once of the project, not of each row.
     ProjectHasRecord {
@@ -159,6 +174,23 @@ pub enum ScopePredicate {
         project_id: Uuid,
         /// What the record meets, against its table's alias.
         predicates: Vec<ScopePredicate>,
+    },
+    /// The rows a person made, and those whose JSON says `true` that they are shared: the saved
+    /// views they see.
+    MadeByOrShared {
+        /// The person.
+        person: Uuid,
+        /// The JSON column (`"facets"`).
+        said_in: String,
+        /// What it says `true` of (`"_isSharedWithProject"`).
+        shared: String,
+    },
+    /// The rows of a state timeline a delete by query leaves (`rows_kept`), or those it may take.
+    KeptOnDelete {
+        /// What it leaves.
+        kept: &'static RowsKept,
+        /// Whether the rows are those that stay.
+        stays: bool,
     },
     /// Logical OR of two or more predicates (e.g. Label Grant OR Owned Grant).
     Or(Vec<ScopePredicate>),
@@ -394,6 +426,17 @@ impl ScopePredicate {
                     "NOT EXISTS (SELECT 1 FROM {jt} {sub} WHERE {sub}.{sfk} = {alias}.\"_id\")"
                 ))
             }
+            Self::AboveOtherColumnTimes {
+                column,
+                other,
+                times,
+            } => {
+                let (column, other) = (quote_ident(column)?, quote_ident(other)?);
+                let p = binder.push(SqlParam::F64(*times));
+                Ok(format!(
+                    "({alias}.{column} > {p}::float8 * {alias}.{other})"
+                ))
+            }
             Self::ProjectHasRecord {
                 table,
                 project_id,
@@ -413,6 +456,22 @@ impl ScopePredicate {
                     "EXISTS (SELECT 1 FROM {table} {sub} WHERE {})",
                     conds.join(" AND ")
                 ))
+            }
+            Self::MadeByOrShared {
+                person,
+                said_in,
+                shared,
+            } => {
+                let person = binder.push(SqlParam::Uuid(*person));
+                let shared = binder.push(SqlParam::Text(shared.clone()));
+                let said_in = quote_ident(said_in)?;
+                Ok(format!(
+                    "({alias}.\"createdByUserId\" = {person} OR {alias}.{said_in} -> {shared}::text = 'true'::jsonb)"
+                ))
+            }
+            Self::KeptOnDelete { kept, stays } => {
+                let not = if *stays { "" } else { "NOT " };
+                Ok(format!("{not}{}", kept.compile(alias, binder)))
             }
             Self::PrivateRecord(condition) => condition.compile(alias, binder),
             Self::AiRun(condition) => condition.compile(alias, binder),
@@ -627,12 +686,9 @@ fn compile_field_predicate(
     }
 
     // 3. Scalar / JSONB column filters
-    let col = find_column(table, key).ok_or_else(|| {
-        DbError::BadData(format!(
-            "Unknown query column '{key}' on '{}'.",
-            table.table_name
-        ))
-    })?;
+    let col = find_column(table, key)
+        .ok_or_else(|| filter_refusal(table, key, opts.in_nested_relation))?;
+    let val = &*compared_as_stored(table.table_name, col, val);
 
     if col.sql_type == "jsonb" {
         if let Some(keys) = keys_asked(val) {
@@ -685,7 +741,7 @@ fn compile_multi_search(
     map: &Map<String, Value>,
     binder: &mut ParamBinder,
 ) -> Result<String, DbError> {
-    let term = map.get("value").and_then(Value::as_str).unwrap_or("");
+    let term = searched_text(map)?;
     let fields = map
         .get("fields")
         .and_then(Value::as_array)
@@ -695,19 +751,14 @@ fn compile_multi_search(
             "MultiSearch requires at least one field.".to_string(),
         ));
     }
-    let like_val = format!("%{}%", escape_like_literal(term));
+    let like_val = format!("%{}%", escape_like_literal(&term));
     let p = binder.push(SqlParam::Text(like_val));
     let mut parts = Vec::with_capacity(fields.len());
     for f in fields {
         let name = f.as_str().ok_or_else(|| {
             DbError::BadData("MultiSearch field name must be string.".to_string())
         })?;
-        let col = find_column(table, name).ok_or_else(|| {
-            DbError::BadData(format!(
-                "Unknown MultiSearch column '{name}' on '{}'.",
-                table.table_name
-            ))
-        })?;
+        let col = find_column(table, name).ok_or_else(|| filter_refusal(table, name, false))?;
         let col_expr = column_expr_sql(table.table_name, col.name, alias)?;
         parts.push(format!("CAST({col_expr} AS TEXT) ILIKE {p} ESCAPE '\\'"));
     }
@@ -783,9 +834,11 @@ fn compile_held_relation_filter(
                 table.table_name
             ))
         })?;
-        // Rewrite bare UUID, ObjectID, null, IsNull, NotNull, or scalar operator on FK directly!
+        // Rewrite a bare UUID or a list of them, ObjectID, null, IsNull, NotNull, or scalar
+        // operator on FK directly!
         if val.is_null()
             || val.is_string()
+            || val.is_array()
             || val
                 .as_object()
                 .is_some_and(|m| m.get("_type").and_then(Value::as_str).is_some())
@@ -836,7 +889,7 @@ fn compile_held_relation_filter(
             ))
         }
         Value::String(_) => {
-            let id = extract_uuid(val)?;
+            let id = related_id(rel.property_name, val)?;
             let sub = binder.next_alias("m2m");
             let p = binder.push(SqlParam::Uuid(id));
             Ok(format!(
@@ -844,7 +897,7 @@ fn compile_held_relation_filter(
             ))
         }
         Value::Array(items) => {
-            let ids = parse_uuid_list(items)?;
+            let ids = related_ids(rel.property_name, items)?;
             if ids.is_empty() {
                 return Ok("FALSE".to_string());
             }
@@ -858,7 +911,7 @@ fn compile_held_relation_filter(
             if let Some(tag) = map.get("_type").and_then(Value::as_str) {
                 match ObjectType::parse(tag) {
                     Some(ObjectType::ObjectID) => {
-                        let id = extract_uuid(val)?;
+                        let id = related_id(rel.property_name, val)?;
                         let sub = binder.next_alias("m2m");
                         let p = binder.push(SqlParam::Uuid(id));
                         return Ok(format!(
@@ -881,7 +934,7 @@ fn compile_held_relation_filter(
                         let arr = map.get("value").and_then(Value::as_array).ok_or_else(|| {
                             DbError::BadData("Includes requires an array value.".to_string())
                         })?;
-                        let ids = parse_uuid_list(arr)?;
+                        let ids = related_ids(rel.property_name, arr)?;
                         if ids.is_empty() {
                             return Ok("FALSE".to_string());
                         }
@@ -895,7 +948,7 @@ fn compile_held_relation_filter(
                         let arr = map.get("value").and_then(Value::as_array).ok_or_else(|| {
                             DbError::BadData("IncludesNone requires an array value.".to_string())
                         })?;
-                        let ids = parse_uuid_list(arr)?;
+                        let ids = related_ids(rel.property_name, arr)?;
                         if ids.is_empty() {
                             return Ok("TRUE".to_string());
                         }
@@ -909,7 +962,7 @@ fn compile_held_relation_filter(
                         let arr = map.get("value").and_then(Value::as_array).ok_or_else(|| {
                             DbError::BadData("IncludesAll requires an array value.".to_string())
                         })?;
-                        let ids = parse_uuid_list(arr)?;
+                        let ids = related_ids(rel.property_name, arr)?;
                         if ids.is_empty() {
                             return Ok("TRUE".to_string());
                         }
@@ -932,7 +985,7 @@ fn compile_held_relation_filter(
                         for group in groups {
                             let ids = group
                                 .iter()
-                                .map(|id| validate_uuid(id))
+                                .map(|id| related_id(rel.property_name, &json!(id)))
                                 .collect::<Result<Vec<_>, _>>()?;
                             if ids.is_empty() {
                                 group_sql.push("FALSE".to_string());
@@ -1034,7 +1087,7 @@ pub(super) fn compile_owned_by(
     let my_teams = map.get("myTeams").and_then(Value::as_bool).unwrap_or(false);
 
     let mut user_ids = match map.get("userIds") {
-        Some(Value::Array(arr)) => parse_uuid_list(arr)?,
+        Some(Value::Array(arr)) => parse_uuid_list(&format!("{OWNED_BY_QUERY_KEY}.userIds"), arr)?,
         Some(_) => {
             return Err(DbError::BadData(
                 "OwnedBy.userIds must be an array of UUIDs.".to_string(),
@@ -1043,7 +1096,7 @@ pub(super) fn compile_owned_by(
         None => Vec::new(),
     };
     let mut team_ids = match map.get("teamIds") {
-        Some(Value::Array(arr)) => parse_uuid_list(arr)?,
+        Some(Value::Array(arr)) => parse_uuid_list(&format!("{OWNED_BY_QUERY_KEY}.teamIds"), arr)?,
         Some(_) => {
             return Err(DbError::BadData(
                 "OwnedBy.teamIds must be an array of UUIDs.".to_string(),
@@ -1153,7 +1206,7 @@ fn compile_linked_to(
                 "LinkedTo.relations.{rel_name} must be an array of UUIDs."
             ))
         })?;
-        let ids = parse_uuid_list(arr)?;
+        let ids = parse_uuid_list(&format!("{LINKED_TO_QUERY_KEY}.{rel_name}"), arr)?;
         if ids.is_empty() {
             continue;
         }
@@ -1270,6 +1323,10 @@ fn compile_scalar_expr_filter(
     if val.is_null() {
         return Ok(format!("{col_ref} IS NULL"));
     }
+    // An empty ID is no record's.
+    if col.sql_type == "uuid" && val.as_str() == Some("") {
+        return Ok("FALSE".to_string());
+    }
 
     if let Some(map) = val.as_object() {
         if let Some(tag) = map.get("_type").and_then(Value::as_str) {
@@ -1282,7 +1339,7 @@ fn compile_scalar_expr_filter(
                         if inner.is_null() {
                             return Ok(format!("{col_ref} IS NULL"));
                         }
-                        let p = bind_column_value(col, inner, binder)?;
+                        let p = bind_compared_value(col, inner, binder)?;
                         return Ok(format!("{col_ref} = {p}"));
                     }
                     ObjectType::EqualToOrNull => {
@@ -1290,7 +1347,7 @@ fn compile_scalar_expr_filter(
                         if inner.is_null() {
                             return Ok(format!("{col_ref} IS NULL"));
                         }
-                        let p = bind_column_value(col, inner, binder)?;
+                        let p = bind_compared_value(col, inner, binder)?;
                         return Ok(format!("({col_ref} = {p} OR {col_ref} IS NULL)"));
                     }
                     ObjectType::NotEqual => {
@@ -1298,16 +1355,16 @@ fn compile_scalar_expr_filter(
                         if inner.is_null() {
                             return Ok(format!("{col_ref} IS NOT NULL"));
                         }
-                        let p = bind_column_value(col, inner, binder)?;
+                        let p = bind_compared_value(col, inner, binder)?;
                         return Ok(format!("{col_ref} <> {p}"));
                     }
                     ObjectType::NotEqualOrNull => {
                         let inner = map.get("value").unwrap_or(&Value::Null);
-                        let p = bind_column_value(col, inner, binder)?;
+                        let p = bind_compared_value(col, inner, binder)?;
                         return Ok(format!("({col_ref} <> {p} OR {col_ref} IS NULL)"));
                     }
                     ObjectType::GreaterThan => {
-                        let p = bind_column_value(
+                        let p = bind_compared_value(
                             col,
                             map.get("value").unwrap_or(&Value::Null),
                             binder,
@@ -1315,7 +1372,7 @@ fn compile_scalar_expr_filter(
                         return Ok(format!("{col_ref} > {p}"));
                     }
                     ObjectType::GreaterThanOrEqual => {
-                        let p = bind_column_value(
+                        let p = bind_compared_value(
                             col,
                             map.get("value").unwrap_or(&Value::Null),
                             binder,
@@ -1323,7 +1380,7 @@ fn compile_scalar_expr_filter(
                         return Ok(format!("{col_ref} >= {p}"));
                     }
                     ObjectType::GreaterThanOrNull => {
-                        let p = bind_column_value(
+                        let p = bind_compared_value(
                             col,
                             map.get("value").unwrap_or(&Value::Null),
                             binder,
@@ -1331,7 +1388,7 @@ fn compile_scalar_expr_filter(
                         return Ok(format!("({col_ref} > {p} OR {col_ref} IS NULL)"));
                     }
                     ObjectType::LessThan => {
-                        let p = bind_column_value(
+                        let p = bind_compared_value(
                             col,
                             map.get("value").unwrap_or(&Value::Null),
                             binder,
@@ -1339,7 +1396,7 @@ fn compile_scalar_expr_filter(
                         return Ok(format!("{col_ref} < {p}"));
                     }
                     ObjectType::LessThanOrEqual => {
-                        let p = bind_column_value(
+                        let p = bind_compared_value(
                             col,
                             map.get("value").unwrap_or(&Value::Null),
                             binder,
@@ -1347,7 +1404,7 @@ fn compile_scalar_expr_filter(
                         return Ok(format!("{col_ref} <= {p}"));
                     }
                     ObjectType::LessThanOrNull => {
-                        let p = bind_column_value(
+                        let p = bind_compared_value(
                             col,
                             map.get("value").unwrap_or(&Value::Null),
                             binder,
@@ -1365,38 +1422,29 @@ fn compile_scalar_expr_filter(
                             .get("includesEnd")
                             .and_then(Value::as_bool)
                             .unwrap_or(true);
-                        let p_start = bind_column_value(col, start, binder)?;
-                        let p_end = bind_column_value(col, end, binder)?;
+                        let p_start = bind_compared_value(col, start, binder)?;
+                        let p_end = bind_compared_value(col, end, binder)?;
                         let end_op = if includes_end { "<=" } else { "<" };
                         return Ok(format!(
                             "({col_ref} >= {p_start} AND {col_ref} {end_op} {p_end})"
                         ));
                     }
-                    ObjectType::Search => {
-                        let raw = map.get("value").and_then(Value::as_str).unwrap_or("");
-                        let p =
-                            binder.push(SqlParam::Text(format!("%{}%", escape_like_literal(raw))));
-                        return Ok(format!("CAST({col_ref} AS TEXT) ILIKE {p} ESCAPE '\\'"));
-                    }
-                    ObjectType::StartsWith => {
-                        let raw = map.get("value").and_then(Value::as_str).unwrap_or("");
-                        let p =
-                            binder.push(SqlParam::Text(format!("{}%", escape_like_literal(raw))));
-                        return Ok(format!("CAST({col_ref} AS TEXT) ILIKE {p} ESCAPE '\\'"));
-                    }
-                    ObjectType::EndsWith => {
-                        let raw = map.get("value").and_then(Value::as_str).unwrap_or("");
-                        let p =
-                            binder.push(SqlParam::Text(format!("%{}", escape_like_literal(raw))));
-                        return Ok(format!("CAST({col_ref} AS TEXT) ILIKE {p} ESCAPE '\\'"));
-                    }
-                    ObjectType::NotContains => {
-                        let raw = map.get("value").and_then(Value::as_str).unwrap_or("");
-                        let p =
-                            binder.push(SqlParam::Text(format!("%{}%", escape_like_literal(raw))));
-                        return Ok(format!(
-                            "({col_ref} IS NULL OR CAST({col_ref} AS TEXT) NOT ILIKE {p} ESCAPE '\\')"
-                        ));
+                    ObjectType::Search
+                    | ObjectType::StartsWith
+                    | ObjectType::EndsWith
+                    | ObjectType::NotContains => {
+                        let text = escape_like_literal(&searched_text(map)?);
+                        let p = binder.push(SqlParam::Text(match op {
+                            ObjectType::StartsWith => format!("{text}%"),
+                            ObjectType::EndsWith => format!("%{text}"),
+                            _ => format!("%{text}%"),
+                        }));
+                        let text_ref = format!("CAST({col_ref} AS TEXT)");
+                        return Ok(if op == ObjectType::NotContains {
+                            format!("({col_ref} IS NULL OR {text_ref} NOT ILIKE {p} ESCAPE '\\')")
+                        } else {
+                            format!("{text_ref} ILIKE {p} ESCAPE '\\'")
+                        });
                     }
                     ObjectType::Wildcard => {
                         let globs = extract_wildcard_patterns(map)?;
@@ -1456,7 +1504,7 @@ fn compile_scalar_expr_filter(
                         }
                         let mut parts = Vec::with_capacity(arr.len());
                         for item in arr {
-                            let p = bind_column_value(col, item, binder)?;
+                            let p = bind_compared_value(col, item, binder)?;
                             parts.push(format!("{col_ref} = {p}"));
                         }
                         return Ok(format!("({})", parts.join(" AND ")));
@@ -1483,20 +1531,47 @@ fn compile_scalar_expr_filter(
         }
     }
 
-    let p = bind_column_value(col, val, binder)?;
+    // A list is any of its values (Node's `QueryHelper.any`), where the column holds no list.
+    if let Some(values) = val.as_array().filter(|_| col.sql_type != "jsonb") {
+        if values.is_empty() {
+            return Ok("FALSE".to_string());
+        }
+        let values = bind_column_array(col, values, binder)?;
+        return Ok(format!("{col_ref} = ANY({values})"));
+    }
+
+    let p = bind_compared_value(col, val, binder)?;
     Ok(format!("{col_ref} = {p}"))
 }
 
-pub(super) fn extract_wildcard_patterns(map: &Map<String, Value>) -> Result<Vec<String>, DbError> {
+/// The text a search looks for: a number by its digits, and nothing of the white space around it,
+/// which a paste brings along. A search without a text finds every record that has one.
+pub(crate) fn searched_text(search: &Map<String, Value>) -> Result<String, DbError> {
+    let asked = search.get("value").unwrap_or(&Value::Null);
+    match unwrap_typed_wire_scalar(asked)? {
+        Value::Null => Ok(String::new()),
+        asked @ (Value::String(_) | Value::Number(_)) => Ok(text_of(&asked).trim().to_string()),
+        _ => {
+            let tag = search.get("_type").and_then(Value::as_str);
+            let tag = tag.unwrap_or("A search");
+            Err(DbError::BadData(format!(
+                "{tag} takes a text or a number as its value."
+            )))
+        }
+    }
+}
+
+/// The patterns of a wildcard filter, without the white space around each.
+pub(crate) fn extract_wildcard_patterns(map: &Map<String, Value>) -> Result<Vec<String>, DbError> {
     let globs = match map.get("value") {
-        Some(Value::String(single)) => vec![single.clone()],
+        Some(Value::String(single)) => vec![single.trim().to_string()],
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
                 let s = item.as_str().ok_or_else(|| {
                     DbError::BadData("Wildcard patterns must be strings.".to_string())
                 })?;
-                out.push(s.to_string());
+                out.push(s.trim().to_string());
             }
             out
         }
@@ -1567,10 +1642,20 @@ const MAX_ANY_OF_GROUPS_IDS: usize = 10_000;
 /// The longest text one of its ids may be.
 const MAX_ANY_OF_GROUP_ID_LENGTH: usize = 256;
 
-pub(super) fn parse_uuid_list(items: &[Value]) -> Result<Vec<Uuid>, DbError> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(extract_uuid(item)?);
-    }
-    Ok(out)
+/// The IDs a filter compares `column` with.
+pub(super) fn parse_uuid_list(column: &str, items: &[Value]) -> Result<Vec<Uuid>, DbError> {
+    let id_of = |item| extract_uuid(item).map_err(|_| invalid_id_in_query(column, item));
+    items.iter().map(id_of).collect()
+}
+
+/// The ID of a related record a filter through `relation` names: by its ID, or as itself.
+fn related_id(relation: &str, record: &Value) -> Result<Uuid, DbError> {
+    let id = record.get("_id").filter(|id| !id.is_null());
+    let id = id.unwrap_or(record);
+    extract_uuid(id).map_err(|_| invalid_id_in_query(relation, id))
+}
+
+fn related_ids(relation: &str, records: &[Value]) -> Result<Vec<Uuid>, DbError> {
+    let id_of = |record| related_id(relation, record);
+    records.iter().map(id_of).collect()
 }

@@ -1,10 +1,13 @@
 //! Nothing is sent to people for a project that an admin of the server blocked (#17186). The
 //! paid channels are asked at their own gate; every other message asks here, those of the
-//! on-call pages that have a sender of their own among them.
+//! on-call pages that have a sender of their own among them. A push is not sent either while push
+//! is turned off for the whole server (#17958).
 
 use super::{ChannelDeliveryOutcome, ChannelDispatcher, NotificationAbout};
 use ou_delivery_ledger::{DeliveryChannel, DeliveryOutcome};
+use ou_notifications::another_try::NotSent;
 use ou_notifications::blocked_projects::{refusal, BlockedProjectCache};
+use ou_notifications::push_switch::push_refusal;
 use std::sync::{Arc, LazyLock};
 
 /// What this server read last of each project. A dispatcher is built for each job, so they
@@ -39,6 +42,21 @@ impl ChannelDispatcher {
         Some(self.not_sent(channel, about, &reason).await)
     }
 
+    /// What a push comes to that may not be sent, for a project that an admin blocked or while
+    /// push is turned off for the whole server: the on-call page it belongs to says why. `None`
+    /// when it may be sent. Every sender of a push asks here first.
+    pub async fn refuse_forbidden_push(
+        &self,
+        about: &NotificationAbout,
+    ) -> Option<ChannelDeliveryOutcome> {
+        let channel = DeliveryChannel::Push;
+        if let Some(refused) = self.refuse_for_blocked_project(channel, about).await {
+            return Some(refused);
+        }
+        let reason = push_refusal(&self.pool).await?;
+        Some(self.not_sent(channel, about, &reason).await)
+    }
+
     /// Why nothing may be sent on `channel` for the project of `about`, for a sender that writes
     /// down itself what became of its message.
     pub(super) async fn blocked_project_reason(
@@ -66,15 +84,10 @@ impl ChannelDispatcher {
         reason: &str,
     ) -> ChannelDeliveryOutcome {
         let mut delivery = self.start_delivery(channel, about);
-        self.record_not_sent(&mut delivery, about.user_on_call_log_timeline_id, reason)
-            .await;
+        delivery.mark_not_sent();
         delivery.end_untimed(DeliveryOutcome::NotSent);
-        ChannelDeliveryOutcome {
-            sent: false,
-            log_status: "Error".to_string(),
-            status_message: reason.to_string(),
-            provider_id: None,
-            cost_cents: 0,
-        }
+        let outcome = ChannelDeliveryOutcome::unsent("Error", NotSent::for_good(reason));
+        self.tell_page(about, &outcome).await;
+        outcome
     }
 }

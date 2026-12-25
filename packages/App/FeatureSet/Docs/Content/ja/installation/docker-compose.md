@@ -55,6 +55,8 @@ flowchart TB
 
 新規インストールは `postgres:17` を実行します: `npm start` は、PostgreSQL が初めて起動する前に `config.env` に `POSTGRES_VERSION=17` を設定します。`config.env` に `POSTGRES_VERSION` がないインストールは、[PostgreSQL を新しいメジャーバージョンに移す](#postgresql-を新しいメジャーバージョンに移す) のとおり `npm run upgrade-postgres` が PostgreSQL 17 と `postgres-17` ボリュームに移すまで、`postgres:15` を実行します。スタンドアロン・クイックスタートは `postgres:15` を実行します。
 
+Valkey がない場合、`app` は Valkey が保持するはずのものを自分のメモリーに保持します。停止するときにそれを PostgreSQL に書き込むので、OneUptime を再起動しても更新しても何も失われません。強制終了されたりサーバーが故障したりしても、呼び出そうとしていた人は全員呼び出されます。失われるのは一部の集計の最後の数秒だけで、その瞬間にサインインしていた人は最初からやり直します。後から OneUptime に Valkey を用意すると、次の起動時に、保持していたものがそこへ移されます。
+
 > [!NOTE]
 > `valkey` サービスを実行するには、`config.env` で `COMPOSE_PROFILES` に `ha` を加え、`VALKEY_HOST=valkey` を設定します。このサービスは、Redis 7.2 の BSD ライセンスのフォークである [Valkey](https://valkey.io) を実行し、`VALKEY_*` 設定で構成します。Redis プロトコルを話すサーバーならどれでも動作します。必要ならマネージド Redis に `VALKEY_HOST` を向けてください。これらの設定は 13.0.0 までは `REDIS_*` という名前でした。古い名前も引き続き読み込まれ、コンテナーは引き続きホスト名 `redis` にも応答します。古い `config.env` を編集する必要はありません。その `VALKEY_HOST` または `REDIS_HOST` が `valkey` サービスを指していて、それを起動するものがないとき、`npm start` はその設定を空にし、そのことを表示します。
 
@@ -93,7 +95,7 @@ Docker は OneUptime のデータベースをデータルート `/var/lib/docker
 | 4100 | `browser-runner` | `GLOBAL_PROBE_1_BROWSER_RUNNER_PORT` | Where `probe-1` hands it synthetic checks, on `127.0.0.1` only. When another program holds the port, `npm start` says so: set this to a free one. |
 | 5140、UDP と TCP | `probe-1` | `GLOBAL_PROBE_1_SYSLOG_RECEIVER_PORT` | ネットワークデバイスからの syslog。[ネットワークイベント](/docs/monitor/network-events) を参照してください。 |
 | 2055、4739、6343、UDP | `probe-1` | `GLOBAL_PROBE_1_NETFLOW_RECEIVER_PORT`、`GLOBAL_PROBE_1_IPFIX_RECEIVER_PORT`、`GLOBAL_PROBE_1_SFLOW_RECEIVER_PORT` | ネットワークデバイスからの NetFlow、IPFIX、sFlow。[ネットワークトラフィック](/docs/monitor/network-traffic) を参照してください。 |
-| 162、UDP | `probe-1` | `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT` | SNMP トラップ。プローブには 1024 未満のポートを使う権限がないため、ほとんどのサーバーではこのポートを開けません: `1162` など 1024 より大きいポートを設定し、デバイスのトラップをそこに送ってください。[ネットワークデバイス モニター](/docs/monitor/network-device-monitor) を参照してください。 |
+| 162、UDP | `probe-1` | `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT` | SNMP トラップ。サーバー上の別のプログラムがこのポートを使っている場合は、`1162` など 1024 より大きいポートを設定し、デバイスのトラップをそこに送ってください。[ネットワークデバイス モニター](/docs/monitor/network-device-monitor) を参照してください。 |
 
 `probe-1` はホストのネットワークを使うため、サーバーのすべてのアドレスで syslog、フローレコード、SNMP トラップを待ち受けます。ファイアウォールで、これらのポートにはネットワークデバイスだけが届くようにしてください。レシーバーを閉じるには、その設定を `config.env` で `false` にして `npm start` を実行します: `GLOBAL_PROBE_1_SYSLOG_RECEIVER_ENABLED`、`GLOBAL_PROBE_1_NETFLOW_RECEIVER_ENABLED` (フローの三つのポートすべて)、`GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED` です。フローのポートを `0` にすると、そのポートだけが閉じます。低 RAM オーバーレイ `docker-compose.low-ram.yml` では、syslog のレシーバーとフローのコレクターはオフのままです。
 
@@ -164,7 +166,7 @@ docker compose -f compose.quickstart.yml logs app | grep "Create the admin accou
 docker compose -f compose.quickstart.yml run --rm doctor
 ```
 
-PostgreSQL、Valkey、ClickHouse が応答することとアプリの準備ができていることをチェックし、`npm run doctor` と同じように OneUptime に自身の状態を問い合わせて、問題を重大な順にそれぞれの直し方とともに一覧表示し、続いて、どの製品がオフになっているかなど、問題ではないものの知っておくとよいことを • 付きで示します。✗ の付いた直すべきものがあると `1` で終了し、`npm run doctor` と同じように `--json` と `--quiet` を受け付けます。コンテナーそのものは見えないため、それには `docker compose -f compose.quickstart.yml ps` を実行するよう示します。ただし、その実行に限り Docker ソケットを読み取り専用で渡した場合は別です:
+PostgreSQL と ClickHouse（`.env` に指定があれば Valkey も）が応答することとアプリの準備ができていることをチェックし、`npm run doctor` と同じように OneUptime に自身の状態を問い合わせて、問題を重大な順にそれぞれの直し方とともに一覧表示し、続いて、どの製品がオフになっているかなど、問題ではないものの知っておくとよいことを • 付きで示します。✗ の付いた直すべきものがあると `1` で終了し、`npm run doctor` と同じように `--json` と `--quiet` を受け付けます。コンテナーそのものは見えないため、それには `docker compose -f compose.quickstart.yml ps` を実行するよう示します。ただし、その実行に限り Docker ソケットを読み取り専用で渡した場合は別です:
 
 ```bash
 docker compose -f compose.quickstart.yml run --rm -u root -v /var/run/docker.sock:/var/run/docker.sock:ro doctor
@@ -1398,7 +1400,7 @@ DATABASE_PORT=6432
 
 `config.env` では、`POSTGRES_SHARED_BUFFERS`、`POSTGRES_EFFECTIVE_CACHE_SIZE`、`POSTGRES_MAX_CONNECTIONS`、`POSTGRES_WORK_MEM`、`POSTGRES_MAINTENANCE_WORK_MEM`、`POSTGRES_AUTOVACUUM_WORK_MEM`、`POSTGRES_AUTOVACUUM_MAX_WORKERS`、`CLICKHOUSE_MAX_CONCURRENT_QUERIES`、`CLICKHOUSE_MAX_SERVER_MEMORY_USAGE_RATIO`、`CLICKHOUSE_MARK_CACHE_SIZE`、`CLICKHOUSE_INDEX_MARK_CACHE_SIZE`、そして Valkey のメモリで、データストアの上限を直接細かく調整することもできます: このオーバーレイでの Valkey のメモリは、`VALKEY_MAX_MEMORY` ではなく `SCALE_VALKEY_MAX_MEMORY` (空なら `4gb`) です。
 
-`pgbouncer` プロファイルでは、PostgreSQL に見えるのは PgBouncer のプールが開く接続だけです: 多くても `PGBOUNCER_DEFAULT_POOL_SIZE` (既定で 200) で、`PGBOUNCER_MAX_DB_CONNECTIONS` が上限です。それらがすべて使われると、ステートメントは PgBouncer で待ち、`PGBOUNCER_QUERY_WAIT_TIMEOUT` (30 秒) を過ぎると拒否されます。**ヘルス > 容量** は PgBouncer のプールを読み取ります: ステートメントがそこで一秒待ったとき、または一秒離れた二回の読み取りでステートメントが待っているとき、**PostgreSQL 接続数** は上限に近いとされ、マスター管理者にメールが届きます。満杯でも待っているものがないプールは健全です。`config.env` で `PGBOUNCER_MAX_DB_CONNECTIONS` (既定で 450) と `POSTGRES_MAX_CONNECTIONS` (既定で 500) の範囲内で `PGBOUNCER_DEFAULT_POOL_SIZE` を引き上げ、さらに必要ならそれらも引き上げてから、`npm start` を実行します。または、PostgreSQL に CPU を増やして、各ステートメントが接続を保持する時間を短くします。
+`pgbouncer` プロファイルでは、PostgreSQL に見えるのは PgBouncer のプールが開く接続だけです: 多くても `PGBOUNCER_DEFAULT_POOL_SIZE` (既定で 200) で、`PGBOUNCER_MAX_DB_CONNECTIONS` が上限です。それらがすべて使われると、ステートメントは PgBouncer で待ち、`PGBOUNCER_QUERY_WAIT_TIMEOUT` (30 秒) を過ぎると拒否されます。**ヘルス > 容量** は PgBouncer のプールを読み取ります: ステートメントがそこで一秒待ったとき、または一秒離れた二回の読み取りでステートメントが待っているとき、**PostgreSQL 接続数** は上限に近いとされ、マスター管理者にメールが届きます。満杯でも待っているものがないプールは健全です。`config.env` で `PGBOUNCER_MAX_DB_CONNECTIONS` (既定で 450) と `POSTGRES_MAX_CONNECTIONS` (既定で 500) の範囲内で `PGBOUNCER_DEFAULT_POOL_SIZE` を引き上げ、さらに必要ならそれらも引き上げてから、`npm start` を実行します。または、PostgreSQL に CPU を増やして、各ステートメントが接続を保持する時間を短くします。プールの接続のほかに、バックグラウンドジョブを実行するサーバーごとに 1 つ、新しいジョブの知らせを受け取る接続が PostgreSQL にあります。
 
 `npm start` と `npm run update` を通してオーバーレイとそのプロファイルを有効のままにするには、`config.env` でそれらを設定します: `COMPOSE_FILE=docker-compose.yml:docker-compose.scale.yml` と、`worker,pgbouncer` のように実行するプロファイルを並べた `COMPOSE_PROFILES` です。`config.example.env` には、オーバーレイが読み取るすべての設定が並んでいます。
 
@@ -1783,7 +1785,7 @@ OneUptime は、メール、プローブ、データベースが失敗すると�
 
 OneUptime のバックグラウンドジョブは、5 分ごとに OneUptime 自身に見えている状態を確認し、見つけたものを 90 日間保持します。**OneUptime のヘルス** には前回の確認結果が、各問題がいつからあるか、過去 24 時間に何が解消したかとともに表示され、その履歴ページには過去 30 日間が表示されます: 各問題がいつ始まり、いつ解消したか、そして各日の確認のうち直すものが見つからなかった割合です。履歴には、サーバーで何が変わったかも表示されます: 起動した各 `app` または `worker` プロセスとその実行バージョン、各バージョンの変更、各マイグレーションの実行、そしてサーバー設定の各保存と、その設定の名前と保存した人です。値は決して表示されません。バージョンの変更、設定の変更、マイグレーションの実行から 2 時間以内に始まった問題は、それとともに表示されます。前回の確認が 15 分より前の場合は、両方のページにそう表示されます: `app` サービス、またはスケールオーバーレイの `worker` サービスが動いているか確認してください。ページの再チェック、`npm run doctor`、`diagnose.sh` は、常にすぐに確認します。
 
-アプリは起動時に、再起動する代わりに PostgreSQL、ClickHouse、そして使っている場合は Valkey がそれぞれ応答するまで待ちます。再試行のたびに、どれを待っているか、その理由、確認すべきことをログに書きます。doctor も同じ原因を表示します:
+アプリは起動時に、再起動する代わりに PostgreSQL が応答するまで待ちます。ClickHouse と、使っている場合は Valkey の応答は数秒だけ待ち、その後はそれらがなくても起動します。モニター、インシデント、オンコールの呼び出しは動き続け、応答していないものは `/status/ready` と **OneUptime のヘルス** でわかります。再試行のたびに、どれを待っているか、その理由、確認すべきことをログに書きます。doctor も同じ原因を表示します:
 
 ```text
 Waiting for Valkey at valkey:6379: authentication failed (WRONGPASS). Check VALKEY_PASSWORD in config.env (Helm: valkey.auth.password, or externalValkey.password or its existingSecret). Trying again in 20 s.
@@ -1928,10 +1930,10 @@ Admin Dashboard で **OneUptime のヘルス > 診断ログ** を開き、一つ
 :::
 
 :::details エラーメッセージに参照が示される
-`1a2b3c4d` のような参照は、失敗したリクエストの ID の先頭で、そのリクエストに対する OneUptime の応答は、`X-Request-Id` ヘッダーで ID 全体を示します。ingress とアプリはどちらも、そのリクエストの行に ID を書き込みます: ingress はアクセスログの行の末尾に `req=` と ID として、アプリは応答中に書き込む各行の時刻とレベルの後に `[ref 1a2b3c4d]` として書き込みます。アプリはエラーをそのスタックとともに、参照を示す専用の行に書き込むため、両方のログで参照を検索すると、何がどこで失敗したかがわかります:
+`1a2b3c4d` のような参照は、失敗したリクエストの ID の先頭で、そのリクエストに対する OneUptime の応答は、`X-Request-Id` ヘッダーで ID 全体を示します。ingress とアプリはどちらも、そのリクエストの行に ID を書き込みます: ingress はアクセスログの行の末尾に `req=` と ID として、アプリは応答中に書き込む各行の時刻とレベルの後に `[ref 1a2b3c4d]` として書き込みます。失敗したリクエストについては、アプリはさらに、どのリクエストで何が問題だったかを示す行を書き込むため、両方のログで参照を検索すると、何がなぜ失敗したかがわかります:
 
 ```bash
-sh Scripts/Install/WithConfig.sh docker compose logs app ingress | grep -i -A 20 1a2b3c4d
+sh Scripts/Install/WithConfig.sh docker compose logs app ingress | grep -i 1a2b3c4d
 ```
 
 `LOG_FORMAT=json` では、アプリの各行は参照を `reference` フィールドに、ID 全体を `requestId` に持ちます。

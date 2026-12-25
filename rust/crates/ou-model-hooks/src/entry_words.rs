@@ -6,6 +6,7 @@
 use crate::feed::text_of;
 use crate::owner_feeds::{OwnerKind, OWNER_TEAM_EMOJI, OWNER_USER_EMOJI};
 use crate::record_entries::display_number;
+use crate::resource_rules::executed_line;
 use ou_db_pg::PgRow;
 use ou_markdown::{FeedMarkdown, MarkdownArg, MarkdownText};
 use serde_json::json;
@@ -75,12 +76,14 @@ pub fn members_moved(moved: usize, noun: &str, state: &str) -> MarkdownText {
     )
 }
 
-/// Why a state changed, said beside its entry; none for no cause.
+/// Why a state changed, said beside its entry; none for no cause. The cause stands right under its
+/// label: there the Dashboard reads it, to say it in its reader's language
+/// (`StateChangeFeedCause.ts`).
 pub fn cause(root_cause: Option<&str>) -> Option<String> {
     let cause = root_cause
         .map(str::trim)
         .filter(|cause| !cause.is_empty())?;
-    Some(format!("**Cause:**\n\n{cause}"))
+    Some(format!("**Cause:**\n{cause}"))
 }
 
 /// What a record's channels are told last: `**[Incident INC-7](…)** is resolved. Archiving
@@ -360,10 +363,64 @@ pub fn declared_from_alerts(alerts: &[Mention], declared_by_rule: Option<&str>) 
     .into_string()
 }
 
+/// The alert's entry of the alert incident rule that ran on it (`createRuleExecutedFeedItem`,
+/// `createRuleLinkedFeedItem`): `🚨 **Alert Incident Rule executed:** **Disk**` and the incident
+/// it declared, or `🔗` and the open incident the alert joined instead. `incident` is only named
+/// ("Incident INC-7") and linked, as who reads the alert may not be allowed to read the incident.
+/// `waited` is how long the alert had stayed unresolved, for a rule that waits.
+pub fn alert_incident_rule_executed(
+    rule: &str,
+    (incident, link): (&str, &str),
+    is_declared: bool,
+    waited: Option<&str>,
+) -> String {
+    let rule = if rule.is_empty() {
+        "Unnamed Rule"
+    } else {
+        rule
+    };
+    let (emoji, opening, closing) = if is_declared {
+        ("🚨", "\n\nDeclared **[", ")** from this alert")
+    } else {
+        (
+            "🔗",
+            "\n\nLinked this alert to open **[",
+            ")** instead of declaring a new incident",
+        )
+    };
+    let line = executed_line(emoji, ALERT_INCIDENT_RULE_KIND, &[rule.to_string()]);
+    let closing = match waited {
+        Some(waited) => format!("{closing}: it had stayed unresolved for {waited}."),
+        None => format!("{closing}."),
+    };
+    FeedMarkdown::template(
+        &["", opening, "](", &closing],
+        &[
+            MarkdownArg::Markdown(&line),
+            MarkdownArg::Text(incident),
+            MarkdownArg::Text(link),
+        ],
+    )
+    .into_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn an_alert_is_told_which_rule_declared_or_found_its_incident() {
+        let incident = ("Incident INC-7", "https://ou.test/i");
+        assert_eq!(
+            alert_incident_rule_executed("Disk *full*", incident, true, None),
+            "🚨 **Alert Incident Rule executed:** **Disk \\*full\\***\n\nDeclared **[Incident INC-7](https://ou.test/i)** from this alert."
+        );
+        assert_eq!(
+            alert_incident_rule_executed("", incident, false, Some("1 minute")),
+            "🔗 **Alert Incident Rule executed:** **Unnamed Rule**\n\nLinked this alert to open **[Incident INC-7](https://ou.test/i)** instead of declaring a new incident: it had stayed unresolved for 1 minute."
+        );
+    }
 
     #[test]
     fn a_linked_record_is_named_by_its_link_and_title_unless_it_is_private() {
@@ -453,7 +510,7 @@ mod tests {
         assert!(members_moved(0, "alert", "Resolved").is_empty());
         assert_eq!(
             cause(Some(" A bad deploy ")).as_deref(),
-            Some("**Cause:**\n\nA bad deploy")
+            Some("**Cause:**\nA bad deploy")
         );
         assert_eq!(cause(Some(" ")), None);
         assert_eq!(

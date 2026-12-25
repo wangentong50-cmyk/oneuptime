@@ -26,6 +26,7 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::task::JoinHandle;
 
@@ -90,7 +91,9 @@ pub fn tell(outcome: WorkspaceAppOutcome) -> Option<JoinHandle<()>> {
         .unwrap_or_else(PoisonError::into_inner)
         .clone()?;
     let runtime = tokio::runtime::Handle::try_current().ok()?;
-    Some(runtime.spawn(async move { recorder.record(outcome).await }))
+    Some(ou_runtime::requests::spawn_on(&runtime, async move {
+        recorder.record(outcome).await
+    }))
 }
 
 /// A request from Slack, accepted or refused for its signature.
@@ -183,7 +186,7 @@ pub fn named_slack_workspace_ids(content_type: Option<&str>, raw_body: &[u8]) ->
 
 /// Where a Slack request was made: its workspace and, in a Slack Enterprise
 /// organization, the organization (`SlackRequestWorkspace`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlackRequestWorkspace {
     /// The workspace it was made in (`T...`); empty when Slack did not say.
     pub team_id: String,

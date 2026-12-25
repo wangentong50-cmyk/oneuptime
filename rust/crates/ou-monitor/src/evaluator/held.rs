@@ -8,7 +8,7 @@ impl PgMonitorEvaluator {
     /// `MonitorEvaluationLock.acquire`: one evaluation of a monitor at a
     /// time; a check that cannot have it in Node's window is tried again.
     /// Starts background lease renewal when a [`LockLeaseRenewer`] is configured.
-    pub(super) async fn hold_lock(
+    pub(crate) async fn hold_lock(
         &self,
         monitor_id: Uuid,
     ) -> Result<EvaluationLockGuard, EvaluationError> {
@@ -66,20 +66,31 @@ impl PgMonitorEvaluator {
             return Ok(evaluation);
         }
         let mut probes = read_assigned_probes(&self.pool, monitor_id).await?;
-        let Some(reporting_probe_id) = id_in(response, "probeId")
-            .filter(|reporting| probes.iter().any(|p| p.probe_id == *reporting))
+        let Some(reporting) = id_in(response, "probeId")
+            .and_then(|reporting| probes.iter().find(|p| p.probe_id == reporting))
         else {
             return Err(EvaluationError::Refused(refusals::PROBE_NOT_ASSIGNED));
         };
-        self.stamp_first_measured(&monitor, monitor_id, now).await;
+        let reporting_probe_id = reporting.probe_id;
 
         let reported_step_id = stored_id(response.get("monitorStepId"));
-        let Some(step) = find_step_to_judge(&monitor.steps, reported_step_id.as_deref()) else {
-            return Ok(evaluation);
-        };
-        let effective_step_id = stored_id(step.get("id"))
+        let step = find_step_to_judge(&monitor.steps, reported_step_id.as_deref());
+        let effective_step_id = step
+            .and_then(|step| stored_id(step.get("id")))
             .or(reported_step_id)
             .unwrap_or_else(|| "default".to_string());
+        let ids = (monitor_id, effective_step_id.as_str());
+        let read = self
+            .heard_of_host(&monitor, ids, (reporting, &probes), response, now)
+            .await;
+        let Some(response) = read.as_deref() else {
+            return Ok(evaluation);
+        };
+        self.stamp_first_measured(&monitor, monitor_id, now).await;
+        let Some(step) = step else {
+            return Ok(evaluation);
+        };
+        self.note_answer(&monitor, ids, &probes).await;
         let fence = self.last_log_fence.as_ref();
         let left_out = take_out_late(
             &mut probes,
@@ -116,7 +127,6 @@ impl PgMonitorEvaluator {
                 reporting_probe_id,
                 &effective_step_id,
                 response,
-                monitor.keep_response_content,
                 now,
             )
             .await?;
@@ -161,7 +171,7 @@ impl PgMonitorEvaluator {
             criteria_in_effect: criteria_in_effect.as_ref(),
             receiving_coverage: self.receiving_coverage.as_ref(),
         };
-        let (verdict, mut summary) = judge_step_async(&async_ctx, step, response).await?;
+        let (mut verdict, mut summary) = judge_step_async(&async_ctx, step, response).await?;
 
         // If a steady-state write was throttled before judging, flush lastMonitoringLog now
         // whenever the evaluated verdict changed (e.g. response body changed at HTTP 200),
@@ -206,7 +216,6 @@ impl PgMonitorEvaluator {
                         reporting_probe_id,
                         &effective_step_id,
                         response,
-                        monitor.keep_response_content,
                         now,
                     )
                     .await?;
@@ -242,8 +251,9 @@ impl PgMonitorEvaluator {
 
         summary.events.extend(left_out_event(&left_out, now));
         let active_probes_count = probes.iter().filter(|p| p.is_active()).count();
+        let mut agreement = None;
         if active_probes_count > 1 {
-            let agreement = check_probe_agreement(
+            let of_probes = check_probe_agreement(
                 &ProbeAgreementInput {
                     monitor_id,
                     monitor_type: &monitor.identity.monitor_type,
@@ -259,12 +269,12 @@ impl PgMonitorEvaluator {
             )
             .await;
 
-            if !agreement.has_agreement {
+            if !of_probes.has_agreement && !of_probes.status_agreement.has_agreement {
                 let previous_status = self.read_current_status(&monitor, monitor_id).await?;
                 populate_summary_events(
                     &mut summary,
                     &evaluation,
-                    Some(&agreement),
+                    Some(&of_probes),
                     true,
                     now,
                     started,
@@ -277,7 +287,7 @@ impl PgMonitorEvaluator {
                     now,
                     previous_status: previous_status.as_deref(),
                     evaluation: &evaluation,
-                    agreement: Some(&agreement),
+                    agreement: Some(&of_probes),
                     agreement_pending: true,
                     evaluation_summary: Some(summary),
                     configured_destination: configured_dest,
@@ -286,29 +296,11 @@ impl PgMonitorEvaluator {
                 return Ok(evaluation);
             }
 
-            let agreed_verdict = build_agreed_verdict(&monitor.steps, &verdict, &agreement);
-            let hold_status = !agreement.status_agreement.has_agreement;
-            return self
-                .apply_verdict(ApplyVerdictRequest {
-                    monitor: &monitor,
-                    monitor_id,
-                    step,
-                    probe_name: reporting_probe_name.map(str::to_string),
-                    response,
-                    verdict: agreed_verdict,
-                    hold_status,
-                    agreement: Some(&agreement),
-                    now,
-                    evaluation,
-                    guard,
-                    summary,
-                    configured_destination: configured_dest,
-                    started,
-                    attach_incoming_summary: true,
-                })
-                .await;
+            verdict = build_agreed_verdict(&monitor.steps, &verdict, &of_probes);
+            agreement = Some(of_probes);
         }
 
+        let agreement = agreement.as_ref();
         self.apply_verdict(ApplyVerdictRequest {
             monitor: &monitor,
             monitor_id,
@@ -316,8 +308,9 @@ impl PgMonitorEvaluator {
             probe_name: reporting_probe_name.map(str::to_string),
             response,
             verdict,
-            hold_status: false,
-            agreement: None,
+            hold_status: agreement.is_some_and(|one| !one.status_agreement.has_agreement),
+            sets_status_only: agreement.is_some_and(|one| !one.has_agreement),
+            agreement,
             now,
             evaluation,
             guard,
@@ -685,16 +678,13 @@ impl PgMonitorEvaluator {
                 let step_key = reported_step_id
                     .clone()
                     .unwrap_or_else(|| "default".to_string());
-                let _ = persist_probe_last_monitoring_log(
-                    &self.pool,
-                    monitor_id,
-                    probe_id,
-                    &step_key,
-                    response,
-                    monitor.keep_response_content,
-                    now,
+                let kept = persist_probe_last_monitoring_log(
+                    &self.pool, monitor_id, probe_id, &step_key, response, now,
                 )
                 .await;
+                if let Err(error) = kept {
+                    tracing::warn!(%monitor_id, %probe_id, %error, "could not keep a device's last check for the monitor's page");
+                }
             }
             let effective_step_id = reported_step_id.clone().or_else(|| {
                 find_step_to_judge(&monitor.steps, None).and_then(|s| stored_id(s.get("id")))
@@ -864,13 +854,14 @@ impl PgMonitorEvaluator {
         if points.is_empty() {
             return points;
         }
-        if let Err(err) = reader.write_monitor_metrics(&points).await {
-            tracing::warn!(
+        match reader.write_monitor_metrics(&points).await {
+            Ok(()) => self.metric_list.enter(&points).await,
+            Err(err) => tracing::warn!(
                 monitor_id = %monitor_id,
                 point_count = points.len(),
                 error = %err,
                 "failed to persist monitor metrics to ClickHouse"
-            );
+            ),
         }
         points
     }
@@ -1001,7 +992,11 @@ impl PgMonitorEvaluator {
             criteria_in_effect: criteria_in_effect.as_ref(),
             receiving_coverage: self.receiving_coverage.as_ref(),
         };
-        let (verdict, mut summary) = judge_step_async(&async_ctx, step, response).await?;
+        let (mut verdict, mut summary) = judge_step_async(&async_ctx, step, response).await?;
+        let window = judged_window.as_ref();
+        if let Some(window) = window.and_then(MonitorEvaluationWindow::in_words) {
+            verdict.name_window(&window);
+        }
         summary.judged_window = judged_window;
         if let Some(note) = skipped {
             let mut skipped_events =
@@ -1021,6 +1016,7 @@ impl PgMonitorEvaluator {
             response,
             verdict,
             hold_status: false,
+            sets_status_only: false,
             agreement: None,
             now,
             evaluation,
@@ -1085,22 +1081,35 @@ impl PgMonitorEvaluator {
         .filter(|s| !s.trim().is_empty())
     }
 
-    /// Which criteria are in effect already, when a criteria of the step asks. A read that fails
-    /// fails the check, and it is tried again: without the answer a criteria that holds a record
-    /// open would look as if it had recovered.
+    /// Which criteria are in effect already, and which series the monitor has its status from,
+    /// when a criteria of the step asks. A read that fails fails the check, and it is tried again:
+    /// without the answer a criteria that holds a record open would look as if it had recovered.
     pub(super) async fn load_criteria_in_effect_if_needed(
         &self,
         monitor: &CheckedMonitor,
         monitor_id: Uuid,
         step: &Map<String, Value>,
     ) -> Result<Option<CriteriaInEffect>, EvaluationError> {
-        if !step_needs_criteria_in_effect(step) {
+        let default = stored_id(monitor.steps.pointer("/value/defaultMonitorStatusId"));
+        let default = default.as_deref();
+        let reads_records = step_needs_criteria_in_effect(step);
+        let waits = may_wait_for_series(&monitor.identity.monitor_type, step, default);
+        if !reads_records && !waits {
             return Ok(None);
         }
         let current = self.read_current_status(monitor, monitor_id).await?;
-        let in_effect =
-            CriteriaInEffect::load_for_monitor(&self.pool, monitor.project_id, monitor_id, current)
-                .await?;
+        let is_off_default = current.is_some()
+            && default.is_some_and(|default| !same_id(current.as_deref(), default));
+        let mut in_effect = if reads_records {
+            let project_id = monitor.project_id;
+            CriteriaInEffect::load_for_monitor(&self.pool, project_id, monitor_id, current).await?
+        } else {
+            CriteriaInEffect::from_open(current, [])
+        };
+        if waits && is_off_default {
+            let series = self.read_series_behind_status(monitor_id, step).await?;
+            in_effect = in_effect.with_series_behind_status(series);
+        }
         Ok(Some(in_effect))
     }
 }

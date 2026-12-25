@@ -13,9 +13,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ou_db_pg::{
-    find_table, CarryForward, CreateBy, DbError, DeleteBy, FindBy, HookContext, HookRegistryError,
-    InteractionProps, ModelHooks, OnCreate, OnDelete, OnFind, OnUpdate, PgHookRegistry, PgService,
-    UpdateBy,
+    find_table, relation_id, CarryForward, CreateBy, DbError, DeleteBy, FindBy, HookContext,
+    HookRegistryError, InteractionProps, ModelHooks, OnCreate, OnDelete, OnFind, OnUpdate,
+    PgHookRegistry, PgService, UpdateBy,
 };
 use ou_runtime::job_places::WaitsOutside;
 use ou_wire::LIMIT_MAX;
@@ -23,9 +23,10 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::aws_sts::is_valid_aws_iam_role_arn;
 use crate::policy_phone_numbers::PolicyNumbers;
 use crate::video_calls::{VideoCallCreateHooks, ALERT_VIDEO_CALL_TABLE, INCIDENT_VIDEO_CALL_TABLE};
+use crate::voice_sms::{CALL_LANGUAGE_VOICES, CALL_VOICES};
+use crate::workspace_summary_hooks::WorkspaceNotificationSummaryHooks;
 
 /// The table of the links between a OneUptime user and their Slack or Microsoft Teams
 /// account (`WorkspaceUserAuthToken`).
@@ -194,42 +195,67 @@ impl ModelHooks for WorkspaceUserAuthTokenHooks {
     }
 }
 
-/// Validates `IncomingCallPolicy` fields (`repeatPolicyIfNoOneAnswersTimes` 1..=5,
-/// `greetingLanguage`) and releases rented Twilio phone numbers on delete (`#14454` Finding 6).
+/// Whether a policy rings again when nobody answers, and how many times.
+const REPEAT_COLUMNS: [&str; 2] = [
+    "repeatPolicyIfNoOneAnswers",
+    "repeatPolicyIfNoOneAnswersTimes",
+];
+
+/// What a policy that rings again, but not once, is refused with
+/// (`INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL`).
+pub const INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL: &str = "An incoming call policy that repeats must ring again at least once: set Repeat Policy Times to a whole number of 1 or more, or turn off Repeat Policy If No One Answers.";
+
+/// Refuses a policy that says it rings again without a whole number of times of 1 or more
+/// (`getIncomingCallPolicyRepeatRefusal`). Times left out are the column's default, 1.
+fn check_repeats(policy: &Map<String, Value>) -> Result<(), DbError> {
+    let [switch, times] = REPEAT_COLUMNS.map(|column| policy.get(column));
+    if switch.and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    let times = match times {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Number(times)) => times.as_f64(),
+        Some(Value::String(times)) => times.trim().parse().ok(),
+        Some(_) => None,
+    };
+    if times.is_some_and(|times| times >= 1.0 && times.is_finite() && times.fract() == 0.0) {
+        return Ok(());
+    }
+    Err(DbError::BadData(
+        INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL.to_owned(),
+    ))
+}
+
+/// The rules of an incoming call policy: how often it rings again, the language of its greeting,
+/// the account that stays with its phone numbers, and the numbers that go back to their provider
+/// when it is deleted.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IncomingCallPolicyHooks;
 
-fn validate_incoming_call_policy_data(data: &Map<String, Value>) -> Result<(), DbError> {
-    if let Some(times_val) = data.get("repeatPolicyIfNoOneAnswersTimes") {
-        if !times_val.is_null() {
-            let Some(n) = times_val.as_i64() else {
-                return Err(DbError::BadData(
-                    "repeatPolicyIfNoOneAnswersTimes must be an integer between 1 and 5."
-                        .to_owned(),
-                ));
-            };
-            if !(1..=5).contains(&n) {
-                return Err(DbError::BadData(
-                    "repeatPolicyIfNoOneAnswersTimes must be between 1 and 5.".to_owned(),
-                ));
-            }
-        }
+/// Keeps the language a policy's callers are greeted in as the voices name it, and an empty one
+/// as none, which is English; one no voice speaks is refused (`assertGreetingLanguageIsValid`).
+fn keep_greeting_language(data: &mut Map<String, Value>) -> Result<(), DbError> {
+    let Some(written) = data.get("greetingLanguage") else {
+        return Ok(());
+    };
+    let voices = CALL_VOICES.iter().chain(CALL_LANGUAGE_VOICES);
+    let mut spoken: Vec<&str> = voices.map(|voice| voice.reader_language).collect();
+    spoken.dedup();
+    let language = match written {
+        Value::Null => None,
+        Value::String(language) => Some(language.trim()).filter(|language| !language.is_empty()),
+        _ => Some(""),
+    };
+    if language.is_some_and(|language| !spoken.contains(&language)) {
+        let written = written.as_str().map_or(written.to_string(), str::to_owned);
+        return Err(DbError::BadData(format!(
+            "The greeting language \"{}\" is not one an incoming call can be spoken in. Choose one of {}, or leave it empty for English.",
+            written.chars().take(100).collect::<String>(),
+            spoken.join(", ")
+        )));
     }
-    if let Some(lang_val) = data.get("greetingLanguage") {
-        if let Some(s) = lang_val.as_str() {
-            let t = s.trim();
-            if !t.is_empty()
-                && (!t
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    || t.len() > 20)
-            {
-                return Err(DbError::BadData(
-                    "greetingLanguage must be a valid language code.".to_owned(),
-                ));
-            }
-        }
-    }
+    let stored = json!(language);
+    data.insert("greetingLanguage".to_owned(), stored);
     Ok(())
 }
 
@@ -238,18 +264,46 @@ impl ModelHooks for IncomingCallPolicyHooks {
     async fn on_before_create(
         &self,
         _ctx: HookContext<'_>,
-        create_by: CreateBy,
+        mut create_by: CreateBy,
     ) -> Result<OnCreate, DbError> {
-        validate_incoming_call_policy_data(&create_by.data)?;
+        check_repeats(&create_by.data)?;
+        keep_greeting_language(&mut create_by.data)?;
         Ok(OnCreate::new(create_by))
     }
 
     async fn on_before_update(
         &self,
-        _ctx: HookContext<'_>,
-        update_by: UpdateBy,
+        ctx: HookContext<'_>,
+        mut update_by: UpdateBy,
     ) -> Result<OnUpdate, DbError> {
-        validate_incoming_call_policy_data(&update_by.data)?;
+        keep_greeting_language(&mut update_by.data)?;
+        PolicyNumbers::new(ctx.service)
+            .check_account_stays(&mut update_by)
+            .await?;
+        // Each policy as it will be. One stored before the rule was held can still be saved with
+        // the repeats it has.
+        if REPEAT_COLUMNS
+            .iter()
+            .any(|column| update_by.data.contains_key(*column))
+        {
+            let select =
+                Map::from_iter(REPEAT_COLUMNS.map(|column| (column.to_owned(), json!(true))));
+            let stored = ctx
+                .service
+                .find_rows_and_hold_update_to_them(ctx.table, &mut update_by, &select)
+                .await?;
+            for before in stored {
+                let mut after = before.clone();
+                for column in REPEAT_COLUMNS {
+                    if let Some(written) = update_by.data.get(column) {
+                        after.insert(column.to_owned(), written.clone());
+                    }
+                }
+                if after != before {
+                    check_repeats(&after)?;
+                }
+            }
+        }
         Ok(OnUpdate::new(update_by))
     }
 
@@ -279,24 +333,33 @@ impl ModelHooks for IncomingCallPolicyHooks {
     }
 }
 
-/// Enforces XOR (`onCallDutyPolicyScheduleId` XOR `userId`) on `IncomingCallPolicyEscalationRule`
-/// (`#14454` Finding 6).
+/// The two names of who an escalation rule rings, the ID column first.
+const RULE_USER_KEYS: [&str; 2] = ["userId", "user"];
+const RULE_SCHEDULE_KEYS: [&str; 2] = ["onCallDutyPolicyScheduleId", "onCallDutyPolicySchedule"];
+
+/// Whom a write of an escalation rule names: a person, an on-call schedule, or neither. Both are
+/// refused.
+fn target_named(data: &Map<String, Value>) -> Result<(bool, bool), DbError> {
+    let user = relation_id::read_consistent(data, &RULE_USER_KEYS, "User")?;
+    let schedule = relation_id::read_consistent(data, &RULE_SCHEDULE_KEYS, "On-Call Schedule")?;
+    if user.is_some() && schedule.is_some() {
+        return Err(DbError::BadData(
+            "Only one of User or On-Call Schedule can be specified, not both".to_owned(),
+        ));
+    }
+    Ok((user.is_some(), schedule.is_some()))
+}
+
+fn rings_nobody() -> DbError {
+    DbError::BadData(
+        "Either a User or an On-Call Schedule must be specified for the escalation rule".to_owned(),
+    )
+}
+
+/// An escalation rule of an incoming call policy rings one person or one on-call schedule
+/// (`IncomingCallPolicyEscalationRuleService`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct IncomingCallPolicyEscalationRuleHooks;
-
-fn validate_escalation_rule_target(has_user: bool, has_schedule: bool) -> Result<(), DbError> {
-    if has_user && has_schedule {
-        return Err(DbError::BadData(
-            "Cannot specify both a User and an On-Call Schedule on an escalation rule.".to_owned(),
-        ));
-    }
-    if !has_user && !has_schedule {
-        return Err(DbError::BadData(
-            "Either a User or an On-Call Schedule must be specified.".to_owned(),
-        ));
-    }
-    Ok(())
-}
 
 #[async_trait]
 impl ModelHooks for IncomingCallPolicyEscalationRuleHooks {
@@ -305,9 +368,9 @@ impl ModelHooks for IncomingCallPolicyEscalationRuleHooks {
         _ctx: HookContext<'_>,
         create_by: CreateBy,
     ) -> Result<OnCreate, DbError> {
-        let has_user = has_non_null_field(&create_by.data, "userId");
-        let has_schedule = has_non_null_field(&create_by.data, "onCallDutyPolicyScheduleId");
-        validate_escalation_rule_target(has_user, has_schedule)?;
+        if target_named(&create_by.data)? == (false, false) {
+            return Err(rings_nobody());
+        }
         Ok(OnCreate::new(create_by))
     }
 
@@ -316,29 +379,31 @@ impl ModelHooks for IncomingCallPolicyEscalationRuleHooks {
         ctx: HookContext<'_>,
         mut update_by: UpdateBy,
     ) -> Result<OnUpdate, DbError> {
-        let touches_target = update_by.data.contains_key("userId")
-            || update_by.data.contains_key("onCallDutyPolicyScheduleId");
-        if touches_target {
-            let select = json!({ "_id": true, "userId": true, "onCallDutyPolicyScheduleId": true })
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            let rows = ctx
-                .service
-                .find_rows_and_hold_update_to_them(ctx.table, &mut update_by, &select)
-                .await?;
-            for existing in rows {
-                let has_user = if update_by.data.contains_key("userId") {
-                    has_non_null_field(&update_by.data, "userId")
-                } else {
-                    has_non_null_field(&existing, "userId")
-                };
-                let has_schedule = if update_by.data.contains_key("onCallDutyPolicyScheduleId") {
-                    has_non_null_field(&update_by.data, "onCallDutyPolicyScheduleId")
-                } else {
-                    has_non_null_field(&existing, "onCallDutyPolicyScheduleId")
-                };
-                validate_escalation_rule_target(has_user, has_schedule)?;
+        let writes_user = relation_id::is_present(&update_by.data, &RULE_USER_KEYS);
+        let writes_schedule = relation_id::is_present(&update_by.data, &RULE_SCHEDULE_KEYS);
+        if !writes_user && !writes_schedule {
+            return Ok(OnUpdate::new(update_by));
+        }
+        match target_named(&update_by.data)? {
+            // Whoever is named takes the place of the other.
+            (true, _) => relation_id::stamp(&mut update_by.data, &RULE_SCHEDULE_KEYS, None),
+            (_, true) => relation_id::stamp(&mut update_by.data, &RULE_USER_KEYS, None),
+            _ => {
+                let select = Map::from_iter(
+                    [RULE_USER_KEYS[0], RULE_SCHEDULE_KEYS[0]]
+                        .map(|column| (column.to_owned(), json!(true))),
+                );
+                let rules = ctx
+                    .service
+                    .find_rows_and_hold_update_to_them(ctx.table, &mut update_by, &select)
+                    .await?;
+                let rings_nobody_after = rules.iter().any(|rule| {
+                    (writes_user || !has_non_null_field(rule, RULE_USER_KEYS[0]))
+                        && (writes_schedule || !has_non_null_field(rule, RULE_SCHEDULE_KEYS[0]))
+                });
+                if rings_nobody_after {
+                    return Err(rings_nobody());
+                }
             }
         }
         Ok(OnUpdate::new(update_by))
@@ -366,9 +431,7 @@ fn names_a_schedule(value: Option<&Value>) -> bool {
     };
     schedules.iter().any(|schedule| match schedule {
         Value::String(id) => !id.trim().is_empty(),
-        Value::Object(_) => {
-            ou_db_pg::relation_id::read(schedule).is_some_and(|id| !id.trim().is_empty())
-        }
+        Value::Object(_) => relation_id::read(schedule).is_some_and(|id| !id.trim().is_empty()),
         _ => false,
     })
 }
@@ -531,85 +594,6 @@ impl ModelHooks for WorkspaceUserGroupHooks {
             }
         }
         Ok(())
-    }
-}
-
-/// Validates `WorkspaceNotificationSummary` and seeds `nextSendAt` when enabled (`#14454` Finding 6).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WorkspaceNotificationSummaryHooks;
-
-fn validate_and_seed_summary(data: &mut Map<String, Value>) -> Result<(), DbError> {
-    if let Some(days) = data.get("numberOfDaysOfData").and_then(Value::as_i64) {
-        if !(1..=365).contains(&days) {
-            return Err(DbError::BadData(
-                "numberOfDaysOfData must be between 1 and 365.".to_owned(),
-            ));
-        }
-    }
-    let is_enabled = data
-        .get("isEnabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let has_next_send = data
-        .get("nextSendAt")
-        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
-    if is_enabled && !has_next_send {
-        if let Some(first_at) = data
-            .get("sendFirstReportAt")
-            .cloned()
-            .filter(|v| !v.is_null())
-        {
-            data.insert("nextSendAt".to_owned(), first_at);
-        } else {
-            data.insert(
-                "nextSendAt".to_owned(),
-                Value::String(Utc::now().to_rfc3339()),
-            );
-        }
-    }
-    Ok(())
-}
-
-#[async_trait]
-impl ModelHooks for WorkspaceNotificationSummaryHooks {
-    async fn on_before_create(
-        &self,
-        _ctx: HookContext<'_>,
-        mut create_by: CreateBy,
-    ) -> Result<OnCreate, DbError> {
-        validate_and_seed_summary(&mut create_by.data)?;
-        Ok(OnCreate::new(create_by))
-    }
-
-    async fn on_before_update(
-        &self,
-        _ctx: HookContext<'_>,
-        mut update_by: UpdateBy,
-    ) -> Result<OnUpdate, DbError> {
-        if let Some(days) = update_by
-            .data
-            .get("numberOfDaysOfData")
-            .and_then(Value::as_i64)
-        {
-            if !(1..=365).contains(&days) {
-                return Err(DbError::BadData(
-                    "numberOfDaysOfData must be between 1 and 365.".to_owned(),
-                ));
-            }
-        }
-        if update_by.data.get("isEnabled").and_then(Value::as_bool) == Some(true)
-            && !update_by.data.contains_key("nextSendAt")
-        {
-            if let Some(first_at) = update_by
-                .data
-                .get("sendFirstReportAt")
-                .cloned()
-                .filter(|v| !v.is_null())
-            {
-                update_by.data.insert("nextSendAt".to_owned(), first_at);
-            }
-        }
-        Ok(OnUpdate::new(update_by))
     }
 }
 
@@ -973,79 +957,11 @@ fn model_hooks() -> [(&'static str, Arc<dyn ModelHooks>); 6] {
     ]
 }
 
-/// Table name for `ProjectSMTPConfig` (`#14452` Finding 3).
-pub const PROJECT_SMTP_CONFIG_TABLE: &str = "ProjectSMTPConfig";
-
-/// Validates `ProjectSMTPConfig.amazonSesRoleArn` on create/update and resets
-/// `sendingHealth` when credentials change (`#14452` Finding 3).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ProjectSmtpConfigSesRoleHooks;
-
-fn validate_project_smtp_ses_role(data: &Map<String, Value>) -> Result<(), DbError> {
-    if let Some(arn) = non_empty_field_str(data, "amazonSesRoleArn") {
-        if !is_valid_aws_iam_role_arn(arn) {
-            return Err(DbError::BadData(format!(
-                "Invalid Amazon SES IAM Role ARN \"{arn}\". Expected an ARN like arn:aws:iam::123456789012:role/oneuptime-ses."
-            )));
-        }
-    }
-    Ok(())
-}
-
-#[async_trait]
-impl ModelHooks for ProjectSmtpConfigSesRoleHooks {
-    async fn on_before_create(
-        &self,
-        _ctx: HookContext<'_>,
-        create_by: CreateBy,
-    ) -> Result<OnCreate, DbError> {
-        validate_project_smtp_ses_role(&create_by.data)?;
-        Ok(OnCreate::new(create_by))
-    }
-
-    async fn on_before_update(
-        &self,
-        _ctx: HookContext<'_>,
-        mut update_by: UpdateBy,
-    ) -> Result<OnUpdate, DbError> {
-        validate_project_smtp_ses_role(&update_by.data)?;
-        let credential_changed = [
-            "hostname",
-            "port",
-            "username",
-            "password",
-            "clientId",
-            "clientSecret",
-            "tokenUrl",
-            "amazonSesAccessKeyId",
-            "amazonSesSecretAccessKey",
-            "amazonSesRoleArn",
-            "amazonSesRegion",
-            "sendgridApiKey",
-            "mailgunApiKey",
-            "postmarkServerToken",
-            "resendApiKey",
-        ]
-        .iter()
-        .any(|col| update_by.data.contains_key(*col));
-        if credential_changed && !update_by.data.contains_key("sendingHealth") {
-            update_by
-                .data
-                .insert("sendingHealth".to_owned(), Value::Null);
-        }
-        Ok(OnUpdate::new(update_by))
-    }
-}
-
 /// Registers the hooks of every model this crate owns into `registry`.
 pub fn register_model_hooks(registry: &mut PgHookRegistry) -> Result<(), HookRegistryError> {
     for (table, hooks) in model_hooks() {
         registry.register(table, hooks)?;
     }
-    registry.register_additional(
-        PROJECT_SMTP_CONFIG_TABLE,
-        Arc::new(ProjectSmtpConfigSesRoleHooks),
-    )?;
     registry.register_additional(
         VIDEO_CALL_CONNECTION_TABLE,
         Arc::new(VideoCallConnectionOAuthRevocationHooks::from_env()),
@@ -1168,7 +1084,7 @@ mod model_hooks_unit_tests {
 
         srv.abort();
 
-        // Live-PG IncomingCallPolicy hooks: invalid repeatPolicyIfNoOneAnswersTimes, missing workspace group ID,
+        // Live-PG IncomingCallPolicy hooks: a policy that rings again no times, missing workspace group ID,
         // and policy deletion releasing child + legacy Twilio phone numbers!
         let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
             return Ok(());
@@ -1181,7 +1097,8 @@ mod model_hooks_unit_tests {
             find_table("IncomingCallPolicy").ok_or("IncomingCallPolicy table missing")?;
         let inc_hooks = IncomingCallPolicyHooks;
         let mut bad_repeat = Map::new();
-        bad_repeat.insert("repeatPolicyIfNoOneAnswersTimes".to_owned(), json!(99));
+        bad_repeat.insert("repeatPolicyIfNoOneAnswers".to_owned(), json!(true));
+        bad_repeat.insert("repeatPolicyIfNoOneAnswersTimes".to_owned(), json!(0));
         let err_rep = inc_hooks
             .on_before_create(
                 HookContext {
@@ -1191,7 +1108,7 @@ mod model_hooks_unit_tests {
                 CreateBy::new(bad_repeat, InteractionProps::root()),
             )
             .await;
-        assert!(err_rep.is_err_and(|e| e.to_string().contains("between 1 and 5")));
+        assert!(err_rep.is_err_and(|e| e.to_string() == INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL));
 
         let wug_table =
             find_table("WorkspaceUserGroup").ok_or("WorkspaceUserGroup table missing")?;
@@ -1210,8 +1127,9 @@ mod model_hooks_unit_tests {
             .await;
         assert!(err_wug.is_err_and(|e| e.to_string().contains("Workspace Group ID is required")));
 
-        // Non-integer repeatPolicyIfNoOneAnswersTimes rejected cleanly
+        // Times that are no number are refused in the same words
         let mut non_int_icp = Map::new();
+        non_int_icp.insert("repeatPolicyIfNoOneAnswers".to_owned(), json!(true));
         non_int_icp.insert(
             "repeatPolicyIfNoOneAnswersTimes".to_owned(),
             json!("not-a-number"),
@@ -1226,8 +1144,9 @@ mod model_hooks_unit_tests {
                 CreateBy::new(non_int_icp, InteractionProps::root()),
             )
             .await;
-        assert!(non_int_err
-            .is_err_and(|e| e.to_string().contains("must be an integer between 1 and 5")));
+        assert!(
+            non_int_err.is_err_and(|e| e.to_string() == INCOMING_CALL_POLICY_REPEAT_TIMES_REFUSAL)
+        );
 
         Ok(())
     }

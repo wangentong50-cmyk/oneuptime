@@ -24,6 +24,7 @@
 
 mod channels;
 pub mod mattermost_action_context;
+mod mattermost_channels;
 mod mattermost_matrix;
 mod teams;
 #[cfg(test)]
@@ -35,9 +36,12 @@ pub use mattermost_action_context::{
     verify_mattermost_action_press, verify_mattermost_dialog_state, MattermostAction,
     MattermostPressedAction, MattermostSignedActions, MAX_MATTERMOST_ACTIONS_PER_CONTEXT,
 };
-pub use mattermost_matrix::CheckedMattermostServer;
+use mattermost_channels::{find_channel, post_in_channel, teams_of_bot};
+pub use mattermost_channels::{post_in_channel_named, MattermostBot};
 pub(crate) use mattermost_matrix::*;
+pub use mattermost_matrix::{answer_or_refusal, CheckedMattermostServer};
 
+use async_trait::async_trait;
 pub(super) use chrono::Utc;
 use ou_config::EnvSource;
 pub(super) use ou_db_pg::workspace_messaging::{WorkspaceMention, WorkspaceType};
@@ -53,7 +57,7 @@ pub(super) use ou_markdown::{
     TEAMS_MAX_IMAGES_PER_CARD, TEAMS_MAX_IMAGE_BYTES_PER_CARD,
 };
 pub(super) use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-pub(super) use reqwest::{redirect, Client, Method};
+pub(super) use reqwest::{redirect, Client, Method, StatusCode};
 pub(super) use serde_json::{json, Map, Value};
 pub(super) use sqlx::PgPool;
 pub(super) use std::collections::HashMap;
@@ -76,6 +80,7 @@ pub(super) use crate::slack::{
 pub(super) use crate::teams::{
     validate_graph_next_link, MicrosoftTeamsClient, MicrosoftTeamsCloud, TeamsError,
 };
+use crate::tries::Failure;
 pub(super) use crate::workspace_broken_state::{
     destination_of, record_posts, BrokenNotice, PayloadRule, PostOutcome, Refused,
 };
@@ -889,6 +894,44 @@ fn mattermost_post(
     post
 }
 
+/// A direct message to somebody in Mattermost (`MattermostUtil.sendDirectMessageToUser`). A press
+/// in a direct message names no team, so its buttons are signed once the channel it goes to is
+/// known, and hold in that channel alone.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MattermostDirectMessage {
+    blocks: Vec<PostBlock>,
+    /// The line its notification shows.
+    notification_text: String,
+    /// Where a press of a button is sent.
+    interactive_url: String,
+    token_signing_key: String,
+}
+
+impl fmt::Debug for MattermostDirectMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MattermostDirectMessage")
+            .field("blocks", &self.blocks)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MattermostDirectMessage {
+    /// What is posted in the direct message channel `channel_id`, through a connection whose
+    /// team is `team_id`.
+    pub fn post_in(&self, channel_id: &str, team_id: &str) -> Value {
+        let signing = MattermostSigning {
+            team_id,
+            channel_id: Some(channel_id),
+            interactive_url: &self.interactive_url,
+            token_signing_key: &self.token_signing_key,
+        };
+        let text = Some(self.notification_text.as_str());
+        let mut post = mattermost_post(&self.blocks, &[], text, Some(&signing));
+        post["channel_id"] = json!(channel_id);
+        post
+    }
+}
+
 /// A message as a Matrix event says it (`MatrixUtil.toMatrixEventBody`).
 fn matrix_message(
     blocks: &[PostBlock],
@@ -977,22 +1020,28 @@ fn is_mattermost_channel_name(value: &str) -> bool {
 /// Why a call to a Mattermost or Matrix server failed: its status and the error it named, when it
 /// answered, and the words a person reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServerError {
+pub struct ServerError {
     /// Its HTTP status; none when it did not answer, or was not called.
-    pub(crate) status: Option<u16>,
+    pub status: Option<u16>,
     /// Mattermost's error id, Matrix's `errcode`.
-    pub(crate) code: String,
-    pub(crate) message: String,
+    pub code: String,
+    pub message: String,
 }
 
 impl ServerError {
     /// A call that had no answer, or was not made: why, in words a person can act on.
-    fn unanswered(message: String) -> Self {
+    pub fn unanswered(message: String) -> Self {
         Self {
             status: None,
             code: String::new(),
             message,
         }
+    }
+
+    /// Whether the same call may be answered another time.
+    fn passes(&self) -> bool {
+        self.status
+            .is_none_or(|status| Failure::of_status(status).is_some())
     }
 
     /// Whether the server has no such post or event (`isMessageGoneError`).
@@ -1107,6 +1156,26 @@ impl WorkspaceBotPosts {
         }
         let fallback = self.service.encryption_secret().trim();
         (!fallback.is_empty()).then(|| fallback.to_owned())
+    }
+
+    /// `blocks` as a direct message in Mattermost, whose buttons `token_signing_key` signs.
+    pub fn mattermost_direct_message(
+        &self,
+        blocks: Vec<PostBlock>,
+        notification_text: &str,
+        token_signing_key: &str,
+    ) -> MattermostDirectMessage {
+        MattermostDirectMessage {
+            blocks,
+            notification_text: notification_text.to_owned(),
+            interactive_url: self.mattermost_interactive_url(),
+            token_signing_key: token_signing_key.to_owned(),
+        }
+    }
+
+    /// Where Mattermost sends a press of a button.
+    fn mattermost_interactive_url(&self) -> String {
+        format!("{}/mattermost/interactive", self.interactive_api_base)
     }
 
     /// What tells a project's owners and admins that its connection stopped taking posts: the
@@ -1322,11 +1391,17 @@ impl WorkspaceBotPosts {
                     .map(|channel| channel.is_some())
                     .map_err(|not_posted| not_posted.reason)
             }
-            WorkspaceType::Mattermost => self
-                .find_mattermost_channel(&mattermost_server(&auth)?, channel_name, team_id)
-                .await
-                .map(|channel| channel.is_some())
-                .map_err(|err| err.message),
+            WorkspaceType::Mattermost => {
+                let server = &mattermost_server(&auth)?;
+                let bot = BotOfConnection {
+                    posts: self,
+                    server,
+                };
+                find_channel(&bot, channel_name, team_id, server.team_id.as_deref())
+                    .await
+                    .map(|channel| channel.is_some())
+                    .map_err(|err| err.message)
+            }
             WorkspaceType::Matrix => self
                 .find_matrix_room(&auth, channel_name)
                 .await
@@ -1402,7 +1477,15 @@ impl WorkspaceBotPosts {
         let images = if channels.is_empty() {
             HashMap::new()
         } else {
-            self.upload_slack_images(token, post.blocks).await
+            let texts: Vec<&str> = post
+                .blocks
+                .iter()
+                .filter_map(|block| match block {
+                    PostBlock::Markdown(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            self.slack.upload_images_in(token, &texts).await
         };
         let blocks = if images.is_empty() {
             without_images.clone()
@@ -1476,35 +1559,6 @@ impl WorkspaceBotPosts {
             }
         }
         Ok(response)
-    }
-
-    /// Gives Slack the images a message's Markdown holds, for its blocks to show: the file of each,
-    /// by its data. One Slack does not take is its alt text.
-    async fn upload_slack_images(
-        &self,
-        token: &str,
-        blocks: &[PostBlock],
-    ) -> HashMap<String, String> {
-        let images: Vec<ChatMarkdownPiece> = blocks
-            .iter()
-            .filter_map(|block| match block {
-                PostBlock::Markdown(text) => Some(ChatInlineImages::split(text).pieces),
-                _ => None,
-            })
-            .flatten()
-            .filter(|piece| matches!(piece, ChatMarkdownPiece::Image(_)))
-            .collect();
-        if images.is_empty() {
-            return HashMap::new();
-        }
-        let images: Vec<_> = images
-            .iter()
-            .filter_map(|piece| match piece {
-                ChatMarkdownPiece::Image(shown) => Some((&shown.image, shown.alt_text.as_str())),
-                ChatMarkdownPiece::Markdown(_) => None,
-            })
-            .collect();
-        self.slack.upload_inline_images(token, &images).await
     }
 
     /// Posts blocks in a channel, joining it first when the bot is not in it: in one message,

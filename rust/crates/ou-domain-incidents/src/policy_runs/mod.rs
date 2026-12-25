@@ -11,11 +11,11 @@
 //!   `PageAgainClaim` entries, atomically claims expired acknowledgement timeouts, and creates
 //!   and dispatches page-again runs (re-paging the acknowledger and current on-call responders).
 //!   `acknowledgement_clocks` starts those timeouts.
+//! - `page_endings`: which runs and pages an acknowledged record ends, and which only an
+//!   answer does.
 //! - [`stuck`]: `TimeoutStuckExecutions`, which hands a run whose start never finished to its
 //!   escalation, and ends a direct page or a test page that never started.
-//! - [`run_message`]: `OnCallPolicyRunMessage.refresh` and [`OnCallWorkspaceMessaging`], a real
-//!   `WorkspaceMessaging` implementation that edits live Slack & Microsoft Teams run messages in
-//!   place with per-run refresh coalescing and SHA-256 `contentHash` deduplication.
+//! - [`run_message`]: the chat message that follows a run, read and put into words.
 //!
 //! What they keep in Valkey while a run pages is kept under Node's keys, in Node's JSON
 //! ([`in_flight`]), and what they write to a run is written as Node writes it ([`runs`]), so a
@@ -23,7 +23,9 @@
 //! [`register_executors`] ([`jobs`]).
 //!
 //! `policy_notices` tells people that a policy pages them from now on, or no longer does;
-//! `rule_reach` reads whom an escalation rule pages now, and through which of its rows.
+//! `joined_and_left` reads what somebody who joins the project or a team, or leaves one, is told;
+//! `rule_reach` reads whom an escalation rule pages now, and through which of its rows;
+//! `on_call_time` keeps how long people are on call.
 
 pub(crate) mod acknowledgement_clocks;
 pub mod ai_holds;
@@ -34,6 +36,7 @@ pub mod handoff_posts;
 pub mod in_flight;
 pub mod jobs;
 pub mod page_again;
+pub(crate) mod page_endings;
 mod rounds;
 pub mod run_message;
 pub mod run_starter;
@@ -48,8 +51,10 @@ pub mod undelivered_level;
 pub mod user_on_call_pending;
 
 // Who hears that a policy pages them from now on, or no longer does.
+pub(crate) mod joined_and_left;
+pub(crate) mod on_call_time;
 pub(crate) mod policy_notices;
 pub(crate) mod rule_reach;
 
 pub use jobs::register_executors;
-pub use run_message::{OnCallWorkspaceMessaging, RunMessageRefresher};
+pub use run_message::RunMessageRefresher;

@@ -21,6 +21,7 @@ use ou_notifications::email_settings::{
 use ou_notifications::email_store::{EmailStore, PgEmailStore};
 use ou_notifications::email_templates::{EmailBranding, EmailEnvelope, EmailRenderSettings};
 use ou_notifications::notification_records::NotificationRecords;
+use ou_notifications::server_test_sends::send_server_test_email;
 use ou_notifications::set_white_label_gate;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -31,13 +32,13 @@ use crate::email_support::{TestResult, TINY_PNG_B64};
 
 /// Keeps every email, and refuses the images of one when told to.
 #[derive(Debug, Default)]
-struct Outbox {
+pub(crate) struct Outbox {
     sent: Mutex<Vec<EmailMessage>>,
     refuses_images: AtomicBool,
 }
 
 impl Outbox {
-    fn last(&self) -> Result<EmailMessage, &'static str> {
+    pub(crate) fn last(&self) -> Result<EmailMessage, &'static str> {
         self.sent.lock().last().cloned().ok_or("no email was sent")
     }
 }
@@ -82,7 +83,7 @@ impl MailTransports for OutboxTransport {
     }
 }
 
-fn mail_service(
+pub(crate) fn mail_service(
     store: Arc<dyn EmailStore>,
     outbox: &Arc<Outbox>,
     render_settings: EmailRenderSettings,
@@ -108,7 +109,10 @@ fn mail_service(
 }
 
 /// The email a new user is welcomed with, as it went out.
-async fn send(service: &MailService, outbox: &Outbox) -> Result<EmailMessage, EmailSendError> {
+pub(crate) async fn send(
+    service: &MailService,
+    outbox: &Outbox,
+) -> Result<EmailMessage, EmailSendError> {
     let vars = json!({ "name": "Ops" });
     service
         .send(
@@ -133,7 +137,7 @@ async fn send(service: &MailService, outbox: &Outbox) -> Result<EmailMessage, Em
         .map_err(|error| EmailSendError::BadData(error.to_owned()))
 }
 
-fn pg_store(pool: &PgPool) -> PgEmailStore {
+pub(crate) fn pg_store(pool: &PgPool) -> PgEmailStore {
     PgEmailStore::new(Arc::new(PgService::new(
         Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
         PgServiceConfig::default(),
@@ -141,7 +145,7 @@ fn pg_store(pool: &PgPool) -> PgEmailStore {
 }
 
 /// Saves how the installation names and shows itself, whatever the license says of it.
-async fn save_branding(
+pub(crate) async fn save_branding(
     pool: &PgPool,
     name: &str,
     website: &str,
@@ -165,7 +169,7 @@ async fn save_branding(
     Ok(())
 }
 
-fn data_url(mime_type: &str, bytes: &[u8]) -> String {
+pub(crate) fn data_url(mime_type: &str, bytes: &[u8]) -> String {
     format!("data:{mime_type};base64,{}", STANDARD.encode(bytes))
 }
 
@@ -469,6 +473,29 @@ async fn a_database_that_is_away_does_not_change_the_name_emails_go_by() -> Test
         send(&service, &outbox).await?.subject,
         "Welcome to OneUptime"
     );
+    Ok(())
+}
+
+/// The email that tests the server's email settings.
+#[tokio::test]
+async fn the_test_email_says_the_installations_own_name_only_while_its_license_allows_it(
+) -> TestResult {
+    let store = Arc::new(ScriptedStore::default());
+    *store.saved_name.lock() = Some("Acme".to_owned());
+    let outbox = Arc::new(Outbox::default());
+    for (is_allowed, name) in [(false, "OneUptime"), (true, "Acme"), (false, "OneUptime")] {
+        store.is_allowed.store(is_allowed, Ordering::SeqCst);
+        let service = mail_service(
+            Arc::clone(&store) as Arc<dyn EmailStore>,
+            &outbox,
+            EmailRenderSettings::default(),
+        );
+        send_server_test_email(&service, "admin@example.test").await?;
+        let email = outbox.last()?;
+        assert_eq!(email.subject, format!("Test Email from {name}"));
+        assert!(email.html.contains(name), "{}", email.html);
+        assert_eq!(email.html.contains("OneUptime"), !is_allowed);
+    }
     Ok(())
 }
 

@@ -1,10 +1,10 @@
 //! Telemetry and monitor ingestion routes (`ou_ingest` & `ou_telemetry`):
 //! - Production OTLP HTTP/gRPC (`ou_telemetry::build_production_otlp_router`):
 //!   `/otlp/v1/*` and `/telemetry/otlp/v1/*` backed by PostgreSQL ingestion keys,
-//!   `PgBillingProjectAdmission`, `PgValkeyBudgetGate`, `ValkeyRpmLimiter` (or
-//!   `InMemoryRpmLimiter` in single-node mode), `ValkeyQueueShedder`,
-//!   `PgScrubRuleStore`, `PgPipelineConfigProvider`, `LocalDiskWal`, and
-//!   ClickHouse insert backpressure (`TELEMETRY_INSERT_BACKPRESSURE_KEY`).
+//!   `PgBillingProjectAdmission`, `PgValkeyBudgetGate`, `ValkeyRpmLimiter`,
+//!   `ValkeyQueueShedder`, `PgScrubRuleStore`, `PgPipelineConfigProvider`,
+//!   `LocalDiskWal`, and ClickHouse insert backpressure
+//!   (`TELEMETRY_INSERT_BACKPRESSURE_KEY`).
 //! - Compatible observability protocols (`ou_ingest::compatible`): Prometheus
 //!   remote write, Loki, Splunk HEC, Datadog and Sentry under `/telemetry` and
 //!   the root, backed by Node's PostgreSQL ingestion keys, `PgBillingProjectAdmission`,
@@ -14,7 +14,7 @@
 //!   Firehose, Pub/Sub, Vercel, Pyroscope, change and security events,
 //!   OpenLineage, dbt, Kubernetes cost, Fivetran, Airbyte, OpAMP, dSYMs,
 //!   Android log sessions, and MQTT over WebSocket backed by `PgDsymStore`,
-//!   `ValkeyDedupStore` (or in-process dedup ledgers in single-node mode), and
+//!   `CacheDedupStore`, and
 //!   `PgSecondaryFeedStore` (keeping `/metrics/queue-size` strictly under
 //!   `/telemetry` so it never collides with the App's root
 //!   `/metrics/queue-size`).
@@ -44,7 +44,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ou_auth::crypto_tokens::TokenSigningKey;
 use ou_auth::oidc::{verify_asymmetric_id_token, IdTokenValidation, Jwk, JwkSet, GOOGLE_ISSUERS};
 use ou_billing::{BillingService, BillingSettings, SubscriptionPlans};
-use ou_cache::{AtomicCacheBackend, CacheBackend, PubSubBackend};
+use ou_cache::{AtomicCacheBackend, CacheBackend, CacheStructures, PubSubBackend};
 use ou_config::{ConfigWarning, EnvSource};
 use ou_db_ch::{
     ClickHouseClient, ClickHouseError, TelemetryWriterClient, TelemetryWriterSettings, WalConfig,
@@ -59,6 +59,7 @@ use ou_ingest::auth::{
     TelemetryState,
 };
 use ou_ingest::compatible;
+use ou_ingest::kubernetes_cost::KubernetesCostTable;
 use ou_ingest::monitor_ingest::{self, MonitorIngestState};
 use ou_ingest::pg_key_store::PgTelemetryKeyStore;
 use ou_ingest::pushed_alerts::{
@@ -73,7 +74,7 @@ use ou_ingest::replay_valkey::{
 use ou_ingest::rum_metrics::{IngestRumMetricStore, RumMetrics};
 use ou_ingest::secondary::{self, ThreatStamps};
 pub use ou_ingest::secondary::{MqttBroker, MqttTcpConfig, MqttTcpServerHandle};
-use ou_ingest::secondary_stores::DataPipelineFirstSeen;
+use ou_ingest::secondary_stores::{DataPipelineFirstSeen, PgSecondaryFeedStore};
 use ou_ingest::session_replay::{
     self, SessionReplayChunkStorage, SessionReplaySettings, SessionReplayState,
 };
@@ -156,18 +157,10 @@ impl ReplayValkey for CacheReplayValkey {
             .map_err(|err| ValkeyError(err.to_string()))
     }
 
-    /// Whether an erasure took a session, which is all a set is asked. Without a Valkey the
-    /// erasure writes that into this process's cache (`write_erasure_tombstones_with_cache`): each
-    /// session at a key of its own, as [`Self::add_members`] keeps a member, and all of a
-    /// project's as a list at the set's key.
+    /// Whether an erasure took a session, which is all a set is asked.
     async fn is_member(&self, key: &str, member: &str) -> Result<bool, ValkeyError> {
-        if self.get(&format!("{key}:{member}")).await?.is_some() {
-            return Ok(true);
-        }
-        let listed = self.get(key).await?;
-        Ok(listed
-            .and_then(|listed| serde_json::from_str::<Vec<String>>(&listed).ok())
-            .is_some_and(|members| members.iter().any(|known| known == member)))
+        let is_member = self.cache.set_contains(key, member).await;
+        is_member.map_err(|err| ValkeyError(err.to_string()))
     }
 
     async fn charge(&self, counters: &[ReplayCounter]) -> Result<Option<usize>, ChargeError> {
@@ -184,7 +177,7 @@ impl ReplayValkey for CacheReplayValkey {
             .map_err(|err| ValkeyError(err.to_string()))
     }
 
-    /// The cache keeps no sets: each member is a key of its own.
+    /// Each member is a key of its own, which says whether it is new.
     async fn add_members(
         &self,
         key: &str,
@@ -229,8 +222,8 @@ fn telemetry_wal_dir(env: &EnvSource) -> PathBuf {
 /// Memory as a directory: Docker and Kubernetes give every container 64 MiB of it, also one
 /// whose file system is read-only.
 const MEMORY_DIR: &str = "/dev/shm";
-/// The most a log kept there holds. A server can have two logs, and each holds for a moment a
-/// segment it writes anew, and two files of the rows ClickHouse refused: 60 MiB in all.
+/// The most a log kept there holds. It also holds for a moment a segment it writes anew, and two
+/// files of the rows ClickHouse refused: 30 MiB in all.
 const MEMORY_WAL_MAX_BYTES: u64 = 24 * 1024 * 1024;
 const MEMORY_WAL_MAX_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 const MEMORY_WAL_MAX_DEAD_LETTER_BYTES: u64 = 1024 * 1024;
@@ -303,8 +296,7 @@ fn queue_shedder_settings(env: &EnvSource) -> QueueShedderSettings {
     }
 }
 
-/// The production OTLP runtime, its WAL in `wal_dir` when one is given (else
-/// `TELEMETRY_WAL_DIR`).
+/// The production OTLP runtime, its WAL in `TELEMETRY_WAL_DIR`.
 fn build_otlp_runtime_parts(
     env: &EnvSource,
     env_names: &[String],
@@ -312,7 +304,6 @@ fn build_otlp_runtime_parts(
     database: &AppDatabase,
     edition: &Edition,
     enterprise: &EnterpriseContext<'_>,
-    wal_dir: Option<PathBuf>,
 ) -> Result<ProductionOtlpRuntime, String> {
     let db_config = database.config();
     let wal_config = WalBatcherConfig::new(WalConfig::new(telemetry_wal_dir(env)));
@@ -324,9 +315,6 @@ fn build_otlp_runtime_parts(
         db_config.previous_encryption_secret,
     );
     config.apply_env(env);
-    if let Some(dir) = wal_dir {
-        config.wal_config = WalBatcherConfig::from_env(dir, env);
-    }
     // The root can be a volume every container of the app mounts (Docker Compose's
     // `telemetry-wal`): this process keeps its log in a directory of its own there, and takes
     // over those a stopped one left (#14872).
@@ -401,31 +389,7 @@ pub fn build_otlp_runtime_for_composition(
         &composition.database,
         &composition.edition,
         &enterprise,
-        None,
     )
-}
-
-/// The trace ingest a process that runs no Telemetry keeps the company AI tools' conversations
-/// through (#14466): the production pipeline - drop filters, the project's fail-closed scrub
-/// rules, trace pipelines, retention - over a WAL of its own under `TELEMETRY_WAL_DIR`, which its
-/// importer delivers as it writes
-/// ([`ou_ai::llm_connections::chat_import::OtlpChatImporter::draining`]). Its background tasks
-/// are not started: nothing else writes to it.
-pub(crate) fn build_chat_import_otlp_service(
-    composition: &Composition,
-    signing_key: &TokenSigningKey,
-) -> Result<Arc<ou_telemetry::OtlpIngestService>, String> {
-    let enterprise = EnterpriseContext::of_composition(composition, signing_key);
-    build_otlp_runtime_parts(
-        &composition.env,
-        &composition.env_names,
-        &composition.datastores,
-        &composition.database,
-        &composition.edition,
-        &enterprise,
-        Some(telemetry_wal_dir(&composition.env).join("llm-conversations")),
-    )
-    .map(|runtime| runtime.service)
 }
 
 /// Builds the production OTLP HTTP router from `context`, reusing the started
@@ -442,7 +406,6 @@ pub fn otlp_router(context: &Context<'_>) -> Result<Router, &'static str> {
         context.database,
         context.edition,
         &enterprise,
-        None,
     ) {
         Ok(runtime) => Ok(runtime.router),
         Err(error) => {
@@ -504,9 +467,7 @@ impl GoogleJwksFetcher for HttpGoogleJwksFetcher {
             .collect();
         let policy = SsrfPolicy {
             allowed_protocols: vec!["https".to_string()],
-            allow_private_networks: false,
-            allowlist: Vec::new(),
-            opaque_errors: false,
+            ..SsrfPolicy::default()
         };
         let retry = RetryConfig {
             max_attempts: 1,
@@ -1003,10 +964,10 @@ fn telemetry_key_store(context: &Context<'_>) -> Arc<PgTelemetryKeyStore> {
         ))),
         ClientIpResolver::from_env(env),
     );
-    let mut store = PgTelemetryKeyStore::new(keys, cache, pubsub, Arc::new(cluster_key));
-    if let Some(valkey) = &context.datastores.cache {
-        store = store.with_rate_limiter(Arc::new(ValkeyRpmLimiter::new(valkey.client().clone())));
-    }
+    let store = PgTelemetryKeyStore::new(keys, cache, pubsub, Arc::new(cluster_key))
+        .with_rate_limiter(Arc::new(ValkeyRpmLimiter::new(
+            context.datastores.cache_backend(),
+        )));
     Arc::new(store)
 }
 
@@ -1158,11 +1119,7 @@ fn production_telemetry_state(context: &Context<'_>) -> TelemetryState {
                 .with_realtime(context.database.realtime_model_emitter()),
         ),
         context.datastores.postgres.clone(),
-        context
-            .datastores
-            .cache
-            .as_ref()
-            .map(|valkey| valkey.client().clone()),
+        context.datastores.server_cache(),
         Arc::new(GoogleJwksOidcVerifier::production()),
         shedding,
     )
@@ -1171,9 +1128,17 @@ fn production_telemetry_state(context: &Context<'_>) -> TelemetryState {
             .env
             .get_non_empty("VERCEL_MARKETPLACE_CLIENT_SECRET"),
     )
-    .with_data_pipeline_first_seen(Arc::new(DataPipelineOwnerRules::new(
-        context.database.service(),
-    )))
+    .with_feed_store(Arc::new(
+        PgSecondaryFeedStore::new(context.datastores.postgres.clone())
+            .with_data_pipeline_first_seen(Arc::new(DataPipelineOwnerRules::new(
+                context.database.service(),
+            )))
+            .with_database_service(context.database.service()),
+    ))
+    .with_kubernetes_costs(KubernetesCostTable::new(
+        &context.datastores.clickhouse,
+        ou_cache::redis_semaphore::Semaphore::from_backend(context.datastores.cache.as_deref()),
+    ))
     .with_pushed_connection_alerts(pushed_connection_alerts(context))
     .with_threat_stamps(Arc::new(ProjectThreatStamps {
         clickhouse: context.datastores.clickhouse.clone(),
@@ -1326,7 +1291,8 @@ pub fn build_mqtt_broker(context: &Context<'_>) -> Arc<MqttBroker> {
         ClickHouseInserts::new(context.datastores.clickhouse.clone())
             .with_realtime(context.database.realtime_model_emitter()),
     );
-    let broker = MqttBroker::new(key_store, ingest_buffer, mqtt_cfg.max_connections);
+    let broker = MqttBroker::new(key_store, ingest_buffer, mqtt_cfg.max_connections)
+        .with_cache(context.datastores.server_cache());
     // Each publish is dropped while telemetry ingestion is switched off, as every route's is:
     // the OTLP service's switch, or the setting's.
     let broker = match context.otlp {
@@ -1346,8 +1312,8 @@ pub fn compatible_router(context: &Context<'_>) -> Router {
 }
 
 /// The secondary telemetry routes on PostgreSQL (`PgDsymStore`,
-/// `PgSecondaryFeedStore`, `PgJobEnqueuer`), Valkey (`ValkeyDedupStore`) or
-/// single-node dedup ledgers, and ClickHouse. Keeps
+/// `PgSecondaryFeedStore`, `PgJobEnqueuer`), the server's cache (`CacheDedupStore`)
+/// and ClickHouse. Keeps
 /// `/metrics/queue-size` strictly under `/telemetry` so it never collides with
 /// the App's root queue-size route. A dSYM upload carries at most
 /// `SOURCE_MAP_MAX_FILES_PER_REQUEST` files (#14400). Product analytics
@@ -1366,7 +1332,15 @@ pub fn secondary_router(context: &Context<'_>) -> Router {
     // A process that posts its own batches to the writers takes none.
     let forwards = TelemetryWriterSettings::from_env(context.env, &mut Vec::new()).is_some();
     state.shedding.set_writer_forwarding_enabled(forwards);
-    secondary::router(writer.hold(state))
+    let state = writer.hold(state);
+    let is_mqtt_on = context
+        .env
+        .parse_bool("MQTT_INGEST_ENABLED", true, false, &mut Vec::new());
+    if !is_mqtt_on {
+        tracing::info!("MQTT_INGEST_ENABLED=false: no device can connect over MQTT");
+    }
+    let broker = context.mqtt_broker.filter(|_| is_mqtt_on);
+    secondary::router_with_mqtt(state, broker.cloned())
 }
 
 /// The source map upload routes (`/source-maps/v1/upload` and
@@ -1571,9 +1545,7 @@ mod tests {
     use ou_db_pg::{PgService, PgServiceConfig, SqlxPgExecutor};
     use ou_ingest::replay_valkey::is_session_erased;
     use ou_security::event_normalizer::SecurityEventFormat;
-    use ou_telemetry_jobs::rum::tombstone::{
-        erased_sessions_key, write_erasure_tombstones_with_cache,
-    };
+    use ou_telemetry_jobs::rum::tombstone::write_erasure_tombstones;
     #[cfg(target_os = "linux")]
     use ou_testkit::CapturedLog;
     use serde_json::json;
@@ -2172,7 +2144,7 @@ mod tests {
         assert!(!is_session_erased(&replay, &project, "session-1").await?);
 
         let erased = ["session-1".to_string(), "session-2".to_string()];
-        write_erasure_tombstones_with_cache(None, Some(local.as_ref()), &project, &erased).await?;
+        write_erasure_tombstones(local.as_ref(), &project, &erased).await?;
         for (of, session, is_erased) in [
             (&project, "session-1", true),
             (&project, "session-2", true),
@@ -2185,12 +2157,6 @@ mod tests {
                 "{session}"
             );
         }
-
-        // Of a session whose own key the cache let go, the project's list still says it.
-        local
-            .delete(&format!("{}:session-1", erased_sessions_key(&project)))
-            .await?;
-        assert!(is_session_erased(&replay, &project, "session-1").await?);
         Ok(())
     }
 }

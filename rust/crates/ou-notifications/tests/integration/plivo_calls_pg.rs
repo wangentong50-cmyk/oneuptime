@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use ou_db_pg::DbError;
+use ou_notifications::chat_members::{ChatMember, ChatRecordKind};
 use ou_notifications::on_call_answers::{AfterKey, KeyPress, OnCallKeypadAnswers};
 use ou_notifications::TwimlStep;
 use parking_lot::Mutex;
@@ -75,8 +76,21 @@ impl OnCallKeypadAnswers for Keys {
         Ok(false)
     }
 
+    async fn acknowledge_pressed_late(
+        &self,
+        _: &ChatMember,
+        _: ChatRecordKind,
+        _: Uuid,
+    ) -> Result<usize, DbError> {
+        Ok(0)
+    }
+
     async fn pass_on(&self, _: Uuid) -> Result<bool, DbError> {
         Ok(false)
+    }
+
+    async fn resolve(&self, _: Uuid) -> Result<Option<String>, DbError> {
+        Ok(None)
     }
 
     async fn press(&self, press: KeyPress<'_>) -> Result<Option<AfterKey>, DbError> {

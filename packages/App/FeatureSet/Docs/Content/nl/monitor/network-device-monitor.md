@@ -780,7 +780,7 @@ Grijp naar zo'n scan als:
 
 Twee dingen om te weten voordat je er een uitvoert:
 
-- De sonde heeft een runtime nodig die ICMP toestaat. De scan pingt met `fping`, één proces voor duizenden adressen, en geeft elk adres de twee echo's met een seconde ertussen die `ping` het zou geven. Als `fping` ontbreekt of faalt, voert de scan in plaats daarvan de `ping` van het besturingssysteem één keer per adres uit, wat de sonde meer CPU kost. Hoe dan ook heeft de container van de sonde de capability `NET_RAW` nodig. De eigen deployments van OneUptime hebben die: `docker-compose.base.yml` en de `probeContainerSecurityContext` van de Helm-chart voegen `NET_RAW` toe, en het sonde-image installeert `fping` en `iputils-ping`. Een fout hier betekent meestal dat een geharde Kubernetes-`securityContext` `NET_RAW` heeft laten vallen, of dat een eigen sonde-image zowel `fping` als `ping` heeft weggelaten. Een ICMP-scan heeft dan niets meer om te proberen, dus hij mislukt met een melding die dat zegt, in plaats van een leeg bereik te melden. Als ping halverwege stopt met werken, houdt de scan de hosts die hij al heeft bevestigd en zegt hij dat het bereik niet volledig is gecontroleerd.
+- De sonde heeft een runtime nodig die ICMP toestaat. De scan pingt met `fping`, één proces voor duizenden adressen, en geeft elk adres de twee echo's met een seconde ertussen die `ping` het zou geven. Als `fping` ontbreekt of faalt, voert de scan in plaats daarvan de `ping` van het besturingssysteem één keer per adres uit, wat de sonde meer CPU kost. `fping` heeft de capability `NET_RAW` nodig; `ping` heeft die capability nodig, of een `net.ipv4.ping_group_range` die de gebruiker van de sonde omvat. De eigen deployments van OneUptime hebben die: `docker-compose.base.yml` en de `probeContainerSecurityContext` van de Helm-chart voegen `NET_RAW` toe, en het sonde-image installeert `fping` en `iputils-ping`. Een fout hier betekent meestal dat een geharde Kubernetes-`securityContext` `NET_RAW` heeft laten vallen, of dat een eigen sonde-image zowel `fping` als `ping` heeft weggelaten. Een ICMP-scan heeft dan niets meer om te proberen, dus hij mislukt met een melding die dat zegt, in plaats van een leeg bereik te melden. Als ping halverwege stopt met werken, houdt de scan de hosts die hij al heeft bevestigd en zegt hij dat het bereik niet volledig is gecontroleerd.
 - Alles wat hij vindt, wordt geïmporteerd als door een sonde gepold apparaat zonder inloggegevens, dat vanaf zijn eerste poll door de sonde van de scan wordt gepingd. Voeg inloggegevens toe, op het apparaat of als profiel erop of op zijn locatie, wanneer je ze hebt, en de sonde begint het apparaat ook te walken.
 
 Een ICMP-scan vindt alleen hosts die op ICMP-echo antwoorden. Hosts die ping laten vallen (Windows-hosts standaard, en vaak beheer-VLAN's) blijven er onzichtbaar voor, ook als ze op SNMP antwoorden. Een SNMP-scan dekt dat geval: als zijn pingronde helemaal geen SNMP-responder vindt, gaat hij terug en vraagt hij ook de stille adressen via SNMP. Dus als je beheerde apparaten in een bereik verwacht en een ICMP-scan leeg terugkomt, zet de **Scanmethode** dan op **SNMP**.
@@ -952,7 +952,7 @@ Kies na het toevoegen van het pakket zoals gewoonlijk ernstniveaus en dienstroos
 
 ## SNMP-traps
 
-Pollen vangt een probleem bij de volgende poll; traps vangen het binnen seconden. Elke sonde draait een SNMP-trapontvanger die v1-, v2c- en v3-traps en -informs aanneemt en ze doorstuurt naar OneUptime. Hij bevestigt elke inform, zodat het apparaat hem niet opnieuw stuurt.
+Pollen vangt een probleem bij de volgende poll; traps vangen het binnen seconden. Elke sonde draait een SNMP-trapontvanger die v1-, v2c- en v3-traps en -informs aanneemt en ze doorstuurt naar OneUptime. Hij bevestigt elke inform die hij aanneemt, zodat het apparaat hem niet opnieuw stuurt.
 
 ```mermaid title="Van een trap naar een incident"
 flowchart TB
@@ -978,6 +978,8 @@ De ontvanger staat standaard aan en luistert op UDP 162. Configureer hem op de s
 | `PROBE_SNMP_TRAP_RATE_LIMIT_PER_MINUTE` | Hoeveel traps hij per minuut doorstuurt voordat hij de rest laat vallen. | `300` |
 | `PROBE_SNMP_ENGINE_ID` | De SNMPv3-engine-ID van de sonde, in hex (5 tot 32 octetten). Stel hem alleen in om de engine-ID te houden van een ontvanger die deze sonde vervangt. | Afgeleid van de ID van de sonde |
 
+De limiet geldt voor alle apparaten samen. Is hij opgebruikt, dan komen de traps van een apparaat dat er minder dan een tiende van stuurde nog steeds door, tot nog eens zoveel voor al die apparaten samen, zodat één luidruchtig apparaat de andere niet het zwijgen oplegt. De sonde laat de rest vallen en logt hoeveel, en welk adres de meeste stuurde. Een inform die hij laat vallen, bevestigt hij niet, zodat het apparaat hem opnieuw stuurt.
+
 Met hostnetwerk, dat elke opzet op de pagina [Aangepaste sondes](/docs/probe/custom-probe) gebruikt, ontvangt de sonde traps op het eigen adres van de host. Zonder hostnetwerk publiceer je de UDP-poort, zodat traps de sonde kunnen bereiken:
 
 ```bash
@@ -986,7 +988,7 @@ docker run ... -p 162:162/udp oneuptime/probe
 
 Buiten Docker heeft een poort onder 1024 verhoogde rechten nodig: draai de sonde daarmee, of zet `PROBE_SNMP_TRAP_RECEIVER_PORT` op een poort boven 1024 en stuur de traps van je apparaten daarheen. Een mislukte bind wordt gelogd en heeft nooit invloed op het pollen. De pagina van de sonde noemt een poort die ze niet kan openen, en de sonde probeert het elke 30 seconden opnieuw.
 
-`probe-1`, de sonde die een zelf gehoste OneUptime met Docker Compose draait, gebruikt het eigen netwerk van de server en heeft geen rechten voor poort 162. Stel `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` in `config.env` in, voer `npm start` uit, en stuur de traps van je apparaten naar poort 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` zet haar trap-ontvanger uit.
+`probe-1`, de sonde die een zelf gehoste OneUptime met Docker Compose draait, gebruikt het eigen netwerk van de server en ontvangt traps op poort 162 daarvan. Houdt een ander programma op de server die poort bezet, stel dan `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` in `config.env` in, voer `npm start` uit, en stuur de traps van je apparaten naar poort 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` zet haar trap-ontvanger uit.
 
 Richt daarna de trapbestemming van je apparaten op de sonde; op Cisco IOS bijvoorbeeld:
 

@@ -3,6 +3,7 @@
 //! calendars, and the runs of a policy (`OnCallDutyPolicyExecutionLog`), their timelines,
 //! and each person's page (`UserOnCallLog`) and its notifications (`UserOnCallLogTimeline`).
 
+mod acknowledge_record;
 mod execution_logs;
 mod paging_ladder;
 mod policies_schedules;
@@ -22,8 +23,10 @@ pub(super) use super::{
 pub(super) use crate::escalation::{
     ExecutionLogRecord, ExecutionLogTimelineRecord, OnCallDutyPolicyStatus, RunPlace,
     TriggeredRecordKind, UserNotificationExecutionStatus, UserOnCallLogRecord,
-    UserOnCallLogTimelineRecord,
+    UserOnCallLogTimelineRecord, PASS_ON_MOVES_ON_FROM,
 };
+use crate::hooks::PagedByPolicy;
+use crate::on_their_way;
 pub(super) use crate::paging_feed::{PagingFeed, RunFeedNews};
 pub(super) use crate::readiness::{
     refused_by_recipient, ReadinessFacts, SentPage, Standing, JUDGED_CHANNELS, PAGES_JUDGED,
@@ -38,7 +41,7 @@ pub(super) use crate::state::{
     HolidayCalendarRecord, OnCallPolicyRecord, OnCallRuleKind, OnCallRuleRecord,
     OnCallRuleWhenToPage, OnCallScheduleRecord, OnCallStore, OnCallTimeLogRecord,
     PagingLadderKeepCard, PagingLadderSaveResult, PagingLadderSaveStep, PagingLadderStep,
-    ProjectReadinessSettings, ReadinessCoverageCellRecord, ReadinessMethodRecord,
+    PersonInWords, ProjectReadinessSettings, ReadinessCoverageCellRecord, ReadinessMethodRecord,
     StoredScheduleLayer, StoredScheduleLayerUser, StoredUserOverride, TeamRecord,
     TestPagePreviewRuleMethod, TestPageUserPagingRules, UserProfileSummary, UserReadinessProfile,
     SCHEDULE_LAYERS_CONFLICT_MESSAGE,
@@ -52,7 +55,7 @@ pub(super) use ou_db_pg::milestones::{
     is_notification_delivered_status, ActivationMilestone, ProjectMilestones,
     ProjectMilestonesRelay,
 };
-pub(super) use ou_db_pg::{AccessChangeRelay, Slug};
+pub(super) use ou_db_pg::{announce_update, announce_upsert, AccessChangeRelay, Slug};
 pub(super) use ou_tz::Tz;
 pub(super) use parking_lot::RwLock;
 pub(super) use serde::Deserialize;
@@ -584,6 +587,13 @@ impl OnCallStore for PgOnCallStore {
         self.list_policies_impl(project_id).await
     }
 
+    async fn list_policies_in_service(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<OnCallPolicyRecord>, DomainError> {
+        self.list_policies_in_service_impl(project_id).await
+    }
+
     async fn upsert_policy(&self, policy: OnCallPolicyRecord) -> Result<(), DomainError> {
         self.upsert_policy_impl(policy).await
     }
@@ -653,14 +663,6 @@ impl OnCallStore for PgOnCallStore {
             roster_off_hours_until,
         )
         .await
-    }
-
-    async fn resolve_label_names(
-        &self,
-        project_id: &str,
-        label_ids: &[String],
-    ) -> Result<HashMap<String, String>, DomainError> {
-        self.resolve_label_names_impl(project_id, label_ids).await
     }
 
     async fn find_project_member_ids(
@@ -749,7 +751,7 @@ impl OnCallStore for PgOnCallStore {
         user_id: &str,
         record_kind: &str,
         severity_id: Option<&str>,
-    ) -> Result<Option<TestPageUserPagingRules>, DomainError> {
+    ) -> Result<TestPageUserPagingRules, DomainError> {
         self.list_user_paging_rules_for_severity_impl(project_id, user_id, record_kind, severity_id)
             .await
     }
@@ -888,7 +890,15 @@ impl OnCallStore for PgOnCallStore {
     }
 
     async fn upsert_execution_log(&self, log: ExecutionLogRecord) -> Result<(), DomainError> {
-        self.upsert_execution_log_impl(log).await
+        self.upsert_execution_log_impl(log, None).await
+    }
+
+    async fn start_direct_page_run(
+        &self,
+        run: ExecutionLogRecord,
+        message: Option<&str>,
+    ) -> Result<(), DomainError> {
+        self.upsert_execution_log_impl(run, message).await
     }
 
     async fn tell_run_feed(&self, run_id: &str, news: RunFeedNews) {
@@ -1002,6 +1012,17 @@ impl OnCallStore for PgOnCallStore {
         self.list_pages_of_person_impl(run, user_id).await
     }
 
+    async fn list_pages_of_person_about(
+        &self,
+        project_id: &str,
+        record_kind: TriggeredRecordKind,
+        record_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<UserOnCallLogRecord>, DomainError> {
+        self.list_pages_of_person_about_impl(project_id, record_kind, record_id, user_id)
+            .await
+    }
+
     async fn upsert_user_on_call_log(&self, log: UserOnCallLogRecord) -> Result<(), DomainError> {
         self.upsert_user_on_call_log_impl(log).await
     }
@@ -1043,6 +1064,14 @@ impl OnCallStore for PgOnCallStore {
         .await
     }
 
+    async fn pass_pages_on(
+        &self,
+        line: ExecutionLogTimelineRecord,
+        pages: Vec<UserOnCallLogRecord>,
+    ) -> Result<(), DomainError> {
+        self.pass_pages_on_impl(line, pages).await
+    }
+
     async fn transition_user_on_call_log_timelines_status(
         &self,
         user_on_call_log_id: &str,
@@ -1066,6 +1095,13 @@ impl OnCallStore for PgOnCallStore {
     ) -> Result<HashMap<String, String>, DomainError> {
         self.resolve_user_display_names_impl(project_id, user_ids)
             .await
+    }
+
+    async fn read_people(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, PersonInWords>, DomainError> {
+        self.read_people_impl(user_ids).await
     }
 
     async fn resolve_user_profiles(
@@ -1134,15 +1170,49 @@ impl OnCallStore for PgOnCallStore {
             .await
     }
 
+    fn give_role_of_policy(&self, run: &ExecutionLogRecord, people: &[String]) {
+        let paged = PagedByPolicy::of(run, people);
+        let Some((feed, paged)) = self.paging_feed.as_ref().zip(paged) else {
+            return;
+        };
+        let service = feed.deps().service.clone();
+        on_their_way::after_pages(async move { paged.give_role(&service).await });
+    }
+
     async fn acknowledge_triggered_record(
         &self,
         project_id: &str,
         record_kind: TriggeredRecordKind,
         record_id: &str,
         user_id: &str,
-        at: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
-        self.acknowledge_triggered_record_impl(project_id, record_kind, record_id, user_id, at)
+        self.acknowledge_triggered_record_impl(project_id, record_kind, record_id, user_id)
+            .await
+    }
+
+    async fn is_triggered_record_taken(
+        &self,
+        project_id: &str,
+        record_kind: TriggeredRecordKind,
+        record_id: &str,
+        goes_on_until_answered: bool,
+    ) -> Result<bool, DomainError> {
+        self.is_triggered_record_taken_impl(
+            project_id,
+            record_kind,
+            record_id,
+            goes_on_until_answered,
+        )
+        .await
+    }
+
+    async fn read_acknowledger(
+        &self,
+        project_id: &str,
+        record_kind: TriggeredRecordKind,
+        record_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        self.read_acknowledger_impl(project_id, record_kind, record_id)
             .await
     }
 

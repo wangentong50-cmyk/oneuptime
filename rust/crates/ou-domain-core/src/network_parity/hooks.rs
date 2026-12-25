@@ -1,6 +1,8 @@
 use super::alert_policy_checks::{check_create, check_update};
 use super::deleted_devices::delete_monitors_made_for_devices;
+use super::site_probe::default_probe_of_site;
 use super::*;
+use crate::infra_jobs::alert_policies::queue_policy_sync;
 use std::collections::BTreeMap;
 
 // ============================================================================
@@ -10,7 +12,7 @@ use std::collections::BTreeMap;
 /// Registers all Wave 4 `#14429` network lifecycle `ModelHooks`:
 /// - `NetworkSiteHooks` (materializedPath, depth, cycle/self-parent/cross-project/type validation, subtree move)
 /// - `NetworkDeviceHooks` (MAC normalization, site default probe, OID limits, monitor-backed guard, policy sync/cleanup)
-/// - `NetworkAlertPolicyHooks` (template, scope and caller checks, reconcile on create/update/pause, cleanup on delete)
+/// - `NetworkAlertPolicyHooks` (template, scope and caller checks, a job that syncs a saved policy, cleanup on delete)
 /// - `NetworkDiscoveryScanHooks` (reset `status = 'Pending'` on target change).
 ///
 /// Wire into `ou-domain-core/src/hooks.rs::register_model_hooks_with_billing`:
@@ -48,356 +50,6 @@ pub(super) fn json_uuid_field(row: &PgRow, key: &str) -> Option<Uuid> {
         .and_then(|s| Uuid::parse_str(s.trim()).ok())
 }
 
-pub(super) fn query_single_uuid(query: &Map<String, Value>) -> Option<Uuid> {
-    let val = query.get("_id").or_else(|| query.get("id"))?;
-    val.as_str()
-        .or_else(|| val.get("value").and_then(Value::as_str))
-        .and_then(|s| Uuid::parse_str(s.trim()).ok())
-}
-
-/// `ModelHooks` for `"NetworkSite"` enforcing hierarchy invariants (`#14429`).
-#[derive(Debug, Default)]
-pub struct NetworkSiteHooks;
-
-pub(super) struct NetworkSiteMoveCarry {
-    pub(super) site_id: Uuid,
-    pub(super) project_id: Uuid,
-    pub(super) old_path: Option<String>,
-    pub(super) new_path: String,
-    pub(super) depth_delta: i32,
-    pub(super) old_parent_id: Option<Uuid>,
-    pub(super) new_parent_id: Option<Uuid>,
-}
-
-#[async_trait]
-impl ModelHooks for NetworkSiteHooks {
-    async fn on_before_create(
-        &self,
-        ctx: HookContext<'_>,
-        mut create_by: CreateBy,
-    ) -> Result<OnCreate, DbError> {
-        let site_id = json_uuid_field(&create_by.data, "_id").unwrap_or_else(Uuid::new_v4);
-        create_by
-            .data
-            .insert("_id".to_string(), json!(site_id.to_string()));
-        let project_id = json_uuid_field(&create_by.data, "projectId");
-        let parent_id = json_uuid_field(&create_by.data, "parentSiteId");
-        let site_type_id = json_uuid_field(&create_by.data, "networkSiteTypeId");
-
-        if let Some(pid) = parent_id {
-            if pid == site_id {
-                return Err(DbError::BadData(
-                    "A site cannot be its own parent.".to_string(),
-                ));
-            }
-            if let Some(pool) = ctx.service.primary_pool() {
-                let parent_row = sqlx::query(
-                    r#"SELECT "projectId", "materializedPath", "depth", "networkSiteTypeId"
-                       FROM "NetworkSite"
-                       WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-                )
-                .bind(pid)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| DbError::Database(e.to_string()))?;
-
-                let Some(pr) = parent_row else {
-                    return Err(DbError::BadData(
-                        "Parent site was not found in this project.".to_string(),
-                    ));
-                };
-                let parent_project: Uuid = pr
-                    .try_get("projectId")
-                    .map_err(|e| DbError::Database(e.to_string()))?;
-                if project_id.is_some_and(|p| p != parent_project) {
-                    return Err(DbError::BadData(
-                        "Parent site must belong to the same project.".to_string(),
-                    ));
-                }
-                let parent_depth: i32 = pr
-                    .try_get::<Option<i32>, _>("depth")
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
-                let new_depth = parent_depth + 1;
-                if new_depth > MAX_NETWORK_SITE_DEPTH {
-                    return Err(DbError::BadData(format!(
-                        "Site hierarchy cannot exceed depth {MAX_NETWORK_SITE_DEPTH}."
-                    )));
-                }
-                let parent_type: Option<Uuid> = pr.try_get("networkSiteTypeId").ok().flatten();
-                validate_site_type_pairing(
-                    pool,
-                    project_id.unwrap_or(parent_project),
-                    site_type_id,
-                    parent_type,
-                )
-                .await?;
-                let parent_mp: Option<String> = pr.try_get("materializedPath").ok().flatten();
-                let parent_mp_effective =
-                    parent_mp.unwrap_or_else(|| format_site_materialized_path(None, pid));
-                let mp = format_site_materialized_path(Some(&parent_mp_effective), site_id);
-                create_by
-                    .data
-                    .insert("materializedPath".to_string(), json!(mp));
-                create_by.data.insert("depth".to_string(), json!(new_depth));
-            }
-        } else {
-            let mp = format_site_materialized_path(None, site_id);
-            create_by
-                .data
-                .insert("materializedPath".to_string(), json!(mp));
-            create_by.data.insert("depth".to_string(), json!(0));
-        }
-
-        Ok(OnCreate::new(create_by))
-    }
-
-    async fn on_before_update(
-        &self,
-        ctx: HookContext<'_>,
-        mut update_by: UpdateBy,
-    ) -> Result<OnUpdate, DbError> {
-        let touches_parent = update_by.data.contains_key("parentSiteId");
-        let touches_type = update_by.data.contains_key("networkSiteTypeId");
-        if !touches_parent && !touches_type {
-            return Ok(OnUpdate::new(update_by));
-        }
-        let Some(pool) = ctx.service.primary_pool() else {
-            return Ok(OnUpdate::new(update_by));
-        };
-        let Some(site_id) = query_single_uuid(&update_by.query) else {
-            return Ok(OnUpdate::new(update_by));
-        };
-        let cur_row = sqlx::query(
-            r#"SELECT "projectId", "parentSiteId", "materializedPath", "depth", "networkSiteTypeId"
-               FROM "NetworkSite"
-               WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(site_id)
-        .fetch_optional(pool)
-        .await
-        .map_err(|e| DbError::Database(e.to_string()))?;
-
-        let Some(cur) = cur_row else {
-            return Ok(OnUpdate::new(update_by));
-        };
-
-        let project_id: Uuid = cur
-            .try_get("projectId")
-            .map_err(|e| DbError::Database(e.to_string()))?;
-        let old_parent_id: Option<Uuid> = cur.try_get("parentSiteId").ok().flatten();
-        let old_path: Option<String> = cur.try_get("materializedPath").ok().flatten();
-        let old_depth: i32 = cur
-            .try_get::<Option<i32>, _>("depth")
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        let old_type_id: Option<Uuid> = cur.try_get("networkSiteTypeId").ok().flatten();
-
-        let new_parent_id = if touches_parent {
-            json_uuid_field(&update_by.data, "parentSiteId")
-        } else {
-            old_parent_id
-        };
-        let new_type_id = if touches_type {
-            json_uuid_field(&update_by.data, "networkSiteTypeId")
-        } else {
-            old_type_id
-        };
-
-        let (new_path, new_depth, parent_type_id) = if let Some(pid) = new_parent_id {
-            if pid == site_id {
-                return Err(DbError::BadData(
-                    "A site cannot be its own parent.".to_string(),
-                ));
-            }
-            let parent_row = sqlx::query(
-                r#"SELECT "projectId", "materializedPath", "depth", "networkSiteTypeId"
-                   FROM "NetworkSite"
-                   WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-            )
-            .bind(pid)
-            .fetch_optional(pool)
-            .await
-            .map_err(|e| DbError::Database(e.to_string()))?;
-
-            let Some(pr) = parent_row else {
-                return Err(DbError::BadData(
-                    "Parent site was not found in this project.".to_string(),
-                ));
-            };
-            let parent_project: Uuid = pr
-                .try_get("projectId")
-                .map_err(|e| DbError::Database(e.to_string()))?;
-            if parent_project != project_id {
-                return Err(DbError::BadData(
-                    "Parent site must belong to the same project.".to_string(),
-                ));
-            }
-            let parent_mp: Option<String> = pr.try_get("materializedPath").ok().flatten();
-            let self_segment = format!("/{}/", site_id.to_string().to_ascii_lowercase());
-            if parent_mp
-                .as_deref()
-                .is_some_and(|mp| mp.to_ascii_lowercase().contains(&self_segment))
-                || is_site_descendant_via_parent_walk(pool, pid, site_id).await
-            {
-                return Err(DbError::BadData(
-                    "Moving a site under one of its own descendants would create a cycle."
-                        .to_string(),
-                ));
-            }
-            let parent_depth: i32 = pr
-                .try_get::<Option<i32>, _>("depth")
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-            let nd = parent_depth + 1;
-            if nd > MAX_NETWORK_SITE_DEPTH {
-                return Err(DbError::BadData(format!(
-                    "Site hierarchy cannot exceed depth {MAX_NETWORK_SITE_DEPTH}."
-                )));
-            }
-            let parent_mp_effective =
-                parent_mp.unwrap_or_else(|| format_site_materialized_path(None, pid));
-            let np = format_site_materialized_path(Some(&parent_mp_effective), site_id);
-            let pt: Option<Uuid> = pr.try_get("networkSiteTypeId").ok().flatten();
-            (np, nd, pt)
-        } else {
-            (format_site_materialized_path(None, site_id), 0, None)
-        };
-
-        validate_site_type_pairing(pool, project_id, new_type_id, parent_type_id).await?;
-
-        update_by
-            .server_set_columns
-            .insert("materializedPath".to_string(), json!(new_path.clone()));
-        update_by
-            .server_set_columns
-            .insert("depth".to_string(), json!(new_depth));
-
-        let carry = NetworkSiteMoveCarry {
-            site_id,
-            project_id,
-            old_path,
-            new_path,
-            depth_delta: new_depth - old_depth,
-            old_parent_id,
-            new_parent_id,
-        };
-        Ok(OnUpdate::with_carry_forward(
-            update_by,
-            CarryForward::new(carry),
-        ))
-    }
-
-    async fn on_update_success(
-        &self,
-        ctx: HookContext<'_>,
-        on_update: &mut OnUpdate,
-        _updated_ids: &[Uuid],
-    ) -> Result<(), DbError> {
-        let Some(carry) = on_update.carry_forward.take::<NetworkSiteMoveCarry>() else {
-            return Ok(());
-        };
-        let Some(pool) = ctx.service.primary_pool() else {
-            return Ok(());
-        };
-
-        if let Some(old_prefix) = carry.old_path.as_deref().filter(|p| *p != carry.new_path) {
-            let like_pat = format!("{old_prefix}%");
-            let _ = sqlx::query(
-                r#"UPDATE "NetworkSite"
-                   SET "materializedPath" = $3 || substring("materializedPath" FROM length($2) + 1),
-                       "depth" = COALESCE("depth", 0) + $4,
-                       "updatedAt" = NOW()
-                   WHERE "projectId" = $1
-                     AND "_id" <> $5
-                     AND "materializedPath" LIKE $6
-                     AND "deletedAt" IS NULL"#,
-            )
-            .bind(carry.project_id)
-            .bind(old_prefix)
-            .bind(&carry.new_path)
-            .bind(carry.depth_delta)
-            .bind(carry.site_id)
-            .bind(&like_pat)
-            .execute(pool)
-            .await;
-        }
-
-        if let Some(old_p) = carry.old_parent_id {
-            request_network_site_rollup(pool, carry.project_id, old_p).await;
-        }
-        if let Some(new_p) = carry.new_parent_id {
-            request_network_site_rollup(pool, carry.project_id, new_p).await;
-        }
-        Ok(())
-    }
-}
-
-pub(super) async fn is_site_descendant_via_parent_walk(
-    pool: &PgPool,
-    candidate: Uuid,
-    ancestor: Uuid,
-) -> bool {
-    let mut cur = Some(candidate);
-    for _ in 0..=(MAX_NETWORK_SITE_DEPTH + 4) {
-        let Some(id) = cur else {
-            return false;
-        };
-        if id == ancestor {
-            return true;
-        }
-        cur = sqlx::query_scalar::<_, Option<Uuid>>(
-            r#"SELECT "parentSiteId" FROM "NetworkSite" WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .flatten();
-    }
-    false
-}
-
-pub(super) async fn validate_site_type_pairing(
-    pool: &PgPool,
-    project_id: Uuid,
-    child_type_id: Option<Uuid>,
-    parent_type_id: Option<Uuid>,
-) -> Result<(), DbError> {
-    let Some(ctid) = child_type_id else {
-        return Ok(());
-    };
-    let required_parent_type: Option<Option<Uuid>> = sqlx::query_scalar(
-        r#"SELECT "parentNetworkSiteTypeId"
-           FROM "NetworkSiteType"
-           WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL"#,
-    )
-    .bind(ctid)
-    .bind(project_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| DbError::Database(e.to_string()))?;
-
-    let Some(req_parent_opt) = required_parent_type else {
-        return Err(DbError::BadData(
-            "Selected site type does not belong to this project.".to_string(),
-        ));
-    };
-    if let Some(req_parent) = req_parent_opt {
-        if parent_type_id != Some(req_parent) {
-            return Err(DbError::BadData(
-                "This site type requires a parent site of its configured parent site type."
-                    .to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// `ModelHooks` for `"NetworkDevice"` enforcing MAC normalization, site default probe
 /// inheritance, OID/table limits, monitor-backed rules, immediate poll reschedule,
 /// alert policy sync, and policy monitor cleanup on delete (`#14429`).
@@ -433,12 +85,20 @@ fn has_monitor_method(row: &PgRow) -> bool {
 }
 
 /// Whether an update writes one of `columns`, a list that it adds to or takes from included.
-fn writes(update_by: &UpdateBy, columns: &[&str]) -> bool {
+pub(super) fn writes(update_by: &UpdateBy, columns: &[&str]) -> bool {
     let lists = update_by.list_changes.as_ref();
     columns.iter().any(|column| {
         update_by.data.contains_key(*column)
             || lists.is_some_and(|lists| lists.contains_key(*column))
     })
+}
+
+/// Has the devices of an update polled as soon as it is saved.
+fn poll_now(update_by: &mut UpdateBy) {
+    let now = json!(Utc::now().to_rfc3339());
+    update_by
+        .server_set_columns
+        .insert("nextPollAt".to_string(), now);
 }
 
 /// What a device's site is rolled up from besides the status of the device, so that no change of
@@ -622,6 +282,62 @@ pub(super) fn record_discovered_name(data: &mut PgRow) -> Result<(), DbError> {
     Ok(())
 }
 
+/// The most addresses a device has besides the one it is polled at
+/// (`NetworkDeviceOtherAddressesUtil`).
+const MAX_OTHER_ADDRESSES: usize = 10;
+
+/// Puts the addresses a write gives a device into the form its traps, logs and flows are
+/// matched by, and refuses what no datagram comes from.
+pub(super) fn settle_addresses(data: &mut PgRow) -> Result<(), DbError> {
+    let bad = |refusal: &str| Err(DbError::BadData(refusal.to_string()));
+    let settled = match data.get("macAddress") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mac)) if mac.trim().is_empty() => Some(Value::Null),
+        Some(Value::String(mac)) => {
+            let mac = normalize_mac_address(mac).map_err(|e| DbError::BadData(e.to_string()))?;
+            Some(json!(mac))
+        }
+        Some(_) => return bad("MAC Address must be text."),
+    };
+    if let Some(mac) = settled {
+        data.insert("macAddress".to_string(), mac);
+        // A learned address is corrected by the next ARP table, a typed one is kept.
+        let is_learned = data.entry("isMacAddressLearned");
+        is_learned.or_insert(Value::Bool(false));
+    }
+
+    let others = match data.get("otherAddresses") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(others)) => others,
+        Some(_) => return bad("Other Addresses must be text."),
+    };
+    let mut addresses: Vec<String> = Vec::new();
+    let mut others_are_not: Vec<&str> = Vec::new();
+    let typed = others.split(|c: char| matches!(c, ',' | ';') || c.is_whitespace());
+    for typed in typed.filter(|typed| !typed.is_empty()) {
+        match typed.parse::<IpAddr>() {
+            Ok(address) => addresses.push(address.to_canonical().to_string()),
+            Err(_) => others_are_not.push(typed),
+        }
+    }
+    if !others_are_not.is_empty() {
+        return bad(&format!(
+            "Other Addresses takes IP addresses only, separated by commas. Not an IP address: {}.",
+            others_are_not.join(", ")
+        ));
+    }
+    let mut seen = HashSet::new();
+    addresses.retain(|address| seen.insert(address.clone()));
+    if addresses.len() > MAX_OTHER_ADDRESSES {
+        return bad(&format!(
+            "Other Addresses takes up to {MAX_OTHER_ADDRESSES} addresses."
+        ));
+    }
+    let settled = Some(addresses.join(", ")).filter(|addresses| !addresses.is_empty());
+    data.insert("otherAddresses".to_string(), json!(settled));
+    Ok(())
+}
+
 pub(super) struct NetworkDeviceDeleteCarry {
     pub(super) devices: Vec<(Uuid, Uuid, Option<Uuid>)>,
 }
@@ -633,16 +349,7 @@ impl ModelHooks for NetworkDeviceHooks {
         ctx: HookContext<'_>,
         mut create_by: CreateBy,
     ) -> Result<OnCreate, DbError> {
-        if let Some(raw_mac) = create_by
-            .data
-            .get("macAddress")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let norm =
-                normalize_mac_address(raw_mac).map_err(|e| DbError::BadData(e.to_string()))?;
-            create_by.data.insert("macAddress".to_string(), json!(norm));
-        }
+        settle_addresses(&mut create_by.data)?;
         enforce_device_oid_limits(&create_by.data)?;
         record_discovered_name(&mut create_by.data)?;
         let manufacturer = ManufacturerInputs::of_row(&create_by.data).manufacturer();
@@ -655,34 +362,10 @@ impl ModelHooks for NetworkDeviceHooks {
                 .data
                 .insert("isPollingEnabled".to_string(), Value::Bool(false));
         } else if json_uuid_field(&create_by.data, "probeId").is_none() {
-            if let (Some(pool), Some(site_id)) = (
-                ctx.service.primary_pool(),
-                json_uuid_field(&create_by.data, "siteId"),
-            ) {
-                if let Ok(Some(row)) = sqlx::query(
-                    r#"SELECT "probeId", "snmpCredentialProfileId"
-                       FROM "NetworkSite"
-                       WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-                )
-                .bind(site_id)
-                .fetch_optional(pool)
-                .await
-                {
-                    if let Ok(Some(pid)) = row.try_get::<Option<Uuid>, _>("probeId") {
-                        create_by
-                            .data
-                            .insert("probeId".to_string(), json!(pid.to_string()));
-                    }
-                    if json_uuid_field(&create_by.data, "snmpCredentialProfileId").is_none() {
-                        if let Ok(Some(cred_id)) =
-                            row.try_get::<Option<Uuid>, _>("snmpCredentialProfileId")
-                        {
-                            create_by.data.insert(
-                                "snmpCredentialProfileId".to_string(),
-                                json!(cred_id.to_string()),
-                            );
-                        }
-                    }
+            let site = json_uuid_field(&create_by.data, "siteId");
+            if let (Some(pool), Some(site)) = (ctx.service.primary_pool(), site) {
+                if let Some(probe) = default_probe_of_site(pool, site).await? {
+                    create_by.data.insert("probeId".to_string(), json!(probe));
                 }
             }
         }
@@ -721,16 +404,7 @@ impl ModelHooks for NetworkDeviceHooks {
         ctx: HookContext<'_>,
         mut update_by: UpdateBy,
     ) -> Result<OnUpdate, DbError> {
-        if let Some(raw_mac) = update_by
-            .data
-            .get("macAddress")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            let norm =
-                normalize_mac_address(raw_mac).map_err(|e| DbError::BadData(e.to_string()))?;
-            update_by.data.insert("macAddress".to_string(), json!(norm));
-        }
+        settle_addresses(&mut update_by.data)?;
         enforce_device_oid_limits(&update_by.data)?;
 
         let becomes_monitor_backed = has_monitor_method(&update_by.data);
@@ -744,9 +418,7 @@ impl ModelHooks for NetworkDeviceHooks {
                 .insert("isPollingEnabled".to_string(), Value::Bool(false));
         }
         if writes(&update_by, &POLL_CONFIG_COLUMNS) {
-            update_by
-                .server_set_columns
-                .insert("nextPollAt".to_string(), json!(Utc::now().to_rfc3339()));
+            poll_now(&mut update_by);
         }
 
         let moves = writes(&update_by, &["siteId"]);
@@ -758,7 +430,7 @@ impl ModelHooks for NetworkDeviceHooks {
         if !is_compared {
             return Ok(OnUpdate::new(update_by));
         }
-        let select = ["_id", "projectId", "siteId", "monitoringMethod"]
+        let select = ["_id", "projectId", "siteId", "monitoringMethod", "probeId"]
             .iter()
             .chain(&SITE_RULE_COLUMNS)
             .map(|column| ((*column).to_string(), Value::Bool(true)))
@@ -796,6 +468,23 @@ impl ModelHooks for NetworkDeviceHooks {
             return Err(DbError::BadData(
                 MONITOR_BACKED_IS_NOT_POLLED_MESSAGE.to_string(),
             ));
+        }
+        // Devices that come to a site without a probe take the site's, as new ones do. A write
+        // gives all its devices the same, so it gives none when one of them has a probe or a
+        // monitor of its own.
+        let joined = json_uuid_field(&update_by.data, "siteId")
+            .filter(|_| !rows.is_empty() && !writes(&update_by, &["probeId"]));
+        let is_to_be_polled = |row: &PgRow| {
+            let has_monitor = !becomes_polled && has_monitor_method(row);
+            !becomes_monitor_backed && !has_monitor && json_uuid_field(row, "probeId").is_none()
+        };
+        if let (Some(site), Some(pool)) = (joined, ctx.service.primary_pool()) {
+            if rows.iter().all(is_to_be_polled) {
+                if let Some(probe) = default_probe_of_site(pool, site).await? {
+                    update_by.data.insert("probeId".to_string(), json!(probe));
+                    poll_now(&mut update_by);
+                }
+            }
         }
         Ok(OnUpdate::with_carry_forward(
             update_by,
@@ -946,7 +635,8 @@ struct PointedAtTemplate {
 }
 
 /// `ModelHooks` for `"NetworkAlertPolicy"` keeping policy-owned monitors and
-/// `coveredDeviceCount` continuously synchronized (`#14429`).
+/// `coveredDeviceCount` continuously synchronized (`#14429`). A save does not wait for the
+/// monitors: a job makes, changes and deletes them ([`queue_policy_sync`]).
 #[derive(Debug, Default)]
 pub struct NetworkAlertPolicyHooks {
     pub(super) plans: Arc<MonitorPlanCheck>,
@@ -976,23 +666,9 @@ impl ModelHooks for NetworkAlertPolicyHooks {
         _on_create: &mut OnCreate,
         created_row: PgRow,
     ) -> Result<PgRow, DbError> {
-        if let (Some(pool), Some(pid), Some(project_id)) = (
-            ctx.service.primary_pool(),
-            json_uuid_field(&created_row, "_id"),
-            json_uuid_field(&created_row, "projectId"),
-        ) {
-            let mut run = PolicyRunContext::new(project_id);
-            if let Err(err) = PolicyEngine::new(ctx.service, pool, &self.plans)
-                .sync_policy_on_new_template(pid, &mut run)
-                .await
-            {
-                tracing::warn!(
-                    policy_id = %pid,
-                    project_id = %project_id,
-                    error = %err,
-                    "NetworkAlertPolicyHooks: failed to sync alert policy on create"
-                );
-            }
+        let policy_id = json_uuid_field(&created_row, "_id");
+        if let (Some(pool), Some(policy_id)) = (ctx.service.primary_pool(), policy_id) {
+            queue_policy_sync(pool, policy_id, true).await;
         }
         Ok(created_row)
     }
@@ -1034,7 +710,6 @@ impl ModelHooks for NetworkAlertPolicyHooks {
             return Ok(());
         };
         let engine = PolicyEngine::new(ctx.service, pool, &self.plans);
-        let mut run = PolicyRunContext::new(Uuid::nil());
         let pointed = on_update.carry_forward.take::<PointedAtTemplate>();
         let saved_by = on_update.update_by.props.user_id.as_deref();
         let saved_by = saved_by.and_then(|id| Uuid::parse_str(id.trim()).ok());
@@ -1053,18 +728,7 @@ impl ModelHooks for NetworkAlertPolicyHooks {
             let is_on_new_template = pointed
                 .as_ref()
                 .is_some_and(|pointed| pointed.of_other_template.contains(&pid));
-            let synced = if is_on_new_template {
-                engine.sync_policy_on_new_template(pid, &mut run).await
-            } else {
-                engine.sync_policy(pid, &mut run).await
-            };
-            if let Err(err) = synced {
-                tracing::warn!(
-                    policy_id = %pid,
-                    error = %err,
-                    "NetworkAlertPolicyHooks: failed to sync alert policy on update"
-                );
-            }
+            queue_policy_sync(pool, pid, is_on_new_template).await;
         }
         Ok(())
     }

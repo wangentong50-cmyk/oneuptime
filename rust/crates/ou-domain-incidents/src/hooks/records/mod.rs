@@ -13,6 +13,7 @@ mod declared_from_alerts;
 mod episodes;
 mod helpers;
 mod record_hooks;
+mod state_moves;
 mod status_page_scope;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ use declared_from_alerts::apply_carried_incident_alerts;
 use episodes::*;
 use helpers::*;
 pub(super) use helpers::{add_owners, status_page_ids, written_by_api_key};
+use state_moves::*;
 use status_page_scope::*;
 use timelines::*;
 
@@ -36,6 +38,7 @@ use super::incident_templates::{
 };
 use super::lifecycle::{self, TimelineStateLock};
 use super::moved_together::{self, TakenAlongBy};
+use super::public_notes::is_told_by_its_note;
 use super::state_on_update::{
     StateWrittenByUpdate, ALERT_EPISODE_STATE, ALERT_STATE, INCIDENT_EPISODE_STATE, INCIDENT_STATE,
 };
@@ -57,11 +60,12 @@ use crate::paging_feed::runs::tell_runs_created;
 use crate::paging_feed::PagingFeedDeps;
 use crate::policy_runs::run_starter::RunStarterRelay;
 use crate::record_on_call::{
-    alert_owners_changed, apply_incident_on_call_rules_on_change, leave_paging_to_episode,
-    on_record_state_changed, reevaluate_waiting_runs_on_record_change_with_feed,
-    release_ai_holds_on_record_change, schedule_on_call_policies_for_new_record,
-    schedule_on_call_policies_for_record, NewAlert, RecordStateChange,
+    leave_paging_to_episode, on_record_state_changed, schedule_on_call_policies_for_new_record,
+    schedule_on_call_policies_for_record, schedule_on_call_policies_of_reopened_episode,
+    tell_on_call_rules, tell_that_no_one_was_paged, NewAlert, RecordStateChange,
+    ScheduledRecordPolicies,
 };
+use crate::record_on_call::{Changed, RecordChange};
 use crate::rules::{
     apply_label_rules, apply_owner_rules, apply_privacy_rules, apply_runbook_rules,
     evaluate_alert_incident_rules, load_state_definitions, on_incident_state_changed_sla,
@@ -88,15 +92,15 @@ use ou_db_pg::relation_id::{
 };
 use ou_db_pg::workspace_messaging::{WorkspaceEventType, WorkspaceRecord};
 use ou_db_pg::{
-    find_table, resolve_reference_ids, CarryForward, CreateBy, DatabaseRequestType, DbError,
-    DeleteBy, HookContext, HookRegistryError, InteractionProps, ModelHooks, OnCreate, OnDelete,
-    OnUpdate, OwnerTableRegistry, PendingRecord, PgHookRegistry, PgRow, PostgresErrorTranslator,
-    UpdateBy, WriteSource,
+    find_table, resolve_reference_ids, validate_uuid, CarryForward, CreateBy, DatabaseRequestType,
+    DbError, DeleteBy, HookContext, HookRegistryError, InteractionProps, ModelHooks, OnCreate,
+    OnDelete, OnUpdate, OwnerTableRegistry, PendingRecord, PgHookRegistry, PgRow,
+    PostgresErrorTranslator, UpdateBy, WriteSource,
 };
 use ou_delivery_ledger::timing as on_call_timing;
 use ou_model_hooks::column_value::to_stored_boolean;
 use ou_model_hooks::edit_entries::select_to_tell;
-use ou_model_hooks::feed::{BLUE_500, GREEN_500, RED_500};
+use ou_model_hooks::feed::{GREEN_500, RED_500};
 use ou_model_hooks::js;
 use ou_model_hooks::openstack_scoped_rules::{self, ScopedRecord, ScopedRulesMatch};
 use ou_model_hooks::owner_picks::{check_owners_picked_on_create, OwnerPicks};
@@ -208,6 +212,7 @@ pub(super) fn register(
                 project_llm: deps.project_llm.clone(),
                 feeds: deps.feeds(),
                 cache: deps.cache.clone(),
+                run_starter: deps.run_starter.clone(),
                 analytics: Arc::clone(&deps.measurement_and_analytics_sink),
                 form_follow_up_state_changes: deps.form_follow_up_state_changes.clone(),
             }),
@@ -229,6 +234,7 @@ pub(super) fn register(
                 postgres: deps.postgres.clone(),
                 feeds: deps.feeds(),
                 cache: deps.cache.clone(),
+                run_starter: deps.run_starter.clone(),
             }),
         )?;
     }
@@ -272,6 +278,22 @@ impl Record {
         match self {
             Self::Incident => RuleEntity::Incident,
             Self::Alert => RuleEntity::Alert,
+        }
+    }
+
+    /// The record as an on-call run names what it pages about.
+    const fn triggered_kind(self) -> TriggeredRecordKind {
+        match self {
+            Self::Incident => TriggeredRecordKind::Incident,
+            Self::Alert => TriggeredRecordKind::Alert,
+        }
+    }
+
+    /// The record as its project measures it.
+    const fn measured_kind(self) -> MeasuredRecordKind {
+        match self {
+            Self::Incident => MeasuredRecordKind::Incident,
+            Self::Alert => MeasuredRecordKind::Alert,
         }
     }
 
@@ -394,6 +416,19 @@ impl Names {
             record_column: self.record_column,
         }
     }
+
+    const fn delete_spec(&self) -> TimelineDeleteSpec {
+        TimelineDeleteSpec {
+            timeline_table: self.timeline_table,
+            record_column: self.record_column,
+            state_column: self.timeline_state_keys[0],
+            parent_table: self.table,
+            parent_state_column: self.state_keys[0],
+            state_table: Some(self.state_table),
+            kind: self.kind,
+            updates_resolved_at: false,
+        }
+    }
 }
 
 /// An incident's other names of what a template fills in, the ID column first.
@@ -434,6 +469,9 @@ pub(super) const SUBSCRIBERS_SKIPPED_ON_EPISODE_CREATE_MESSAGE: &str =
 pub(super) const SUBSCRIBERS_SKIPPED_ON_INCIDENT_EPISODE_STATE_CHANGE_MESSAGE: &str =
     "Notifications skipped as subscribers are not to be notified for this incident episode state change.";
 pub(super) const SUBSCRIBERS_SKIPPED_ON_SCHEDULED_MAINTENANCE_STATE_CHANGE_MESSAGE: &str = "Notifications skipped as subscribers are not to be notified for this scheduled maintenance state change.";
+/// What a state change says whose public note is the message subscribers get about it
+/// (`StateChangeSubscriberNotification.sentByPublicNoteMessage`).
+pub(super) const SUBSCRIBERS_TOLD_BY_NOTE_MESSAGE: &str = "Subscribers are notified by the public note posted with this state change, so they get one message instead of two.";
 
 /// What a multi-incident status page scope update is told when matched incidents hold different
 /// status pages that the caller cannot read (`IncidentService.getScopedStatusPageIdsHiddenFromCaller`).
@@ -786,27 +824,30 @@ pub(super) fn write_number(data: &mut PgRow, names: &Names, number: i64, prefix:
     );
 }
 
-/// Node's `StateChangeSubscriberNotification.getDecision` with no public note: a create whose
-/// `switch` says subscribers are not told is skipped, in `skipped`'s words; one that says they
-/// are is pending.
+/// Node's `StateChangeSubscriberNotification.getDecision`: a create whose `switch` says
+/// subscribers are not told is skipped, in `skipped`'s words; one that says they are is pending,
+/// or told already by the public note posted with it.
 pub(super) fn decide_subscribers(
     data: &mut PgRow,
     switch: &str,
     status_column: &str,
     skipped: &str,
+    is_told_by_note: bool,
 ) {
-    match data.get(switch) {
-        Some(Value::Bool(false)) => {
-            data.insert(status_column.to_string(), json!("Skipped"));
-            data.insert(
-                "subscriberNotificationStatusMessage".to_string(),
-                json!(skipped),
-            );
+    let (status, message) = match data.get(switch) {
+        Some(Value::Bool(false)) => ("Skipped", Some(skipped)),
+        Some(Value::Bool(true)) if is_told_by_note => {
+            ("Success", Some(SUBSCRIBERS_TOLD_BY_NOTE_MESSAGE))
         }
-        Some(Value::Bool(true)) => {
-            data.insert(status_column.to_string(), json!("Pending"));
-        }
-        _ => {}
+        Some(Value::Bool(true)) => ("Pending", None),
+        _ => return,
+    };
+    data.insert(status_column.to_string(), json!(status));
+    if let Some(message) = message {
+        data.insert(
+            "subscriberNotificationStatusMessage".to_string(),
+            json!(message),
+        );
     }
 }
 
@@ -911,6 +952,9 @@ pub(super) async fn opening_monitor_type(
 /// Maximum alerts that can be linked when declaring an incident (`MAX_ALERTS_PER_INCIDENT_LINK_ACTION`).
 pub(super) const MAX_ALERTS_PER_INCIDENT_LINK_ACTION: usize = 50;
 
+/// How many alerts are asked about at once: each question reads the database a few times.
+const ALERTS_CHECKED_AT_ONCE: usize = 5;
+
 /// Validated alert-linking instructions carried from `Incident.on_before_create` to `on_create_success`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -929,11 +973,11 @@ pub(super) struct CarriedIncidentAlerts {
 /// API request can put a rule's name on an incident it declared itself.
 pub(crate) const DECLARED_BY_ALERT_INCIDENT_RULE_KEY: &str = "declaredByAlertIncidentRule";
 
-/// Rows captured before an incident/alert/episode update so `on_update_success` knows each
-/// record's `projectId` for feed items and on-call rule re-evaluation.
+/// The episodes an update writes, as they were before it: what their feed entries compare them
+/// with ([`select_to_tell`]), and the project each is in.
 #[derive(Debug, Clone)]
-pub(super) struct RecordUpdateCarry {
-    rows: Vec<(String, String)>,
+pub(super) struct EditedEpisodes {
+    before: Vec<PgRow>,
 }
 
 /// The incidents or alerts an update writes, as they were before it: what its feed entry compares
@@ -954,31 +998,48 @@ pub(super) struct RecordDeleteCarry {
     episodes: HashSet<(Uuid, Uuid)>,
 }
 
-/// Node's `StateChangeFollowOn.getEventWriteProps`: OneUptime's own write, made for whoever
-/// changed the state and named as they are.
-pub(crate) fn follow_on_props(by: &InteractionProps) -> InteractionProps {
-    let mut props = InteractionProps::root();
-    props.user_id.clone_from(&by.user_id);
-    props.user_type = by.user_type;
-    props.is_master_admin = by.is_master_admin;
-    props.api_key_id.clone_from(&by.api_key_id);
-    props.api_key_name.clone_from(&by.api_key_name);
-    props.mcp_oauth_grant_id.clone_from(&by.mcp_oauth_grant_id);
-    props.mcp_client_name.clone_from(&by.mcp_client_name);
-    props.workflow_id.clone_from(&by.workflow_id);
-    props.workflow_name.clone_from(&by.workflow_name);
-    props
+/// Whether an update writes something that on-call and owner rules match on: a severity (under
+/// either of `severity_keys`), title, description, labels or monitors.
+fn writes_rule_input(data: &PgRow, severity_keys: &[&str]) -> bool {
+    let columns = ["title", "description", "labels", "monitors"];
+    is_present(data, severity_keys) || columns.iter().any(|column| data.contains_key(*column))
 }
 
-pub(super) fn has_record_feed_update(data: &PgRow) -> bool {
-    data.contains_key("rootCause")
-        || data.contains_key("remediationNotes")
-        || data.contains_key("postmortemNote")
-        || data.contains_key("title")
-        || data.contains_key("description")
-        || data.contains_key("incidentSeverityId")
-        || data.contains_key("alertSeverityId")
-        || data.contains_key("labels")
+/// Queues with an update of `rows` the job that pages for the change of each, should this server
+/// not get to it. `changed` says what of a row the data written changes for who is paged.
+fn queue_pages_with_update(
+    update_by: &mut UpdateBy,
+    kind: TriggeredRecordKind,
+    rows: &[PgRow],
+    changed: impl Fn(&PgRow, &PgRow) -> Changed,
+) {
+    for row in rows {
+        let project_id = Uuid::parse_str(&id_of(row, "projectId"));
+        let record_id = Uuid::parse_str(&id_of(row, "_id"));
+        let (Ok(project_id), Ok(record_id)) = (project_id, record_id) else {
+            continue;
+        };
+        let change = RecordChange {
+            kind,
+            project_id,
+            record_id,
+            changed: changed(&update_by.data, row),
+        };
+        let job = change.job(Uuid::new_v4());
+        update_by.jobs.insert(record_id, job);
+    }
+}
+
+/// Starts the pages of `change`, which `update_by` wrote, behind it.
+async fn page_for_update(
+    feed: PagingFeedDeps<'_>,
+    run_starter: &RunStarterRelay,
+    change: RecordChange,
+    update_by: &UpdateBy,
+) {
+    let queued = update_by.jobs.get(&change.record_id).cloned();
+    let job = queued.unwrap_or_else(|| change.job(Uuid::new_v4()));
+    change.page_now(feed, run_starter, &job).await;
 }
 
 /// Whether an edit writes something its own entry does not tell of, and whose records are read.
@@ -986,10 +1047,14 @@ pub(super) fn is_told_alone(written: &PgRow) -> bool {
     written.contains_key("postmortemNote") || written.contains_key("enableReminders")
 }
 
-/// Whether an edit writes what a record's channels' topic says
-/// (`WorkspaceChannelTopic.refreshAfterUpdate`).
-pub(super) fn changes_topic(written: &PgRow) -> bool {
-    [
+/// Has the topic of a record's channels follow an edit that writes what it says: its title or its
+/// severity (`WorkspaceChannelTopic.refreshAfterUpdate`).
+pub(super) async fn topic_follows_edit(
+    feeds: &RecordFeeds,
+    record: &WorkspaceRecord,
+    written: &PgRow,
+) {
+    let is_in_topic = [
         "title",
         "incidentSeverityId",
         "incidentSeverity",
@@ -997,115 +1062,12 @@ pub(super) fn changes_topic(written: &PgRow) -> bool {
         "alertSeverity",
     ]
     .iter()
-    .any(|column| written.contains_key(*column))
-}
-
-pub(super) async fn post_episode_update_feeds(
-    ctx: HookContext<'_>,
-    feed_kind: FeedRecordKind,
-    project_id: &str,
-    record_id: &str,
-    data: &PgRow,
-    props: &InteractionProps,
-) {
-    if let Some(rc) = data.get("rootCause").and_then(Value::as_str) {
-        let trimmed = rc.trim();
-        let more = (!trimmed.is_empty()).then(|| trimmed.to_string());
-        feeds::write_feed_entry(
-            ctx.service,
-            feeds::FeedEntryWrite {
-                kind: feed_kind,
-                project_id,
-                record_id,
-                event_type: "RootCause",
-                markdown: "Episode root cause was updated.".to_string(),
-                more_info: more,
-                display_color: Some(BLUE_500.to_string()),
-            },
-            props,
-        )
-        .await;
-    }
-    if feed_kind == FeedRecordKind::IncidentEpisode {
-        if let Some(notes) = data.get("remediationNotes").and_then(Value::as_str) {
-            let trimmed = notes.trim();
-            let more = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            feeds::write_feed_entry(
-                ctx.service,
-                feeds::FeedEntryWrite {
-                    kind: feed_kind,
-                    project_id,
-                    record_id,
-                    event_type: "RemediationNotes",
-                    markdown: "Episode remediation notes were updated.".to_string(),
-                    more_info: more,
-                    display_color: Some(BLUE_500.to_string()),
-                },
-                props,
-            )
+    .any(|column| written.contains_key(*column));
+    if is_in_topic {
+        feeds
+            .workspace_messaging
+            .refresh_channel_topic(record)
             .await;
-        }
-        if let Some(pm) = data.get("postmortemNote").and_then(Value::as_str) {
-            let trimmed = pm.trim();
-            let more = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            feeds::write_feed_entry(
-                ctx.service,
-                feeds::FeedEntryWrite {
-                    kind: feed_kind,
-                    project_id,
-                    record_id,
-                    event_type: "PostmortemNote",
-                    markdown: "Episode postmortem note was updated.".to_string(),
-                    more_info: more,
-                    display_color: Some(BLUE_500.to_string()),
-                },
-                props,
-            )
-            .await;
-        }
-    }
-    if data.contains_key("incidentSeverityId") || data.contains_key("alertSeverityId") {
-        feeds::write_feed_entry(
-            ctx.service,
-            feeds::FeedEntryWrite {
-                kind: feed_kind,
-                project_id,
-                record_id,
-                event_type: "SeverityChanged",
-                markdown: "Episode severity was updated.".to_string(),
-                more_info: None,
-                display_color: Some(BLUE_500.to_string()),
-            },
-            props,
-        )
-        .await;
-    }
-    let mut changed_fields: Vec<&str> = Vec::new();
-    if data.contains_key("title") {
-        changed_fields.push("title");
-    }
-    if data.contains_key("description") {
-        changed_fields.push("description");
-    }
-    if data.contains_key("labels") {
-        changed_fields.push("labels");
-    }
-    if !changed_fields.is_empty() {
-        let label = changed_fields.join(", ");
-        feeds::write_feed_entry(
-            ctx.service,
-            feeds::FeedEntryWrite {
-                kind: feed_kind,
-                project_id,
-                record_id,
-                event_type: "EpisodeUpdated",
-                markdown: format!("Episode updated ({label})."),
-                more_info: None,
-                display_color: Some(BLUE_500.to_string()),
-            },
-            props,
-        )
-        .await;
     }
 }
 
@@ -1169,6 +1131,18 @@ pub(super) async fn cancel_active_on_call_runs_for_records(
     }
 }
 
+/// Who moved a record to the state `created` names: the member the state row credits, else
+/// whoever asked for it. None for an API key, a workflow and OneUptime itself.
+pub(super) fn changed_by(created: &PgRow, props: &InteractionProps) -> Option<Uuid> {
+    let credited = id_of(created, "createdByUserId");
+    let user_id = if credited.is_empty() {
+        props.user_id.as_deref()
+    } else {
+        Some(credited.as_str())
+    };
+    user_id.and_then(|id| Uuid::parse_str(id).ok())
+}
+
 /// What the on-call runs a record's change writes tell its feed with
 /// ([`crate::paging_feed::runs`]): the records' service the hook runs through.
 pub(super) fn run_feed<'a>(
@@ -1181,8 +1155,7 @@ pub(super) fn run_feed<'a>(
         pool,
         service: ctx.service,
         dashboard_url: &feeds.dashboard_url,
-        run_messages: None,
-        workspace_messaging: Some(feeds.workspace_messaging.as_ref()),
+        workspace_messaging: Some(&feeds.workspace_messaging),
         cache,
     }
 }
@@ -1191,7 +1164,7 @@ pub(super) fn run_feed<'a>(
 /// with an arrival timestamp `<= createdAt`, else `record_created`) for each immediately-scheduled
 /// policy run so the escalation worker that promotes `Scheduled` -> `Executing` times its first
 /// notifications from the true trigger (`OnCallPageTiming.runAsRecordIsCreated`).
-pub(super) async fn remember_created_record_runs_page_start(
+async fn remember_created_record_runs_page_start(
     cache: Option<&dyn CacheBackend>,
     created: &PgRow,
     immediate_run_ids: &[Uuid],
@@ -1210,4 +1183,28 @@ pub(super) async fn remember_created_record_runs_page_start(
     for run_id in immediate_run_ids {
         on_call_timing::remember_run_page_start(cache, &run_id.to_string(), moment).await;
     }
+}
+
+/// What follows once the runs of a record's on-call policies are written: its feed tells of them,
+/// or that nobody is paged about one that was created already handled, and those that are due page
+/// at once. `created` is the new row that had them start.
+pub(super) async fn start_runs(
+    feed: PagingFeedDeps<'_>,
+    run_starter: &RunStarterRelay,
+    (kind, project_id, record_id): (TriggeredRecordKind, Uuid, Uuid),
+    created: &PgRow,
+    scheduled: &ScheduledRecordPolicies,
+) {
+    let due_now = &scheduled.immediate_execution_log_ids;
+    remember_created_record_runs_page_start(feed.cache, created, due_now).await;
+    let (record, did) = ((project_id, record_id), &scheduled.rules_did);
+    tell_on_call_rules(feed.pool, feed.service, kind, record, did).await;
+    // Left to the record's follow-up job when it fails.
+    or_logged(
+        tell_that_no_one_was_paged(feed.pool, feed.service, kind, record, scheduled).await,
+        (),
+        "The feed of a record created already handled could not be told that nobody was paged",
+    );
+    tell_runs_created(feed, &scheduled.execution_log_ids).await;
+    run_starter.start_in_background(due_now.clone());
 }

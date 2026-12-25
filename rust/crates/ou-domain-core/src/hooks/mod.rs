@@ -8,6 +8,8 @@
 //! each crate's, into the one `PgHookRegistry` it hands every `PgService`.
 
 mod delete_guards;
+mod invited_name;
+mod invited_phone;
 mod monitor_probe_ties;
 mod monitors_of_devices;
 mod notification_rule_emails;
@@ -33,8 +35,7 @@ pub(super) use crate::billing_projects::{
 };
 pub(super) use crate::monitors_parity::validate_monitor_steps_sync_fields;
 pub(super) use crate::monitors_probes::{
-    KEPT_STATUS_HISTORY_DAYS, MONITOR_STATUS_OLDEST_WITHIN_90_DAYS_DELETE_MESSAGE,
-    MONITOR_STATUS_ONLY_EVENT_DELETE_MESSAGE,
+    MONITOR_STATUS_OLDEST_WITHIN_90_DAYS_DELETE_MESSAGE, MONITOR_STATUS_ONLY_EVENT_DELETE_MESSAGE,
 };
 pub(super) use crate::project_defaults::{end_on_call_time_logs_for_team, leave_project};
 pub(super) use crate::saas_analytics::{
@@ -60,11 +61,13 @@ pub(super) use ou_db_pg::enterprise_features::EnterpriseFeatures;
 pub(super) use ou_db_pg::grant_ceiling::{self, PermissionHolder};
 pub(super) use ou_db_pg::metadata::find_table;
 pub(super) use ou_db_pg::relation_id;
+pub(super) use ou_db_pg::rows_kept::KEPT_STATUS_HISTORY_DAYS;
 pub(super) use ou_db_pg::{
     AccessChange, AccessChangeAnnouncer, AccessChangeRelay, CarryForward, CreateBy, DbError,
     DeleteBy, FailedStatement, FindBy, HookContext, HookRegistryError, InteractionProps,
     ModelHooks, OnCreate, OnDelete, OnFind, OnUpdate, PermissionRefreshRelay, PermissionRefresher,
-    PgHookRegistry, PgRow, PgService, PgServiceConfig, PlanType, SqlxPgExecutor, UpdateBy,
+    PgHookRegistry, PgRow, PgService, PgServiceConfig, PlanType, ScopePredicate, SqlxPgExecutor,
+    UpdateBy,
 };
 pub(super) use ou_model_hooks::ScheduleRosterRefresherRelay;
 pub(super) use ou_notifications::email_log::EmailAbout;
@@ -329,8 +332,10 @@ pub struct CoreHookDeps {
     pub billing: ProjectBillingConfig,
     /// How many invitations a project, and this server, may email.
     pub message_limits: Option<Arc<MessageLimits>>,
-    /// Which Enterprise features work now: SCIM Push Groups holds the members of a project's teams
-    /// only while SCIM works. A server that does not say holds them wherever it is set up.
+    /// The server's edition, and which Enterprise features work now: SCIM Push Groups holds the
+    /// members of a project's teams only while SCIM works, and a new project's audit log is
+    /// watched for security events only where the edition records one. A server that does not say
+    /// holds the members wherever that is set up, and starts as the Community Edition does.
     pub enterprise_features: Option<Arc<dyn EnterpriseFeatures>>,
     /// Works out who is on call in the schedules somebody who left a project was in, and tells
     /// them: the one [`ou_model_hooks::ModelHookDeps`] holds.
@@ -376,7 +381,8 @@ pub fn register_model_hooks_with_deps(
         Arc::new(
             ProjectHooks::with_billing_config(deps.billing)
                 .with_permissions(deps.permissions.clone())
-                .with_access_changes(deps.access_changes),
+                .with_access_changes(deps.access_changes)
+                .with_enterprise_features(deps.enterprise_features.clone()),
         ),
     )?;
     registry.register("TableView", Arc::new(TableViewHooks))?;
@@ -385,6 +391,7 @@ pub fn register_model_hooks_with_deps(
         Arc::new(MonitorStatusTimelineHooks),
     )?;
     registry.register_additional("MonitorTemplate", Arc::new(MonitorTemplateHooks))?;
+    registry.register_additional("UserPush", Arc::new(crate::users::PushDeviceHooks))?;
     registry.register_additional(
         "User",
         Arc::new(AccountEmailHooks::default().with_operator_slack(operator_slack)),

@@ -1,11 +1,15 @@
 //! Record creation pipeline, create permission checks, and private-parent guards.
 
+use super::updates_with_create::UpdateWithCreate;
 use super::*;
 use crate::archived_picks;
 use crate::creator_owner::is_owned_by_creator_first;
+use crate::empty_values::read_empty_lists;
 use crate::file_references;
 use crate::heap_future::boxed;
 use crate::hooks::{CreateBy, FailedStatement, HookContext, ModelHooks, OnCreate, UpdateBy};
+use crate::id_values::refuse_values_that_are_no_id;
+use crate::longest_texts::refuse_longer_texts;
 use crate::metadata::{
     find_column, is_server_owned_on_create, list_order_spec, operational_wildcard_for,
 };
@@ -17,6 +21,7 @@ use crate::record_actor::stamp_creator;
 use crate::record_privacy::{narrows_writes, private_parent_write_reason, PrivateRecordColumn};
 use crate::relation_id;
 use crate::stored_boolean::{make_switches_booleans, refuse_values_no_switch_stores};
+use crate::time_zones::refuse_unknown_time_zones;
 use crate::typed_columns::{read_typed_values, store_typed_values};
 use crate::unique_constraints::is_numbers_taken_name;
 use chrono::Utc;
@@ -29,6 +34,10 @@ struct AfterCreateInsert<'a> {
     hooks: Option<&'a dyn ModelHooks>,
     on_create: &'a mut OnCreate,
     persisted: PgRow,
+    /// The lists it was made with, as a read answers them.
+    lists: PgRow,
+    /// The updates written with it, and how many rows each of their statements wrote.
+    updates: (Vec<UpdateWithCreate<'a>>, Vec<u64>),
     record_id_uuid: Uuid,
     is_owned_by_creator_first: bool,
     props: &'a InteractionProps,
@@ -252,11 +261,13 @@ impl PgService {
             mut fields_left_out,
             server_set_columns,
             caller_holds_follow_up,
+            limits,
         } = create_by;
         // Node's coerceBooleanColumns: every switch as it will be stored, before any check, plan
         // or hook reads one.
         make_switches_booleans(table, &mut raw_data);
         read_typed_values(table, &mut raw_data)?;
+        read_empty_lists(table, &mut raw_data);
         RbacEngine::assert_credential_can_write(&props, DatabaseRequestType::Create)?;
         boxed(|| self.assert_product_is_on_for_write(table, &props)).await?;
         enforce_tenant_relation_matches_scalar(table, &mut raw_data, &props)?;
@@ -284,7 +295,10 @@ impl PgService {
                 .rbac
                 .check_create_permission(table, &raw_data, &props, fields_left_out)?;
         refuse_values_no_switch_stores(table, &raw_data)?;
+        refuse_unknown_time_zones(table, &raw_data)?;
         let server_only_sent = server_only_columns_sent(table, &rbac_res.data, &props);
+        // What is taken out of the create, or written over, may be anything.
+        refuse_values_that_are_no_id(table, &rbac_res.data, &server_only_sent)?;
         let hooks = hooks.filter(|_| !props.ignore_hooks);
         let mut data = rbac_res.data;
         // Read off what the caller sent, before anything is added to it.
@@ -303,6 +317,7 @@ impl PgService {
             fields_left_out: rbac_res.fields_left_out,
             server_set_columns: PgRow::new(),
             caller_holds_follow_up,
+            limits,
         };
         normalize_bytea_base64_for_hooks(table, &mut create_by.data);
         // What the create asks for may stand already (Node's `create` overrides).
@@ -319,9 +334,7 @@ impl PgService {
         // private record only through its owners, and under a parent its creator may read.
         let parent =
             boxed(|| self.check_created_under_private_parent(table, &create_by, None)).await?;
-        let parents =
-            boxed(|| self.check_create_parents(table, &create_by.data, &create_by.props, None))
-                .await?;
+        let parents = boxed(|| self.check_create_parents(table, &create_by, None)).await?;
         // Node's checkNamedLists: the records it names are ones its creator may read.
         let named = boxed(|| self.check_records_named_by_create(table, &create_by, None)).await?;
         boxed(|| self.refuse_archived_picks_of_create(table, &picks, &create_by)).await?;
@@ -330,9 +343,13 @@ impl PgService {
         if !create_by.props.ignore_hooks {
             boxed(|| project_references::check_create(ctx, hooks, &mut create_by)).await?;
         }
+        // And a part it names is one of the parent it names.
+        let parts = boxed(|| self.check_parts_named_by_create(table, &create_by, None)).await?;
         let on_create = match hooks.zip(checked) {
             Some((hooks, checked)) => {
                 let on_create = handed_back.insert(hooks.on_before_create(ctx, create_by).await?);
+                let CreateBy { data, props, .. } = &mut on_create.create_by;
+                stamp_tenant_on_create(table, data, props);
                 // What a hook set, too, for everything that reads the write from here on.
                 make_switches_booleans(table, &mut on_create.create_by.data);
                 refuse_server_only_columns_sent(table, &server_only_sent, &on_create.create_by)?;
@@ -354,15 +371,9 @@ impl PgService {
             }
         };
         // Under the parent the hooks left it with, or under none. See the helper.
-        boxed(|| {
-            self.check_create_parents(
-                table,
-                &on_create.create_by.data,
-                &on_create.create_by.props,
-                Some(&parents),
-            )
-        })
-        .await?;
+        boxed(|| self.check_create_parents(table, &on_create.create_by, Some(&parents))).await?;
+        boxed(|| self.check_parts_named_by_create(table, &on_create.create_by, Some(&parts)))
+            .await?;
         // Node's checkNamedPrivateRecords and checkCreateScope, on the record as it will be
         // saved.
         boxed(|| {
@@ -398,7 +409,9 @@ impl PgService {
                 .await?;
             hooks.on_create_permitted(ctx, on_create).await?;
         }
-        store_typed_values(table, &mut on_create.create_by.data, false)?;
+        let create_by = &mut on_create.create_by;
+        refuse_longer_texts(table, &create_by.data, &create_by.props)?;
+        store_typed_values(table, &mut create_by.data, false)?;
 
         // Enforce @UniqueColumnBy, @UniqueColumnsTogether, and Project.requireUniqueNames
         // (#14405 Finding 1). A name OneUptime picked for the person is numbered first, when
@@ -433,14 +446,29 @@ impl PgService {
         // Extract M2M relation arrays before scalar INSERT, and encrypt & hash sensitive
         // columns prior to storage
         let mut stored_row = on_create.create_by.data.clone();
-        let m2m_writes = extract_m2m_writes(table, &mut stored_row)?;
+        let (m2m_writes, list_names) = extract_m2m_writes(table, &mut stored_row)?;
+        let lists = list_names.into_iter().zip(&m2m_writes);
+        let lists: PgRow = lists
+            .map(|(name, list)| {
+                (
+                    name,
+                    list.target_ids
+                        .iter()
+                        .map(|id| json!({ "_id": id }))
+                        .collect(),
+                )
+            })
+            .collect();
         self.protect_write_columns(table, &mut stored_row, false)?;
         normalize_bytea_for_wire(table, &mut stored_row);
         if self.executor.enforces_required_fields() {
             check_required_fields(table, &mut stored_row, &props)?;
+            check_required_lists(table, &on_create.create_by.data, &props)?;
         }
 
         let compiled = compile_insert(table, &stored_row)?;
+        let updates = std::mem::take(&mut on_create.updates);
+        let mut updates = boxed(|| self.begin_updates_with_create(updates)).await?;
         // Marked for the read replica's routing as it starts, and once it is done, in the
         // caller's project and the record's (Node's `markWriteForReadReplica`).
         let record_tenants: Vec<String> = Self::tenant_of_row(table, &stored_row)
@@ -458,10 +486,22 @@ impl PgService {
                 compiled,
                 row: stored_row,
                 m2m_writes,
+                updates: updates
+                    .iter()
+                    .flat_map(|update| update.statements.iter().cloned())
+                    .collect(),
                 job: on_create.job.take(),
+                limits: std::mem::take(&mut on_create.create_by.limits),
             })
             .await;
-        let persisted = match (inserted, hooks) {
+        if let (Err(error), false) = (&inserted, updates.is_empty()) {
+            let updates = std::mem::take(&mut updates);
+            Self::tell_updates_failed(updates, error, *statement).await;
+        }
+        let InsertExecResult {
+            row: persisted,
+            updated,
+        } = match (inserted, hooks) {
             // Another create made the record first: the create answers with that one.
             (
                 Err(taken @ (DbError::NameTaken { .. } | DbError::ValueTaken { .. })),
@@ -491,6 +531,8 @@ impl PgService {
             hooks,
             on_create,
             persisted,
+            lists,
+            updates: (updates, updated),
             record_id_uuid: record_id,
             is_owned_by_creator_first,
             props: &props,
@@ -592,6 +634,8 @@ impl PgService {
             hooks,
             on_create,
             mut persisted,
+            lists,
+            updates: (updates, updated),
             record_id_uuid,
             is_owned_by_creator_first,
             props,
@@ -635,6 +679,7 @@ impl PgService {
             )
         })
         .await;
+        boxed(|| self.finish_updates_with_create(updates, updated)).await;
         if let Some(hooks) = hooks {
             match hooks.on_create_success(ctx, on_create, persisted).await {
                 Ok(record) => persisted = record,
@@ -676,6 +721,12 @@ impl PgService {
         boxed(|| self.emit_realtime(table, DatabaseRequestType::Create, &record_id, tenant_id))
             .await;
 
+        if let Some(shortfall) = on_create.shortfall.take() {
+            return Err(shortfall);
+        }
+        for (name, list) in lists {
+            persisted.entry(name).or_insert(list);
+        }
         Ok(CreateResult {
             record: persisted,
             fields_left_out: std::mem::take(&mut on_create.create_by.fields_left_out),
@@ -722,9 +773,10 @@ impl PgService {
     /// order: the record's project and the ids its relations name, no `_id` of the caller's own,
     /// the table's create permission and its columns (`check_create_permission`), a part going
     /// on a private incident, alert or episode only through its owners, every record it names
-    /// held to its project - looked up here, as for a create that runs no hooks - and what the
-    /// caller's create permission reaches (`check_create_scope_of`). The table's own hooks, and
-    /// what they decide besides, are not asked. Throws what the create would throw.
+    /// held to its project - looked up here, as for a create that runs no hooks - and a part it
+    /// names to the parent it names, and what the caller's create permission reaches
+    /// (`check_create_scope_of`). The table's own hooks, and what they decide besides, are not
+    /// asked. Throws what the create would throw.
     pub async fn check_caller_may_create(
         &self,
         table: &'static PgTableDescriptor,
@@ -735,6 +787,7 @@ impl PgService {
         let mut fields_left_out = Vec::new();
         make_switches_booleans(table, &mut data);
         read_typed_values(table, &mut data)?;
+        read_empty_lists(table, &mut data);
         enforce_tenant_relation_matches_scalar(table, &mut data, props)?;
         fill_id_columns_from_relations(
             table,
@@ -756,7 +809,9 @@ impl PgService {
                 .rbac
                 .check_create_permission(table, &data, props, fields_left_out)?;
         refuse_values_no_switch_stores(table, &data)?;
+        refuse_unknown_time_zones(table, &data)?;
         let server_only_sent = server_only_columns_sent(table, &checked.data, props);
+        refuse_values_that_are_no_id(table, &checked.data, &server_only_sent)?;
         let mut create_by = CreateBy {
             data: checked.data,
             misc_data_props: Map::new(),
@@ -764,12 +819,11 @@ impl PgService {
             fields_left_out: checked.fields_left_out,
             server_set_columns: PgRow::new(),
             caller_holds_follow_up: false,
+            limits: Vec::new(),
         };
         self.check_created_under_private_parent(table, &create_by, None)
             .await?;
-        let parents = self
-            .check_create_parents(table, &create_by.data, props, None)
-            .await?;
+        let parents = self.check_create_parents(table, &create_by, None).await?;
         self.check_records_named_by_create(table, &create_by, None)
             .await?;
         self.check_named_private_records(table, &create_by.data, props)
@@ -779,8 +833,10 @@ impl PgService {
             table,
         };
         project_references::check_create(ctx, None, &mut create_by).await?;
+        self.check_parts_named_by_create(table, &create_by, None)
+            .await?;
         refuse_server_only_columns_sent(table, &server_only_sent, &create_by)?;
-        self.check_create_parents(table, &create_by.data, props, Some(&parents))
+        self.check_create_parents(table, &create_by, Some(&parents))
             .await?;
         self.check_create_scope_of(table, &create_by.data, props, None)
             .await

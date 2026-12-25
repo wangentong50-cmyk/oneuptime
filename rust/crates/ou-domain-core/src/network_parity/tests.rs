@@ -179,37 +179,6 @@ fn network_parity_helpers_cover_sites_likeness_logcat_mac_cidr_wildcards_and_sco
     assert_eq!(ranked["appliances"][0]["linkedDeviceId"], "dev-1");
     assert_eq!(ranked["appliances"][0]["linkedDeviceName"], "Denver");
 
-    // format_logcat_threadtime_line + host_log_file_name + iso_from_ms
-    let line_rfc = format_logcat_threadtime_line(&json!({
-        "time": "2026-04-01T12:34:56.789Z",
-        "severityText": "ERROR",
-        "body": "boom",
-        "attributes": { "process.pid": "101", "thread.id": "202", "log.android.tag": "Net" }
-    }));
-    assert!(line_rfc.contains("04-01 12:34:56.789") && line_rfc.contains(" E Net: boom"));
-    for (sev, ch) in [
-        ("FATAL", 'F'),
-        ("WARN", 'W'),
-        ("DEBUG", 'D'),
-        ("TRACE", 'V'),
-        ("INFO", 'I'),
-    ] {
-        let l = format_logcat_threadtime_line(&json!({
-            "time": "2026-04-01 12:34:56.789",
-            "severityText": sev,
-            "body": "msg",
-            "attributes": { "service.name": "svc" }
-        }));
-        assert!(l.contains(&format!(" {ch} svc: msg")), "{l}");
-    }
-    assert_eq!(
-        host_log_file_name("My Host #1!", "abcdef123456"),
-        "my-host--1-logs-abcdef12.log"
-    );
-    assert_eq!(
-        host_log_file_name("!!!", "abcdef123456"),
-        "host-logs-abcdef12.log"
-    );
     assert_eq!(iso_from_ms(0), "1970-01-01T00:00:00.000Z");
 
     // normalize_mac_address
@@ -280,4 +249,55 @@ fn network_parity_helpers_cover_sites_likeness_logcat_mac_cidr_wildcards_and_sco
         format!("/root/{}/", s1.to_string().to_ascii_lowercase())
     );
     Ok(())
+}
+
+/// What is typed as a device's addresses is stored in the form that its traps, logs and flows
+/// are matched by, or refused.
+#[test]
+fn a_device_is_given_only_addresses_it_can_be_matched_by() {
+    let settled = |written: Value| {
+        let mut data = written.as_object().cloned().unwrap_or_default();
+        hooks::settle_addresses(&mut data)
+            .map(|()| Value::Object(data))
+            .map_err(|refusal| refusal.to_string())
+    };
+    let typed = |mac: Value, others: Value| json!({ "macAddress": mac, "otherAddresses": others });
+
+    let stored = settled(typed(
+        json!(" AA-BB-CC-dd-ee-ff "),
+        json!("10.255.0.1;  2001:DB8:0::1\n10.255.0.1"),
+    ));
+    let expected = json!({
+        "macAddress": "aa:bb:cc:dd:ee:ff",
+        "otherAddresses": "10.255.0.1, 2001:db8::1",
+        "isMacAddressLearned": false,
+    });
+    assert_eq!(stored, Ok(expected));
+    let cleared = settled(typed(json!("  "), json!("  ")));
+    let expected =
+        json!({ "macAddress": null, "otherAddresses": null, "isMacAddressLearned": false });
+    assert_eq!(cleared, Ok(expected));
+    for untouched in [json!({}), typed(Value::Null, Value::Null)] {
+        assert_eq!(settled(untouched.clone()), Ok(untouched));
+    }
+    let learned = json!({ "macAddress": "aa:bb:cc:dd:ee:ff", "isMacAddressLearned": true });
+    assert_eq!(settled(learned.clone()), Ok(learned));
+
+    let eleven: Vec<String> = (1..=11).map(|host| format!("10.0.0.{host}")).collect();
+    for (mac, others, refusal) in [
+        (json!(12345), Value::Null, "MAC Address must be text."),
+        (Value::Null, json!(["10.255.0.1"]), "Other Addresses must be text."),
+        (
+            Value::Null,
+            json!("10.255.0.1, core.example.com, 10.0.0.256"),
+            "Other Addresses takes IP addresses only, separated by commas. Not an IP address: core.example.com, 10.0.0.256.",
+        ),
+        (
+            Value::Null,
+            json!(eleven.join(" ")),
+            "Other Addresses takes up to 10 addresses.",
+        ),
+    ] {
+        assert_eq!(settled(typed(mac, others)), Err(refusal.to_string()));
+    }
 }

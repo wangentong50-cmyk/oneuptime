@@ -1,0 +1,111 @@
+name: Lane Test
+on:
+  push:
+    branches: ["lane-test/**"]
+concurrency:
+  group: swap-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  server:
+    name: server image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+    env:
+      CI_PIPELINE_ID: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/docker-hub-mirror
+      - name: Free disk space
+        run: df -h / | tail -1
+      - uses: ./.github/actions/add-swap
+      - name: Write down the memory in use
+        run: |
+          nohup bash -c 'while sleep 10; do echo "$(date -u +%T) $(free -m | awk "/^Mem/{m=\$3} /^Swap/{s=\$3} END{print m+s, m, s}")"; done' > /tmp/memory.log 2>&1 &
+      - name: Set up gomplate
+        uses: ./.github/actions/setup-gomplate
+      - name: Preinstall
+        run: npm run prerun
+      - name: Warm base images
+        run: bash ./Scripts/GHA/warm_base_images.sh ./rust/Dockerfile.app
+      - name: Community Edition
+        run: |
+          docker build --target community -t oneuptime-app:community -f ./rust/Dockerfile.app .
+      - name: Enterprise Edition
+        run: |
+          docker build --target enterprise -t oneuptime-app:enterprise -f ./rust/Dockerfile.app .
+      - name: The most memory in use at a time (MB together, memory, swap)
+        if: ${{ !cancelled() }}
+        run: sort -k2 -n -r /tmp/memory.log | head -5; df -h /; docker system df
+      - name: Start the datastores with TLS
+        run: |
+          bash .github/check_image_tls.sh start
+      - name: The Community Edition uses them over TLS
+        run: |
+          bash .github/check_image_tls.sh server oneuptime-app:community
+      - name: The Enterprise Edition uses them over TLS
+        if: ${{ !cancelled() }}
+        run: |
+          bash .github/check_image_tls.sh server oneuptime-app:enterprise
+
+  probe:
+    name: probe image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+    env:
+      CI_PIPELINE_ID: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/docker-hub-mirror
+      - name: Free disk space
+        run: df -h / | tail -1
+      - uses: ./.github/actions/add-swap
+      - name: Write down the memory in use
+        run: |
+          nohup bash -c 'while sleep 10; do echo "$(date -u +%T) $(free -m | awk "/^Mem/{m=\$3} /^Swap/{s=\$3} END{print m+s, m, s}")"; done' > /tmp/memory.log 2>&1 &
+      - name: Set up gomplate
+        uses: ./.github/actions/setup-gomplate
+      - name: Preinstall
+        run: npm run prerun
+      - name: Warm base images
+        run: bash ./Scripts/GHA/warm_base_images.sh ./rust/Dockerfile.probe
+      - name: Build
+        run: |
+          docker build -t oneuptime-probe:ci -f ./rust/Dockerfile.probe .
+      - name: The most memory in use at a time (MB together, memory, swap)
+        if: ${{ !cancelled() }}
+        run: sort -k2 -n -r /tmp/memory.log | head -5; df -h /; docker system df
+      - name: Start the datastores with TLS
+        run: |
+          bash .github/check_image_tls.sh start
+      - name: Its program uses them over TLS
+        run: |
+          bash .github/check_image_tls.sh server oneuptime-probe:ci
+      - if: ${{ !cancelled() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - if: ${{ !cancelled() }}
+        name: Install Ops test dependencies
+        run: cd Tests/Ops && npm ci --no-audit --no-fund
+      - name: Start it and have it run monitors
+        if: ${{ !cancelled() }}
+        run: |
+          cd Tests/Ops && RUN_PROBE_IMAGE_RUNTIME_TESTS=1 PROBE_IMAGE=oneuptime-probe:ci npx jest --config ./jest.config.json ProbeImageRuntime
+

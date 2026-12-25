@@ -1,12 +1,14 @@
 //! Pyroscope profile ingestion and specialized telemetry feeds.
 
 use super::*;
-use crate::wire::{read_json, read_json_http};
+use crate::android_log_sessions::{no_sessions, DeviceLogSessions};
+use crate::wire::{read_json, read_json_http, too_large_http};
 use host_collector::opamp::{
     describe_agent, exchange_with_host_collector, opamp_error_response, opamp_instance_uid_text,
     report_full_state_response, DesiredConfig, HostCollectorAgentState, INSTANCE_UID_MESSAGE,
     NO_HOST_NAME_MESSAGE,
 };
+use ou_telemetry::decode_share::in_this_share;
 use ou_telemetry::unpacked::{texts_bytes, Unpacked, UnpackedTooLarge};
 
 // ============================================================================
@@ -19,6 +21,8 @@ pub(super) struct PyroscopeQuery {
     pub(super) name: Option<String>,
     pub(super) format: Option<String>,
     pub(super) spy_name: Option<String>,
+    pub(super) from: Option<String>,
+    pub(super) until: Option<String>,
 }
 
 /// The key of a Pyroscope push: one of OneUptime's own headers, else the
@@ -65,6 +69,7 @@ fn map_pyroscope_decode_error(err: PyroscopeDecodeError) -> Response {
         PyroscopeDecodeError::TooLarge => {
             json_refusal(StatusCode::PAYLOAD_TOO_LARGE, PYROSCOPE_TOO_LARGE_MESSAGE)
         }
+        PyroscopeDecodeError::Unpacked(err) => too_large_http(err),
         PyroscopeDecodeError::Invalid(msg) => json_refusal(StatusCode::BAD_REQUEST, msg),
     }
 }
@@ -101,6 +106,30 @@ fn decode_pyroscope_http_body(
     Ok((decoded, spent))
 }
 
+/// `work`, done on a thread for work that blocks, as Node's worker pool did (#12286).
+async fn on_a_blocking_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Response> + Send + 'static,
+) -> Result<T, Response> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.unwrap_or_else(|_| {
+        Err(json_refusal(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Pyroscope profile decode task failed.",
+        ))
+    })
+}
+
+/// Reads the profiles of a request: unpacks them with `unpack`, which says how long they are then,
+/// and decodes them with `decode` once there is room for them.
+async fn read_profiles<P: Send + 'static, T: Send + 'static>(
+    unpack: impl FnOnce() -> Result<(P, usize), Response> + Send + 'static,
+    decode: impl FnOnce(P) -> Result<T, Response> + Send + 'static,
+) -> Result<T, Response> {
+    let unpacked = unpack_in_room(on_a_blocking_thread(unpack)).await;
+    let profiles = unpacked.map_err(too_large_http)??;
+    on_a_blocking_thread(in_this_share(move || decode(profiles))).await
+}
+
 pub(super) async fn pyroscope_ingest(
     State(state): State<TelemetryState>,
     headers: HeaderMap,
@@ -121,30 +150,27 @@ pub(super) async fn pyroscope_ingest(
     // Pyroscope's surface carries profiles (`SURFACE_SIGNALS`).
     check_project_signal_shed_429(&state.shedding, &policy, IngestSignal::Profiles)?;
 
-    let app_name = query
-        .name
-        .as_deref()
-        .unwrap_or("unknown-service")
-        .split('{')
-        .next()
-        .unwrap_or("unknown-service")
-        .trim()
-        .to_string();
+    let app_name = service_of_profile(query.name.as_deref().unwrap_or(""));
     let format = query.format.as_deref().unwrap_or("").to_string();
+    if format.trim().eq_ignore_ascii_case("jfr") {
+        return Err(json_refusal(
+            StatusCode::BAD_REQUEST,
+            JFR_UNSUPPORTED_MESSAGE,
+        ));
+    }
     let spy = query.spy_name.as_deref().unwrap_or("pyroscope").to_string();
     let headers_for_decode = headers.clone();
     let now = Utc::now();
+    let from_unix_nano = requested_unix_nano(query.from.as_deref(), now);
+    let until_unix_nano = requested_unix_nano(query.until.as_deref(), now);
 
-    // Offload synchronous decompression + multipart/pprof/folded decoding off Tokio
-    // worker threads (matching Node's Pyroscope translation worker pool, #12286).
-    let (otlp_profiles, sample_count, raw_profile_len) = tokio::task::spawn_blocking(move || {
+    let unpack = move || {
         let (decoded, http_spent) = decode_pyroscope_http_body(
             &headers_for_decode,
             &body,
             MAX_DECOMPRESSED_PYROSCOPE_PROFILE_BYTES,
         )?;
-        let mut budget_remaining =
-            MAX_DECOMPRESSED_PYROSCOPE_REQUEST_BYTES.saturating_sub(http_spent);
+        let budget_remaining = MAX_DECOMPRESSED_PYROSCOPE_REQUEST_BYTES.saturating_sub(http_spent);
 
         let content_type = header_str(&headers_for_decode, "content-type").unwrap_or("");
         let raw_profile = if content_type
@@ -168,29 +194,32 @@ pub(super) async fn pyroscope_ingest(
         };
 
         let raw_len = raw_profile.len() as u64;
-        let (otlp_profiles, sample_count) = decode_pyroscope_payload_to_otlp_bounded(
-            &PyroscopeDecodeInput {
-                service_name: &app_name,
-                spy_name: &spy,
-                format_hint: &format,
-                extra_labels: &[],
-                raw: &raw_profile,
-                max_profile_bytes: MAX_DECOMPRESSED_PYROSCOPE_PROFILE_BYTES,
-                now,
-            },
-            &mut budget_remaining,
-            &mut Unpacked::decoded(),
+        let (profile, _) = unpack_pyroscope_upload(
+            &raw_profile,
+            MAX_DECOMPRESSED_PYROSCOPE_PROFILE_BYTES,
+            budget_remaining,
         )
         .map_err(map_pyroscope_decode_error)?;
-        Ok::<_, Response>((otlp_profiles, sample_count, raw_len))
-    })
-    .await
-    .map_err(|_| {
-        json_refusal(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Pyroscope profile decode task failed.",
-        )
-    })??;
+        let bytes = profile.len();
+        Ok(((profile, raw_len), bytes))
+    };
+    let decode = move |(profile, raw_len): (Vec<u8>, u64)| {
+        let input = PyroscopeDecodeInput {
+            service_name: &app_name,
+            spy_name: &spy,
+            format_hint: &format,
+            extra_labels: &[],
+            profile: &profile,
+            from_unix_nano,
+            until_unix_nano,
+            now,
+        };
+        let (otlp_profiles, sample_count) =
+            decode_pyroscope_profile(&input, &mut Unpacked::decoded())
+                .map_err(map_pyroscope_decode_error)?;
+        Ok((otlp_profiles, sample_count, raw_len))
+    };
+    let (otlp_profiles, sample_count, raw_profile_len) = read_profiles(unpack, decode).await?;
 
     ingest_otlp_profiles(
         &state,
@@ -233,10 +262,9 @@ pub(super) async fn pyroscope_push_ingest(
     let headers_for_decode = headers.clone();
     let now = Utc::now();
 
-    // Offload synchronous decompression + push envelope & per-sample pprof decoding
-    // off Tokio worker threads, enforcing BOTH the 32 MiB per-profile ceiling AND the
-    // 64 MiB aggregate per-request budget before ingesting any sample (GHSA-cp58-wc9q-qv53).
-    let decoded_profiles = tokio::task::spawn_blocking(move || {
+    // BOTH the 32 MiB per-profile ceiling AND the 64 MiB aggregate per-request budget are
+    // enforced before any sample is ingested (GHSA-cp58-wc9q-qv53).
+    let unpack = move || {
         let (mut decoded, http_spent) = decode_pyroscope_http_body(
             &headers_for_decode,
             &body,
@@ -257,51 +285,69 @@ pub(super) async fn pyroscope_push_ingest(
             budget_remaining = budget_remaining.saturating_sub(env_spent);
             decoded = inflated;
         }
-
-        let series_profiles = if is_json {
-            parse_pyroscope_push_json(&decoded)
+        let bytes = decoded.len();
+        Ok(((decoded, budget_remaining), bytes))
+    };
+    // What the series take is counted as they are read, once there is room for the push.
+    let read_series = move |(push, budget_remaining): (Vec<u8>, usize)| {
+        let series = if is_json {
+            parse_pyroscope_push_json(&push)
         } else {
-            parse_pyroscope_push_proto(&decoded)
-        }
-        .map_err(map_pyroscope_decode_error)?;
+            parse_pyroscope_push_proto(&push)
+        };
+        let series = series.map_err(map_pyroscope_decode_error)?;
+        Ok((series, budget_remaining))
+    };
+    let (series_profiles, mut budget_remaining) = read_profiles(unpack, read_series).await?;
 
-        let mut out = Vec::with_capacity(series_profiles.len());
-        let mut unpacked = Unpacked::decoded();
+    let unpack_each = move || {
+        let mut profiles = Vec::with_capacity(series_profiles.len());
+        let mut unpacked_bytes = 0;
         for (svc_name, extra_labels, raw_profile) in series_profiles {
             if raw_profile.is_empty() {
                 continue;
             }
-            match decode_pyroscope_payload_to_otlp_bounded(
-                &PyroscopeDecodeInput {
-                    service_name: &svc_name,
-                    spy_name: "pyroscope-push",
-                    format_hint: "",
-                    extra_labels: &extra_labels,
-                    raw: &raw_profile,
-                    max_profile_bytes: MAX_DECOMPRESSED_PYROSCOPE_PROFILE_BYTES,
-                    now,
-                },
-                &mut budget_remaining,
-                &mut unpacked,
+            match decompress_pyroscope_if_needed(
+                &raw_profile,
+                MAX_DECOMPRESSED_PYROSCOPE_PROFILE_BYTES,
+                budget_remaining,
             ) {
-                Ok((otlp_req, _)) => {
-                    out.push((otlp_req, raw_profile.len() as u64));
-                }
-                Err(PyroscopeDecodeError::TooLarge) => {
-                    return Err(map_pyroscope_decode_error(PyroscopeDecodeError::TooLarge));
+                Ok((profile, spent)) => {
+                    budget_remaining = budget_remaining.saturating_sub(spent);
+                    unpacked_bytes += profile.len();
+                    let raw_len = raw_profile.len() as u64;
+                    profiles.push(((svc_name, extra_labels, profile), raw_len));
                 }
                 Err(PyroscopeDecodeError::Invalid(_)) => {}
+                Err(err) => return Err(map_pyroscope_decode_error(err)),
             }
         }
-        Ok::<_, Response>(out)
-    })
-    .await
-    .map_err(|_| {
-        json_refusal(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Pyroscope push decode task failed.",
-        )
-    })??;
+        Ok((profiles, unpacked_bytes))
+    };
+    let decode = move |profiles: Vec<(PyroscopePushItem, u64)>| {
+        let mut out = Vec::with_capacity(profiles.len());
+        let mut unpacked = Unpacked::decoded();
+        for ((svc_name, extra_labels, profile), raw_len) in profiles {
+            let input = PyroscopeDecodeInput {
+                service_name: &svc_name,
+                spy_name: "pyroscope-push",
+                format_hint: "",
+                extra_labels: &extra_labels,
+                profile: &profile,
+                from_unix_nano: None,
+                // A profile that does not say how long it took ran until it was pushed.
+                until_unix_nano: Some(datetime_to_unix_nano(now)),
+                now,
+            };
+            match decode_pyroscope_profile(&input, &mut unpacked) {
+                Ok((otlp_req, _)) => out.push((otlp_req, raw_len)),
+                Err(PyroscopeDecodeError::Invalid(_)) => {}
+                Err(err) => return Err(map_pyroscope_decode_error(err)),
+            }
+        }
+        Ok(out)
+    };
+    let decoded_profiles = read_profiles(unpack_each, decode).await?;
 
     for (otlp_req, raw_len) in decoded_profiles {
         ingest_otlp_profiles(
@@ -355,29 +401,25 @@ pub(super) fn parse_pyroscope_push_json(
     let mut unpacked = Unpacked::default();
     if let Some(series) = val.get("series").and_then(Value::as_array) {
         for s in series {
-            let mut svc = "unknown-service".to_string();
-            let mut extra = Vec::new();
-            if let Some(labels) = s.get("labels").and_then(Value::as_array) {
-                for l in labels {
+            let mut labels = Vec::new();
+            if let Some(sent) = s.get("labels").and_then(Value::as_array) {
+                for l in sent {
                     let Some(k) = l.get("name").and_then(Value::as_str) else {
                         continue;
                     };
                     let Some(v) = l.get("value").and_then(Value::as_str) else {
                         continue;
                     };
-                    if k == "service_name" || k == "app_name" {
-                        svc = v.to_string();
-                    } else {
-                        extra.push((k.to_string(), v.to_string()));
-                    }
+                    labels.push((k.to_string(), v.to_string()));
                 }
             }
+            let (svc, labels) = service_of_series(labels);
             if let Some(samples) = s.get("samples").and_then(Value::as_array) {
-                count_series_labels(&svc, &extra, samples.len(), &mut unpacked)?;
+                count_series_labels(&svc, &labels, samples.len(), &mut unpacked)?;
                 for samp in samples {
                     if let Some(b64) = samp.get("rawProfile").and_then(Value::as_str) {
                         if let Ok(raw) = BASE64_STD.decode(b64) {
-                            out.push((svc.clone(), extra.clone(), raw));
+                            out.push((svc.clone(), labels.clone(), raw));
                         }
                     }
                 }
@@ -406,8 +448,7 @@ pub(super) fn parse_pyroscope_push_proto_wire(
         let (field, wt) = reader.read_tag()?;
         if field == 1 && wt == 2 {
             let mut series = reader.read_submessage()?;
-            let mut svc = "unknown-service".to_string();
-            let mut extra = Vec::new();
+            let mut labels = Vec::new();
             let mut raws = Vec::new();
             while series.has_remaining() {
                 let (sf, swt) = series.read_tag()?;
@@ -424,10 +465,8 @@ pub(super) fn parse_pyroscope_push_proto_wire(
                                 _ => lbl.skip_field(lwt)?,
                             }
                         }
-                        if k == "service_name" || k == "app_name" {
-                            svc = v;
-                        } else if !k.is_empty() {
-                            extra.push((k, v));
+                        if !k.is_empty() {
+                            labels.push((k, v));
                         }
                     }
                     (2, 2) => {
@@ -445,9 +484,10 @@ pub(super) fn parse_pyroscope_push_proto_wire(
                     _ => series.skip_field(swt)?,
                 }
             }
-            count_series_labels(&svc, &extra, raws.len(), &mut unpacked)?;
+            let (svc, labels) = service_of_series(labels);
+            count_series_labels(&svc, &labels, raws.len(), &mut unpacked)?;
             for raw in raws {
-                out.push((svc.clone(), extra.clone(), raw));
+                out.push((svc.clone(), labels.clone(), raw));
             }
         } else {
             reader.skip_field(wt)?;
@@ -477,7 +517,7 @@ pub(super) async fn change_events_ingest(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let val = read_json_http(&decoded)?
         .ok_or_else(|| json_refusal(StatusCode::BAD_REQUEST, "Change events body must be JSON."))?;
 
@@ -626,7 +666,7 @@ pub(super) async fn openlineage_ingest(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let val = read_json_http(&decoded)?
         .ok_or_else(|| json_refusal(StatusCode::BAD_REQUEST, "Invalid OpenLineage JSON."))?;
 
@@ -702,7 +742,7 @@ pub(super) async fn dbt_artifacts_ingest(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let val = read_json_http(&decoded)?
         .ok_or_else(|| json_refusal(StatusCode::BAD_REQUEST, "Invalid dbt artifacts JSON."))?;
     let Some(obj) = val.as_object() else {
@@ -817,7 +857,7 @@ pub(super) async fn write_dbt_test_metric_rows(
         return Ok(());
     }
     for chunk in rows.chunks(5_000) {
-        write_rows_http(state.ingest_buffer.as_ref(), "MetricItemV3", chunk).await?;
+        write_own_rows_http(state.ingest_buffer.as_ref(), "MetricItemV3", chunk).await?;
     }
     if let Some(service) = state.otlp_service.as_ref() {
         service
@@ -848,7 +888,7 @@ pub(super) async fn write_data_pipeline_metric_rows(
         return Ok(());
     }
     for chunk in rows.chunks(5_000) {
-        write_rows_http(state.ingest_buffer.as_ref(), "MetricItemV3", chunk).await?;
+        write_own_rows_http(state.ingest_buffer.as_ref(), "MetricItemV3", chunk).await?;
     }
     if let Some(service) = state.otlp_service.as_ref() {
         let entries: Vec<MetricTypeEntry> = DATA_PIPELINE_METRICS
@@ -885,7 +925,7 @@ pub(super) async fn kubernetes_cost_ingest(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let val = read_json_http(&decoded)?.ok_or_else(|| {
         json_refusal(
             StatusCode::BAD_REQUEST,
@@ -927,57 +967,27 @@ pub(super) async fn kubernetes_cost_ingest(
         return Ok((StatusCode::OK, Json(json!({}))).into_response());
     }
 
-    let now = Utc::now();
-    let cluster_id =
-        resolve_kubernetes_cluster_id(state.pg_pool.as_ref(), &policy.project_id, cluster_name)
-            .await;
-    // Kept as long as the cluster keeps telemetry, else its project, from the start of each
-    // window (`KubernetesCostIngestService`).
-    let project = match state.otlp_service.as_deref() {
-        Some(otlp) => {
-            otlp.pipeline_config
-                .get_project_config(&policy.project_id, BudgetSignal::Metrics)
-                .await
+    let (cluster_name, report) = (cluster_name.to_string(), obj.clone());
+    // To its end, also when its agent stops waiting: rows stored without their metrics would stay
+    // without them.
+    let stored = tokio::spawn(async move {
+        store_report(&state, &policy.project_id, &cluster_name, &report).await
+    });
+    match stored.await {
+        Ok(Ok(())) => Ok((StatusCode::OK, Json(json!({}))).into_response()),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "a cluster's costs were not stored");
+            Err(json_refusal_with_retry_after(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The costs could not be stored now. Send them again.",
+                5,
+            ))
         }
-        None => ProjectPipelineConfig::default(),
-    };
-    let retention = kubernetes_cost_retention(
-        state.pg_pool.as_ref(),
-        &policy.project_id,
-        &cluster_id,
-        &project,
-    )
-    .await;
-    let (cost_rows, metrics_req) = build_kubernetes_cost_rows_and_metrics(
-        &policy.project_id,
-        &cluster_id,
-        cluster_name,
-        obj,
-        allocations,
-        now,
-        retention.allocation_days,
-    );
-
-    write_rows_http(
-        state.ingest_buffer.as_ref(),
-        "KubernetesCostAllocationV1",
-        &cost_rows,
-    )
-    .await?;
-    if !metrics_req.resource_metrics.is_empty() {
-        // Reserved `oneuptime.kubernetes.cost.*` series, generated here: kept as long as the
-        // cluster's other metrics.
-        ingest_reserved_metrics_kept_from_their_time(
-            state.ingest_buffer.as_ref(),
-            &policy.project_id,
-            &metrics_req,
-            retention.metrics_days,
-        )
-        .await
-        .map_err(map_wire_codec_error)?;
+        Err(error) => {
+            tracing::error!(%error, "a report of a cluster's costs was cut short");
+            Err(unexplained_refusal_response(None))
+        }
     }
-
-    Ok((StatusCode::OK, Json(json!({}))).into_response())
 }
 
 /// A Fivetran delivery (`verifyFivetranDelivery`): its body is read only to check the signature
@@ -1029,6 +1039,7 @@ pub(super) async fn fivetran_webhook_ingest(
     if !verify_hmac_sha256_hex(key.secret_key.as_bytes(), &body, sig) {
         return Err(refuse());
     }
+    wait_for_room(body.len()).await.map_err(too_large_http)?;
     // Signed with the key: it is then checked as every ingest route's is.
     let policy = authenticate_http(
         state.key_store.as_ref(),
@@ -1080,7 +1091,7 @@ pub(super) async fn airbyte_webhook_ingest(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let payload = read_json_http(&decoded)?.unwrap_or_else(|| json!({}));
     if let Some(ref feed_store) = state.feed_store {
         let outcome = feed_store
@@ -1136,7 +1147,7 @@ pub(super) async fn opamp_ingest(
         ));
     }
 
-    let decoded = decode_body_http(&headers, &body, OPAMP_MAX_BYTES, OPAMP_MAX_BYTES, false)?;
+    let decoded = read_body_http(&headers, &body, OPAMP_MAX_BYTES, false).await?;
 
     // HostCollectorAgent.handleMessage: bytes that are not an AgentToServer are answered 400,
     // with an OpAMP error the supervisor can read.
@@ -1244,7 +1255,7 @@ pub(super) async fn dsyms_upload(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let ct = header_str(&headers, "content-type").unwrap_or("");
     let upload = if ct.to_ascii_lowercase().contains("multipart/form-data") {
         let mp = parse_multipart_form(ct, &decoded, state.upload_max_files_per_request)
@@ -1292,34 +1303,26 @@ pub(super) async fn android_agent_log_sessions(
     )
     .await?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
-    let val = read_json_http(&decoded)?.ok_or_else(|| {
-        json_error(
-            StatusCode::BAD_REQUEST,
-            "Send the device's host name (hostName) and the sessions it has, as JSON.",
-        )
-    })?;
-    let host_name = val
-        .get("hostName")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if host_name.is_empty() {
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
+    let val = read_json_http(&decoded)?;
+    let Some((val, request)) = val.and_then(|val| {
+        let request = DeviceLogSessions::parse(&val)?;
+        Some((val, request))
+    }) else {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
             "Send the device's host name (hostName) and the sessions it has, as JSON.",
         ));
-    }
+    };
 
     if let Some(ref feed_store) = state.feed_store {
         let answer = feed_store
-            .exchange_android_log_sessions(&policy.project_id, &host_name, &val)
+            .exchange_android_log_sessions(&policy.project_id, &request)
             .await
             .map_err(|err| {
                 tracing::warn!(
                     project_id = %policy.project_id,
-                    host_name = %host_name,
+                    host_name = %request.host_name(),
                     error = %err,
                     "android log sessions exchange failed"
                 );
@@ -1332,11 +1335,7 @@ pub(super) async fn android_agent_log_sessions(
     }
 
     state.record_side_effect("android-log-sessions", &policy.project_id, val);
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "hostName": host_name, "sessions": [] })),
-    )
-        .into_response())
+    Ok((StatusCode::OK, Json(no_sessions())).into_response())
 }
 
 #[cfg(test)]
@@ -1414,8 +1413,7 @@ mod tests {
         async fn exchange_android_log_sessions(
             &self,
             _project_id: &str,
-            _host_name: &str,
-            _body: &Value,
+            _request: &DeviceLogSessions,
         ) -> Result<Value, FeedStoreError> {
             Err(FeedStoreError::Database("android down".to_string()))
         }

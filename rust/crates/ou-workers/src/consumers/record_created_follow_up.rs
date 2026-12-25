@@ -1,6 +1,6 @@
 //! The follow-up queue of records (`QueueName::RecordCreatedFollowUp`, Node's
 //! `RecordCreatedFollowUpRun`): what a new record, or a change of one, still needs once its write
-//! has answered. Three jobs:
+//! has answered. Four jobs:
 //!
 //! - `RecordCreatedFollowUp`, for a new record: whatever its create had left to do when its server
 //!   stopped; its on-call policies' pages; then its Slack, Microsoft Teams, Mattermost and Matrix
@@ -9,6 +9,8 @@
 //! - `RecordStateChangeFollowUp`: a state change whose writer could not wait for a workspace, such
 //!   as a monitor's evaluation, written in its record's feed and posted in its channels.
 //! - `EpisodeMembersAddedPost`: the records added to an episode at once, in one entry.
+//! - `RecordChangedPaging`: the on-call pages that a change of a record starts, where the server
+//!   that wrote the change did not get to all of them.
 
 use crate::bullmq_cutover::kept_creates::create_kept_by_node;
 use crate::cron::{HandlerError, WorkerJobContext, WorkerJobHandler};
@@ -42,6 +44,8 @@ pub const RECORD_CREATED_FOLLOW_UP_JOB: &str =
 pub const RECORD_STATE_CHANGE_FOLLOW_UP_JOB: &str = "RecordStateChangeFollowUp";
 /// Job name for consolidated episode member-added feed posting.
 pub const EPISODE_MEMBERS_ADDED_POST_JOB: &str = "EpisodeMembersAddedPost";
+/// Job name for the on-call pages that a change of a record starts.
+pub const RECORD_CHANGED_PAGING_JOB: &str = "RecordChangedPaging";
 
 const STATE_CHANGE_LINE_PREFIX: &str = "record-state-change-follow-up:line:";
 const EPISODE_MEMBERS_LINE_PREFIX: &str = "episode-members-added-post:line:";
@@ -57,6 +61,8 @@ pub enum FollowUpHandlerKind {
     RecordStateChange,
     /// Consolidated episode member-added feed posting (`EpisodeMembersAddedPost`).
     EpisodeMembersAdded,
+    /// The on-call pages that a change of a record starts (`RecordChangedPaging`).
+    RecordChanged,
 }
 
 /// Queue consumer for `QueueName::RecordCreatedFollowUp`.
@@ -94,6 +100,10 @@ impl WorkerJobHandler for RecordCreatedFollowUpConsumer {
             }
             FollowUpHandlerKind::RecordStateChange => self.post_state_changes(data).await,
             FollowUpHandlerKind::EpisodeMembersAdded => self.post_members_added(data).await,
+            FollowUpHandlerKind::RecordChanged => match &self.deps.on_call_policy_starter {
+                Some(starter) => starter.page_for_change(data).await.map_err(failed),
+                None => Ok(()),
+            },
         }
     }
 }
@@ -260,16 +270,21 @@ impl RecordCreatedFollowUpConsumer {
         let mut created = Ok(());
         let is_quiet = match data.get("isQuiet").and_then(Value::as_bool) {
             Some(is_quiet) => is_quiet,
-            // The create ended before it said so.
+            // The create ended before it said so. It says so when it comes to its end now.
             None => {
+                let mut said = None;
                 if goes_on_with_create(kind) {
                     created = self.go_on_with_create(&record, id, &row, data).await;
                     let Some(as_it_is_now) = self.read(kind, id).await? else {
                         return Ok(());
                     };
                     row = as_it_is_now;
+                    said = self.what_the_create_said(&record).await?;
                 }
-                self.is_paged_by_episode(&record).await?
+                match said {
+                    Some(is_quiet) => is_quiet,
+                    None => self.is_paged_by_episode(&record).await?,
+                }
             }
         };
 
@@ -328,6 +343,27 @@ impl RecordCreatedFollowUpConsumer {
             .await
             .map(|_| ())
             .map_err(failed)
+    }
+
+    /// Whether the record is quiet, as its create wrote in the running job when it came to its end
+    /// (`record_follow_up::let_go`).
+    async fn what_the_create_said(
+        &self,
+        record: &WorkspaceRecord,
+    ) -> Result<Option<bool>, HandlerError> {
+        let Some(key) = record_created_follow_up_key(record) else {
+            return Ok(None);
+        };
+        let said: Option<Option<bool>> = sqlx::query_scalar(
+            r#"SELECT ("payload"->'data'->>'isQuiet')::boolean FROM "ou_jobs"
+               WHERE "queue" = $1 AND "idempotency_key" = $2 AND "status" = 'running'"#,
+        )
+        .bind(RECORD_FOLLOW_UP_QUEUE)
+        .bind(&key)
+        .fetch_optional(&self.deps.pool)
+        .await
+        .map_err(failed)?;
+        Ok(said.flatten())
     }
 
     async fn read(
@@ -546,6 +582,7 @@ impl RecordCreatedFollowUpConsumer {
             .note_members_not_added(record, &members_not_added)
             .await;
         messaging.post_held_messages(record).await.map_err(failed)?;
+        self.draw_on_call_runs(record).await?;
         // Video calls requested by matching workspace notification rules, after the record's
         // channels, Created card, and held messages (Node's `IncidentService.followUpCreated` /
         // `AlertService.followUpCreated`, #15694). No call for resolved or quiet records.
@@ -559,6 +596,17 @@ impl RecordCreatedFollowUpConsumer {
             messaging.start_video_calls_for_record(record).await;
         }
         Ok(())
+    }
+
+    /// Draws the messages of the runs that page about a record: they waited for its own.
+    async fn draw_on_call_runs(&self, record: &WorkspaceRecord) -> Result<(), HandlerError> {
+        let (Some(starter), Some(table)) =
+            (&self.deps.on_call_policy_starter, record.event_type.table())
+        else {
+            return Ok(());
+        };
+        let id = Uuid::parse_str(&record.id).map_err(failed)?;
+        starter.draw_runs_of_record(table, id).await.map_err(failed)
     }
 
     /// Whether a record with states is in a resolved one; `false` when that cannot be read.

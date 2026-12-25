@@ -8,7 +8,7 @@
 //! Everything here is a pure reading of settings already loaded.
 
 mod email_server;
-mod environment;
+pub(crate) mod environment;
 #[cfg(test)]
 mod tests;
 
@@ -19,14 +19,17 @@ pub use email_server::{
     SMTP_CONFIG_NOT_VALID_MESSAGE,
 };
 pub(crate) use email_server::{js_text, js_truthy};
+pub(crate) use environment::listed;
 pub use environment::{
     is_aws_region, is_mailgun_domain, is_valid_email, read_server_email_environment,
-    ServerEmailEnvironmentReading, SERVER_EMAIL_ENVIRONMENT_VARIABLES,
+    server_email_environment_answer, ServerEmailEnvironmentReading,
+    SERVER_EMAIL_ENVIRONMENT_VARIABLES,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use ou_auth::server_sending::{email_config_problem, ServerEmailConfig};
 use ou_delivery_ledger::DeliveryProvider;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -34,14 +37,11 @@ use thiserror::Error;
 use crate::email_address::is_valid_email_address;
 use crate::email_providers::MailgunRegion;
 use crate::handlebars::{is_js_space, js_number_to_string};
+use crate::installation_brand::installation_brand;
 use ou_db_pg::typed_values::{
     hostname_from_text, is_valid_hostname, is_valid_port, port_from_text, refused_value,
     url_from_string,
 };
-
-/// OneUptime's own name, which an email is from when its settings name nobody
-/// (`ProductBrandingText.getProductName` on a server that is not renamed).
-pub const DEFAULT_FROM_NAME: &str = "OneUptime";
 
 /// What everyone but the server's admin reads while the server's email is not set up
 /// (`SERVER_EMAIL_NOT_SET_UP_MESSAGE`): the project's Email Log, the on-call log, the
@@ -422,6 +422,58 @@ impl ServerEmailSettingsRead {
             problem: None,
         }
     }
+
+    /// What the server's email goes out through, by the name an administrator knows it by: the
+    /// mail server's host, or the provider's name.
+    pub fn sent_through(&self) -> Option<String> {
+        ServerEmailConfig::from(self.settings.as_ref()?).sent_through()
+    }
+
+    /// What is missing before the server can send email, in the words the Admin Dashboard's
+    /// setup page has for it; `None` when nothing is.
+    pub fn set_up_problem(&self) -> Option<String> {
+        if self.problem.is_some() {
+            return self.problem.clone();
+        }
+        let settings = self.settings.as_ref().map(ServerEmailConfig::from);
+        email_config_problem(&settings.unwrap_or_default())
+    }
+}
+
+impl From<&ServerEmailSettings> for ServerEmailConfig {
+    fn from(settings: &ServerEmailSettings) -> Self {
+        let settings = settings.clone();
+        Self {
+            email_server_type: settings.email_server_type,
+            smtp_transport_type: settings.smtp_transport_type,
+            smtp_auth_type: settings.smtp_auth_type,
+            smtp_host: settings.smtp_host,
+            smtp_port: settings.smtp_port.map(i32::from),
+            smtp_username: settings.smtp_username,
+            smtp_password: settings.smtp_password,
+            smtp_from_email: settings.smtp_from_email,
+            smtp_from_name: settings.smtp_from_name,
+            smtp_client_id: settings.smtp_client_id,
+            smtp_client_secret: settings.smtp_client_secret,
+            smtp_token_url: settings.smtp_token_url,
+            sendgrid_api_key: settings.sendgrid_api_key,
+            sendgrid_from_email: settings.sendgrid_from_email,
+            sendgrid_from_name: settings.sendgrid_from_name,
+            amazon_ses_authentication_type: settings.amazon_ses_authentication_type,
+            amazon_ses_access_key_id: settings.amazon_ses_access_key_id,
+            amazon_ses_secret_access_key: settings.amazon_ses_secret_access_key,
+            amazon_ses_region: settings.amazon_ses_region,
+            amazon_ses_from_email: settings.amazon_ses_from_email,
+            mailgun_api_key: settings.mailgun_api_key,
+            mailgun_domain: settings.mailgun_domain,
+            mailgun_from_email: settings.mailgun_from_email,
+            postmark_server_token: settings.postmark_server_token,
+            postmark_from_email: settings.postmark_from_email,
+            resend_api_key: settings.resend_api_key,
+            resend_from_email: settings.resend_from_email,
+            server_sending_health: None,
+        }
+    }
 }
 
 /// Why the server's settings cannot send an email: a setting left blank or wrong, in
@@ -608,13 +660,12 @@ pub fn global_email_provider_server(
         if from_email.trim_matches(is_js_space).is_empty() {
             return Err(not_set("From Email"));
         }
-        let from_name = trimmed(from_name);
-        let from_name = if from_name.is_empty() {
-            DEFAULT_FROM_NAME
-        } else {
-            from_name
+        // Where the settings name nobody, it is from the installation.
+        let from_name = match trimmed(from_name) {
+            "" => installation_brand().name().to_owned(),
+            name => name.to_owned(),
         };
-        Ok((from_email, from_name.to_string()))
+        Ok((from_email, from_name))
     };
     let base = |(from_email, from_name): (String, String)| EmailServer {
         transport_type,

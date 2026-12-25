@@ -1,4 +1,6 @@
+use super::test_round::openstack_dry_run;
 use super::*;
+use chrono::Duration as ChronoDuration;
 use ou_testkit::tool_schemas::lists_without_items;
 
 /// `#17310`: a model's provider refuses the whole round for one list, in whichever tool, that does
@@ -352,7 +354,7 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
 
     sqlx::query(
         r#"INSERT INTO "CloudAccount" ("_id", version, "projectId", name, provider, "accountId", environment, "aiRemediationMode", "isAiInvestigationEnabled", "isAiLogReadEnabled")
-           VALUES ($1, 1, $2, 'AWS Prod', 'AWS', '123456789012', 'Production', 'Automatic', TRUE, TRUE)"#,
+           VALUES ($1, 1, $2, 'AWS Prod', 'aws', '123456789012', 'Production', 'Automatic', TRUE, TRUE)"#,
     )
     .bind(aws_id).bind(project_id).execute(&pool).await?;
     sqlx::query(
@@ -411,39 +413,17 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
             );
         }
         if script.contains("dry-run") {
-            if script.contains("11111111-1111-1111-1111-111111111111") {
-                return (
-                    true,
-                    json!({ "kind": "changes", "instanceCount": 2, "incomplete": true, "projects": [] }).to_string(),
-                    None,
-                );
-            }
-            if script.contains("22222222-2222-2222-2222-222222222222") {
-                return (
-                    true,
-                    json!({
-                        "kind": "changes",
-                        "instanceCount": 1,
-                        "targets": [{ "kind": "instance", "id": "22222222-2222-2222-2222-222222222222", "projectId": "protected-proj", "hosts": ["compute-01"] }]
-                    })
-                    .to_string(),
-                    None,
-                );
-            }
             if script.contains("33333333-3333-3333-3333-333333333333") {
                 return (false, String::new(), Some("nova API timeout".to_string()));
             }
-            return (
-                true,
-                json!({
-                    "kind": "changes",
-                    "instanceCount": 1,
-                    "projects": [{ "id": "p-ok", "name": "Prod", "instanceCount": 1 }],
-                    "targets": [{ "target": "instance:44444444-4444-4444-4444-444444444444", "projectId": "p-ok", "hosts": ["compute-02"] }]
-                })
-                .to_string(),
-                None,
-            );
+            let is_incomplete = script.contains("11111111-1111-1111-1111-111111111111");
+            let is_protected = script.contains("22222222-2222-2222-2222-222222222222");
+            let answer = openstack_dry_run(|reach| {
+                reach.is_complete = !is_incomplete;
+                reach.would_be_refused = is_protected
+                    .then(|| "project:protected-proj is one of its protected targets.".to_string());
+            });
+            return (true, answer, None);
         }
         if script.contains("fail-end") {
             return (
@@ -681,7 +661,6 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
         resources: vec![os_target.clone(), aws_target.clone()],
         held_resources: vec![("held-host".to_string(), "verifying".to_string())],
         breaker_tripped_resources: vec!["tripped-host".to_string()],
-        is_cluster_round: true,
     });
     let s_tools = suggest_tk.run_tools();
     assert_lists_say_what_is_in_them(&s_tools);
@@ -860,7 +839,7 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
     assert!(
         rollback_tool
             .execute(&obj(
-                json!({ "changeId": change_direct.to_string(), "rationale": "Revert" })
+                json!({ "changeId": change_direct.to_string(), "reason": "Revert" })
             ))
             .await
             .success
@@ -889,7 +868,6 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
         resources: vec![os_target, aws_target],
         held_resources: Vec::new(),
         breaker_tripped_resources: Vec::new(),
-        is_cluster_round: true,
     });
     let a_tools = auto_tk.run_tools();
     assert_lists_say_what_is_in_them(&a_tools);
@@ -938,45 +916,25 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
         gitops_ref
     );
 
-    assert!(
-        !exec_tool
+    // Its agent would refuse the second. What the first and the third touch it could not read,
+    // which it does again before it changes them.
+    for (instance, runs) in [
+        ("11111111-1111-1111-1111-111111111111", true),
+        ("22222222-2222-2222-2222-222222222222", false),
+        ("33333333-3333-3333-3333-333333333333", true),
+    ] {
+        let reboot = exec_tool
             .execute(&obj(json!({
                 "stepType": "ResourceCommand",
                 "resourceType": "OpenStackCloud",
                 "resourceId": os_id.to_string(),
-                "command": "openstack server reboot --soft 11111111-1111-1111-1111-111111111111",
+                "command": format!("openstack server reboot --soft {instance}"),
                 "rationale": "reboot",
                 "expectedEffect": "reboots"
             })))
-            .await
-            .success
-    );
-    assert!(
-        !exec_tool
-            .execute(&obj(json!({
-                "stepType": "ResourceCommand",
-                "resourceType": "OpenStackCloud",
-                "resourceId": os_id.to_string(),
-                "command": "openstack server reboot --soft 22222222-2222-2222-2222-222222222222",
-                "rationale": "reboot",
-                "expectedEffect": "reboots"
-            })))
-            .await
-            .success
-    );
-    assert!(
-        !exec_tool
-            .execute(&obj(json!({
-                "stepType": "ResourceCommand",
-                "resourceType": "OpenStackCloud",
-                "resourceId": os_id.to_string(),
-                "command": "openstack server reboot --soft 33333333-3333-3333-3333-333333333333",
-                "rationale": "reboot",
-                "expectedEffect": "reboots"
-            })))
-            .await
-            .success
-    );
+            .await;
+        assert_eq!(reboot.success, runs, "{reboot:?}");
+    }
     assert!(!exec_tool.execute(&obj(json!({
         "stepType": "ResourceCommand",
         "resourceType": "AwsAccount",
@@ -1025,7 +983,6 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
         resources: auto_tk.config.resources.clone(),
         held_resources: Vec::new(),
         breaker_tripped_resources: Vec::new(),
-        is_cluster_round: true,
     });
     let e_tools = exec_tk.run_tools();
     let live_exec = e_tools
@@ -1177,7 +1134,6 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
             resources: auto_tk.config.resources.clone(),
             held_resources: Vec::new(),
             breaker_tripped_resources: Vec::new(),
-            is_cluster_round: false,
         })
     };
 
@@ -1432,7 +1388,6 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
         resources: Vec::new(),
         held_resources: vec![("prod-aws".to_string(), "Incident #2".to_string())],
         breaker_tripped_resources: vec!["staging-aws".to_string()],
-        is_cluster_round: false,
     });
     let listed = list_tk.list_targets().await;
     assert!(listed.success);
@@ -1446,11 +1401,16 @@ async fn toolkit_full_lifecycle_validation_revocation_gitops_openstack_and_rollb
     let bad_cid = list_tk
         .roll_back_change(&obj(json!({ "changeId": "not-a-uuid" })))
         .await;
-    assert!(!bad_cid.success && bad_cid.text.contains("Invalid changeId"));
+    assert!(
+        !bad_cid.success
+            && bad_cid
+                .text
+                .contains("changeId must be the id of a recorded change")
+    );
     let no_ch = list_tk
         .roll_back_change(&obj(json!({ "changeId": Uuid::new_v4().to_string() })))
         .await;
-    assert!(!no_ch.success && no_ch.text.contains("not available"));
+    assert!(!no_ch.success && no_ch.text.contains("keeps no recorded changes"));
 
     responder_handle.abort();
     Ok(())

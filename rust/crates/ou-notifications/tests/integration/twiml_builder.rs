@@ -3,10 +3,12 @@
 //! `CallService.generateFittedTwiml` fits it.
 
 use ou_markdown::{utf16_len, MAX_CALL_TWIML_LENGTH, TRUNCATED_TEXT_NOTE_PLAIN};
-use ou_notifications::{build_twiml_for_call, resolve_spoken_voice, TwimlStep};
+use ou_notifications::voice_sms::CallSentence;
+use ou_notifications::{build_twiml_for_call, TwimlStep};
 
 const DOC_START: &str = r#"<?xml version="1.0" encoding="UTF-8"?><Response>"#;
-const SAY: &str = r#"<Say voice="Polly.Joanna" language="en-US">"#;
+/// By the account's own voice, as none was chosen.
+const SAY: &str = "<Say>";
 
 fn say(message: &str) -> TwimlStep {
     TwimlStep::Say {
@@ -76,6 +78,65 @@ fn prompt_without_no_input_words_says_nothing_after_it() {
     assert_eq!(blank, none);
 }
 
+/// Whoever wakes up from the call hears what matters most a second time, and a key is taken from
+/// the first word on.
+#[test]
+fn what_matters_most_is_said_again_before_the_question_is_asked_again() {
+    let sentence = |text: &str| CallSentence {
+        text: text.to_owned(),
+        ..CallSentence::default()
+    };
+    let steps = [
+        TwimlStep::SayAndAsk {
+            sentences: vec![
+                sentence("This is a call from Acme."),
+                CallSentence {
+                    record_number: Some("INC-42".to_owned()),
+                    is_repeated: true,
+                    ..sentence("A new incident has been created: INC-42.")
+                },
+                CallSentence {
+                    is_after_question: true,
+                    is_repeated: true,
+                    ..sentence("Checkout is down.")
+                },
+                CallSentence {
+                    is_after_question: true,
+                    ..sentence("Alice Kim says: Please look.")
+                },
+            ],
+            question: "Press 1 to acknowledge.".to_owned(),
+            action_url: "https://oneuptime.example/keypad?t=1&a=ack".to_owned(),
+            timeout_seconds: 10,
+            no_input_message: "You did not press a key. Good bye.".to_owned(),
+        },
+        TwimlStep::Hangup,
+    ];
+    let said = |sentences: &[&str]| {
+        let sentences = sentences.iter().map(|text| format!("{SAY}{text}</Say>"));
+        sentences.collect::<String>()
+    };
+    let first = said(&[
+        "This is a call from Acme.",
+        "A new incident has been created: I N C 42.",
+        "Press 1 to acknowledge.",
+        "Checkout is down.",
+        "Alice Kim says: Please look.",
+    ]);
+    let again = said(&[
+        "A new incident has been created: I N C 42.",
+        "Checkout is down.",
+        "Press 1 to acknowledge.",
+    ]);
+    let no_key = said(&["You did not press a key. Good bye."]);
+    assert_eq!(
+        twiml(&steps),
+        format!(
+            "{DOC_START}<Gather input=\"dtmf\" numDigits=\"1\" timeout=\"10\" action=\"https://oneuptime.example/keypad?t=1&amp;a=ack\" method=\"POST\" finishOnKey=\"\">{first}<Pause length=\"5\"/>{again}</Gather>{no_key}<Hangup/></Response>"
+        )
+    );
+}
+
 #[test]
 fn text_without_words_is_no_say_at_all() {
     // Node CallTwimlSpeech.ts sayInto: `if (!text.trim()) return;`.
@@ -139,9 +200,17 @@ fn attributes_escape_quotes_and_whitespace() {
 }
 
 #[test]
-fn voice_attribute_is_escaped() {
-    let xml = build_twiml_for_call(&[say("Hi")], "en", Some("Polly.\"Joey\""));
-    assert!(xml.contains(r#"<Say voice="Polly.&quot;Joey&quot;" language="en-US">Hi</Say>"#));
+fn only_a_voice_that_twilio_has_is_asked_for() {
+    for (voice, say_hi) in [
+        (
+            "Polly.Joanna-Neural",
+            r#"<Say voice="Polly.Joanna-Neural" language="en-US">Hi</Say>"#,
+        ),
+        ("Polly.Nobody", "<Say>Hi</Say>"),
+    ] {
+        let xml = build_twiml_for_call(&[say("Hi")], "en", Some(voice));
+        assert_eq!(xml, format!("{DOC_START}{say_hi}</Response>"));
+    }
 }
 
 #[test]
@@ -241,40 +310,4 @@ fn twiml_whose_markup_alone_is_over_the_limit_is_left_as_it_is() {
     let xml = twiml(&steps);
     assert!(utf16_len(&xml) > MAX_CALL_TWIML_LENGTH);
     assert!(xml.contains(">Press 1.</Say>"));
-}
-
-#[test]
-fn spoken_voice_follows_the_language_and_falls_back_to_english() {
-    let cases = [
-        ("", "Polly.Joanna", "en-US"),
-        ("EN-us", "Polly.Joanna", "en-US"),
-        ("en-gb", "Polly.Amy", "en-GB"),
-        ("de", "Polly.Vicki", "de-DE"),
-        ("fr-FR", "Polly.Lea", "fr-FR"),
-        ("es", "Polly.Lucia", "es-ES"),
-        ("pt-br", "Polly.Camila", "pt-BR"),
-        ("ja", "Polly.Mizuki", "ja-JP"),
-        (" zh ", "Polly.Zhiyu", "cmn-CN"),
-    ];
-    for (language, voice, tag) in cases {
-        let spoken = resolve_spoken_voice(language, None);
-        assert_eq!(
-            (spoken.voice.as_str(), spoken.language.as_str()),
-            (voice, tag)
-        );
-        assert!(!spoken.fell_back_to_english);
-    }
-    let persian = resolve_spoken_voice("fa", Some("Polly.Dora"));
-    assert_eq!(persian.voice, "Polly.Joanna");
-    assert_eq!(persian.language, "en-US");
-    assert!(persian.fell_back_to_english);
-}
-
-#[test]
-fn preferred_voice_is_used_unless_blank() {
-    assert_eq!(
-        resolve_spoken_voice("de", Some(" Polly.Hans ")).voice,
-        "Polly.Hans"
-    );
-    assert_eq!(resolve_spoken_voice("de", Some("  ")).voice, "Polly.Vicki");
 }

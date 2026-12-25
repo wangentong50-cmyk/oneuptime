@@ -3,7 +3,12 @@
 //! Dashboard then reads through the CRUD API - every model call through the project's AI
 //! service (`ProjectLlm`) with the provider asked for, never the server's static provider.
 
+mod addresses_shown;
+mod docs_questions;
 mod mcp_changes;
+mod pull_requests;
+mod tools_sent;
+mod workflow_changes;
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
@@ -178,7 +183,7 @@ impl ProjectLlm for ScriptedProjectLlm {
             Reply::Call(tool, arguments) => Ok(logged(
                 &request,
                 "",
-                Some(vec![scripted_call(tool, arguments)]),
+                Some(vec![scripted_call(&request, tool, arguments)]),
             )),
             Reply::Calls(calls) => Ok(logged(
                 &request,
@@ -186,7 +191,7 @@ impl ProjectLlm for ScriptedProjectLlm {
                 Some(
                     calls
                         .into_iter()
-                        .map(|(tool, arguments)| scripted_call(tool, arguments))
+                        .map(|(tool, arguments)| scripted_call(&request, tool, arguments))
                         .collect(),
                 ),
             )),
@@ -194,10 +199,20 @@ impl ProjectLlm for ScriptedProjectLlm {
     }
 }
 
-/// A call of `tool` the scripted model makes, with these arguments (JSON).
-fn scripted_call(tool: &str, arguments: &str) -> LLMToolCall {
+/// A call of `tool` the scripted model makes in answer to `request`, with these arguments
+/// (JSON). Its id is one no earlier call of the turn has: `call-<tool>`, then `call-<tool>-2`.
+fn scripted_call(request: &AiLogRequest, tool: &str, arguments: &str) -> LLMToolCall {
+    let earlier = request
+        .messages
+        .iter()
+        .flat_map(|message| message.tool_calls.iter().flatten())
+        .filter(|call| call.name == tool)
+        .count();
     LLMToolCall {
-        id: format!("call-{tool}"),
+        id: match earlier {
+            0 => format!("call-{tool}"),
+            _ => format!("call-{tool}-{}", earlier + 1),
+        },
         name: tool.to_string(),
         arguments: serde_json::from_str::<Value>(arguments)
             .ok()
@@ -229,6 +244,7 @@ impl ObservabilityToolExecutor for RecordingTools {
             text: TOOL_ROWS.to_string(),
             row_count: Some(1),
             error_message: None,
+            details: None,
         })
     }
 }
@@ -1073,13 +1089,20 @@ async fn no_question_offers_a_tool_that_openai_refuses() -> TestResult {
     .bind(f.project)
     .execute(&f.pool)
     .await?;
-    for mode in ["AskForApproval", "AutoRun", "ReadOnly"] {
-        let question = json!({ "content": "Which incidents are open?", "permissionMode": mode });
+    // Every tool of each mode, then some of them with the one that names the others.
+    let every_tool = "Give me a complete overview of the project";
+    for (mode, content) in [
+        ("AskForApproval", every_tool),
+        ("AutoRun", every_tool),
+        ("ReadOnly", every_tool),
+        ("AskForApproval", "Which incidents are open?"),
+    ] {
+        let question = json!({ "content": content, "permissionMode": mode });
         let asked = f.ask(question).await?;
         assert_eq!(f.finished(asked.run).await?, "Completed", "{mode}");
     }
     let calls = f.llm.calls_of(OBSERVABILITY_CHAT_FEATURE);
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     for tool in calls.iter().flat_map(|call| call.tools.iter().flatten()) {
         let refused = lists_without_items(&tool.input_schema);
         assert!(refused.is_empty(), "{}: {refused:?}", tool.name);
@@ -3517,6 +3540,7 @@ fn reading_traces() -> Vec<Reply> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_members_trace_tools_leave_out_the_company_ai_tools_chats() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    crate::shared_reads::install();
     let (ch_db, clickhouse) =
         ou_testkit::or_skip!(ou_db_ch::testing::fresh_clickhouse_tables(&["SpanItemV3"]).await?);
     let server = ch_db.server();
@@ -3613,7 +3637,7 @@ async fn a_members_trace_tools_leave_out_the_company_ai_tools_chats() -> TestRes
     let chat = told_for(&f.llm, "call-get_trace");
     assert!(!chat.contains("refund"), "{chat}");
     assert!(!chat.contains(&assistant.to_string()), "{chat}");
-    assert!(chat.contains(r#""count":0"#), "{chat}");
+    assert!(chat.contains("(0 spans)\n(no data found)"), "{chat}");
 
     // The project's owner reads them, as Node let them.
     let asked = f.ask(the_question("Is the checkout slow?")).await?;

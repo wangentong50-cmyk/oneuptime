@@ -1,4 +1,5 @@
 use super::*;
+use ou_notifications::{set_installation_brand, InstallationBrand};
 
 // ============================================================================
 // Test pages answered from the On-Call app (OnCallTestPageAPI.ts)
@@ -372,7 +373,7 @@ async fn acting_on_another_member_asks_who_may_send_them_a_setup_reminder() -> T
         .post(
             "/on-call-readiness/send-setup-reminder",
             Who::Member,
-            json!({ "userId": THIRD }),
+            json!({ "userIds": [THIRD] }),
         )
         .await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -401,7 +402,7 @@ async fn acting_on_another_member_asks_who_may_send_them_a_setup_reminder() -> T
         .post(
             "/on-call-readiness/send-setup-reminder",
             Who::OnCallAdmin,
-            json!({ "userId": THIRD }),
+            json!({ "userIds": [THIRD] }),
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -481,8 +482,9 @@ async fn a_policy_is_tested_by_who_may_edit_it_and_only_in_its_project() -> Test
         .await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(message_of(&body), NOT_AUTHORIZED);
-    // A monitor referencing a foreign policy cannot be drilled even by a Project Admin, and nothing pages.
-    w.drill_monitor(&[POLICY, FOREIGN_POLICY]).await?;
+    // Another project's policy that a monitor names is never paged: a failure that names no
+    // other has nobody to page.
+    w.drill_monitor(&[FOREIGN_POLICY]).await?;
     let (status, body) = w
         .post(
             "/on-call-test-page/fire-drill/start",
@@ -490,14 +492,14 @@ async fn a_policy_is_tested_by_who_may_edit_it_and_only_in_its_project() -> Test
             drill.clone(),
         )
         .await?;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(message_of(&body), NOT_AUTHORIZED);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(w.store.list_execution_logs(PROJ).await?.is_empty());
     assert!(w.store.list_execution_logs(OTHER_PROJ).await?.is_empty());
     assert!(w.dispatcher.sent().is_empty());
 
-    // A project member may edit policies, so tests one, and drills it once the monitor only references own-project policies.
-    w.drill_monitor(&[POLICY]).await?;
+    // A project member may edit policies, so tests one, and drills it: the policy of another
+    // project named next to it does not keep them from it, and is not paged.
+    w.drill_monitor(&[POLICY, FOREIGN_POLICY]).await?;
     let (status, body) = w
         .post("/on-call-test-page/page-policy", Who::Member, test)
         .await?;
@@ -523,6 +525,7 @@ async fn a_policy_is_tested_by_who_may_edit_it_and_only_in_its_project() -> Test
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["startedByUserId"], MEMBER);
+    assert!(w.store.list_execution_logs(OTHER_PROJ).await?.is_empty());
     Ok(())
 }
 
@@ -796,7 +799,7 @@ impl NotificationDispatcher for PagerThatSaysWhy {
     async fn dispatch_setup_reminder(
         &self,
         _project_id: &str,
-        _user_id: &str,
+        _person: &PersonReadiness,
     ) -> Result<(), DomainError> {
         Ok(())
     }
@@ -851,6 +854,50 @@ async fn a_pager_that_says_why_a_page_did_not_go_out_is_left_to_say_it() -> Test
     Ok(())
 }
 
+/// What a link in a message opens shows the installation's own logo, or its name where it has no
+/// logo, and names it in what it says.
+async fn the_page_of_a_link_shows_the_installation_s_logo_and_name() -> TestResult {
+    let w = world().await?;
+    let (_, message) = w.test_page_to(MEMBER).await?;
+    let token = w.page_token(&message)?;
+    let links = "/user-notification-log-timeline";
+    let test_page = format!("{links}/acknowledge-page/{message}?pageToken={token}");
+    let removed = format!("{links}/pass-on-page/{}", Uuid::new_v4());
+
+    let own = |logo: Option<&str>| InstallationBrand {
+        product_name: Some("Acme & Sons".to_string()),
+        logo_url: logo.map(str::to_string),
+        icon_url: Some("/api/branding/favicon".to_string()),
+    };
+    let logo = r#"<img src="/api/branding/logo" alt="Acme &amp; Sons">"#;
+    for (brand, name, at_the_top) in [
+        (InstallationBrand::default(), "OneUptime", "OneUptime"),
+        (own(None), "Acme &amp; Sons", "Acme &amp; Sons"),
+        (own(Some("/api/branding/logo")), "Acme &amp; Sons", logo),
+    ] {
+        let has_icon = brand.icon_url.is_some();
+        set_installation_brand(Arc::new(move || brand.clone()));
+        for (page, says) in [
+            (&test_page, format!("you received this {name} test page.")),
+            (
+                &removed,
+                format!("or open {name} to see what is paging you."),
+            ),
+            (&removed, format!(">Open {name}</a>")),
+        ] {
+            let (_, answer) = w.get(page, Who::Anonymous).await?;
+            let html = answer.as_str().ok_or("expected HTML")?;
+            assert!(html.contains(&says), "{says}: {html}");
+            let top = format!(r#"data-testid="product-logo">{at_the_top}</div>"#);
+            assert!(html.contains(&top), "{top}: {html}");
+            assert_eq!(html.contains("OneUptime"), name == "OneUptime", "{html}");
+            let icon = r#"<link rel="icon" href="/api/branding/favicon">"#;
+            assert_eq!(html.contains(icon), has_icon, "{html}");
+        }
+    }
+    Ok(())
+}
+
 ou_domain_incidents::twin_tests!(
     a_test_page_is_acknowledged_only_by_its_own_person_signed_in,
     a_test_page_is_written_before_it_is_sent_and_says_whom_it_reached,
@@ -864,4 +911,5 @@ ou_domain_incidents::twin_tests!(
     a_pager_that_says_why_a_page_did_not_go_out_is_left_to_say_it,
     a_server_that_cannot_page_says_no_page_went_out,
     acting_on_another_member_asks_who_may_send_them_a_setup_reminder,
+    the_page_of_a_link_shows_the_installation_s_logo_and_name,
 );

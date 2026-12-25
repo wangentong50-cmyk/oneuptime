@@ -66,6 +66,11 @@ const LISTED: &[(&str, usize, &str)] = &[
         "the schema of a connected server's tool, not on linear_regexp yet",
     ),
     (
+        "rust/crates/ou-ai/src/ask_ai/tool_choice.rs",
+        1,
+        "the file's own patterns",
+    ),
+    (
         "rust/crates/ou-ai/src/auto_remediation/command_policy.rs",
         1,
         "the file's own patterns",
@@ -111,16 +116,6 @@ const LISTED: &[(&str, usize, &str)] = &[
         "the file's own patterns",
     ),
     (
-        "rust/crates/ou-ai/src/toolbox/data_obs_and_rules.rs",
-        2,
-        "the patterns of a rule Ask AI saves, not on linear_regexp yet",
-    ),
-    (
-        "rust/crates/ou-ai/src/toolbox/data_security_writes.rs",
-        1,
-        "the patterns of a rule Ask AI saves, not on linear_regexp yet",
-    ),
-    (
         "rust/crates/ou-analytics-api/src/promql_loki/label_matchers.rs",
         1,
         "a query's label matcher, which Prometheus reads as RE2",
@@ -141,11 +136,6 @@ const LISTED: &[(&str, usize, &str)] = &[
         "a pattern the file writes from parts of its own",
     ),
     (
-        "rust/crates/ou-domain-core/src/monitors_probes/service_and_k8s_queries.rs",
-        1,
-        "a query's label matcher, which Prometheus reads as RE2",
-    ),
-    (
         "rust/crates/ou-domain-incidents/src/postmortem_note_action_items.rs",
         8,
         "patterns the file writes from parts of its own",
@@ -154,11 +144,6 @@ const LISTED: &[(&str, usize, &str)] = &[
         "rust/crates/ou-domain-platform/src/data_observability/bi/tables.rs",
         1,
         "the file's own patterns",
-    ),
-    (
-        "rust/crates/ou-domain-platform/src/data_security/actions/rules.rs",
-        2,
-        "the patterns of a rule an AI drafts, not on linear_regexp yet",
     ),
     (
         "rust/crates/ou-domain-platform/src/data_security/ai/group_names.rs",
@@ -201,6 +186,11 @@ const LISTED: &[(&str, usize, &str)] = &[
         "the patterns of the syslog catalog",
     ),
     (
+        "rust/crates/ou-notifications/src/whose_failure.rs",
+        1,
+        "the file's own patterns",
+    ),
+    (
         "rust/crates/ou-ops/src/doctor/logs_and_bundle.rs",
         11,
         "patterns the file writes from parts of its own",
@@ -216,14 +206,9 @@ const LISTED: &[(&str, usize, &str)] = &[
         "the file's own patterns",
     ),
     (
-        "rust/crates/ou-sandbox/src/js/regexp.rs",
-        2,
-        "a JavaScript regular expression, translated: what linear_regexp runs",
-    ),
-    (
-        "rust/crates/ou-sandbox/src/js/regexp_linear.rs",
+        "rust/crates/ou-sandbox/src/js/regexp_automaton.rs",
         1,
-        "a JavaScript regular expression without its look-arounds",
+        "a JavaScript regular expression, read as one: what linear_regexp runs",
     ),
     (
         "rust/crates/ou-security/src/connector_normalizers/crowdsec_scenarios.rs",

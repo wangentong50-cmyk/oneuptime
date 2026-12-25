@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## Update a probe
 
 A probe runs the release of the image it was started from. To update it, start it again with the same probe ID and key from the image of the release OneUptime runs, `oneuptime/probe:{{PROBE_IMAGE_TAG}}`. The `oneuptime/probe:release` image is always the newest release, which can be newer than a self-hosted OneUptime.
@@ -636,7 +647,7 @@ A probe makes outbound connections only, unless you turn on a listener, or keep 
 
 Inside a container, a port is reachable from other machines only with host networking or when you publish it.
 
-The syslog receiver forwards at most `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` messages a minute, `600` by default. Past that it still forwards the messages it reads as network events, up to as many again, drops the rest, and logs how many it dropped.
+The syslog receiver forwards at most `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` messages a minute, `600` by default. Past that it still forwards the messages of a device that sent less than a tenth of that, up to as many again, and those it reads as network events, up to as many again. It drops the rest, and logs how many it dropped and which address sent the most.
 
 While OneUptime cannot be reached, also when the probe starts before OneUptime does, the probe keeps the SNMP traps, syslog messages and flow records that come in, and sends them once OneUptime answers, the oldest first. It keeps up to 2,000 traps, 5,000 messages and 15,000 flow records, fewer when they are large; past that it drops the oldest and logs how many. They are only in the probe's memory, so restarting the probe loses them.
 
@@ -653,11 +664,11 @@ Once the probe reaches OneUptime again, you can read the same on its page, witho
 :::steps
 #### Read the environment block printed at startup
 
-Every probe prints one JSON block at boot with the OneUptime URL it is using, its request deadline, its proxy settings, the DNS resolvers it inherited, the Node/OS version, and whether TLS verification has been disabled. Its page shows it under **Startup Settings**. Include this block whenever you report a problem.
+Every probe prints its settings at boot, in a line that starts with `Settings of this probe`: the OneUptime URL it is using, its request deadline, its proxy settings, the DNS resolvers it inherited, its version and the operating system it runs on. Its page shows them under **Startup Settings**. Include them whenever you report a problem.
 
 #### Find the failure report
 
-Every failed request to OneUptime logs a block containing `stalledAt` and `whatThisMeans`. `stalledAt` is the phase the request never got past:
+Every failed request to OneUptime logs a line with `stalledAt` and what that means. `stalledAt` is the phase the request never got past:
 
 | `stalledAt` | What it means |
 | --- | --- |
@@ -668,8 +679,6 @@ Every failed request to OneUptime logs a block containing `stalledAt` and `whatT
 | `WaitingForServerResponse` | The request was delivered and the server sent nothing back. **The probe's network is fine** — check the OneUptime server, its load balancer and its reverse proxy. |
 | `ResponseBody` | The server started answering and stalled part-way through. |
 | `Unknown` | The probe could not tell where the request stopped. The connectivity self-test below is the next thing to read. |
-
-The same block also reports `deadlineOverrunInMs`. If a 45000ms deadline took much longer than 45000ms of wall clock, the probe process itself was blocked — check `probeProcess.eventLoopMaxDriftInMs` in the block before investigating the network.
 
 #### Read the connectivity self-test
 

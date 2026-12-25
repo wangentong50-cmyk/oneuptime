@@ -1266,7 +1266,7 @@ fn a_protected_column_hidden_under_a_composite_key_reaches_no_sql(
         false,
         &mut b,
     );
-    let refused = "Unknown query column 'filterGroups' on 'ApiKey'.";
+    let refused = "Invalid column on API Key - filterGroups. Column does not exist.";
     assert_eq!(compiled, Err(DbError::BadData(refused.to_string())));
     Ok(())
 }
@@ -1663,7 +1663,7 @@ fn billing_gates_multi_tenant_withholding_create_update_and_sort(
         400
     );
 
-    // 4. Cross-tenant query pin prevents reading P2 when authenticated for P1
+    // 4. A read that names P2 reads P1, the project of the request
     let p1_owner = user_with_perms(P1, vec![UserPermission::allow("ProjectOwner")]);
     let p2_query = json!({"projectId": P2});
     let p2_query = p2_query.as_object().ok_or("obj")?;
@@ -1676,10 +1676,8 @@ fn billing_gates_multi_tenant_withholding_create_update_and_sort(
         DatabaseRequestType::Read,
         None,
     )?;
-    assert_eq!(
-        xtenant.branches[0].scope_predicates,
-        vec![ScopePredicate::False]
-    );
+    assert_eq!(xtenant.branches[0].query["projectId"], json!(P1));
+    assert!(xtenant.branches[0].scope_predicates.is_empty());
 
     // 5. Create strips server-owned & retired columns into fields_left_out; Update refuses them 400!
     let incident_data =
@@ -2091,21 +2089,17 @@ fn exhaustive_rbac_security_matrix() -> Result<(), Box<dyn std::error::Error>> {
             .http_status(),
         400
     );
-    // Cross-tenant projectId on create -> 422
-    assert_eq!(
-        rbac.check_create_permission(
-            incident,
-            json!({"projectId": P2, "title": "cross"})
-                .as_object()
-                .ok_or("obj")?,
-            &owner,
-            vec![]
-        )
-        .err()
-        .ok_or("422")?
-        .http_status(),
-        422
-    );
+    // Another project's id on a create -> saved in the request's project
+    for named in [
+        json!(P2),
+        json!({ "_type": "ObjectID", "value": P2 }),
+        json!("my-project"),
+    ] {
+        let sent = object(json!({ "projectId": named, "title": "cross" }));
+        let created = rbac.check_create_permission(incident, &sent, &owner, vec![])?;
+        assert_eq!(created.data["projectId"], json!(P1), "{named}");
+        assert!(created.fields_left_out.is_empty());
+    }
     // An unknown column is left out of a create, and refused in an update -> 400
     let created = rbac.check_create_permission(
         incident,
@@ -2401,6 +2395,89 @@ fn merged_column_lists_allow_rule_actor_and_working_hours_columns(
     ] {
         assert!(wh_kept.contains_key(key), "missing {key}");
     }
+    Ok(())
+}
+
+/// When a related record was made and last changed is read by who may read that record (#17317).
+/// Its ID is read by everybody who reads the relation.
+#[test]
+fn a_related_records_times_are_read_by_who_may_read_the_record(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rbac = RbacEngine::new();
+    let held_by_everybody = [
+        "Public",
+        "User",
+        "CurrentUser",
+        "UnAuthorizedSsoUser",
+        "ProjectUser",
+        "ProjectApiKey",
+    ];
+    let mut relations = 0;
+    for table in ou_schema_ir::pg_tables() {
+        for relation in table.relations() {
+            let Some(target) = target_table_of(relation) else {
+                continue;
+            };
+            let of_target = target.read_permissions();
+            let of_relation =
+                effective_relation_permissions(table, relation, DatabaseRequestType::Read);
+            let of_the_relation_alone = of_relation
+                .iter()
+                .find(|reader| !of_target.contains(reader) && !held_by_everybody.contains(reader));
+            let (Some(relation_reader), Some(target_reader)) =
+                (of_the_relation_alone, of_target.first())
+            else {
+                continue;
+            };
+            if of_target
+                .iter()
+                .any(|reader| held_by_everybody.contains(reader))
+            {
+                continue;
+            }
+            relations += 1;
+            let name = relation.property_name;
+            let place = format!("{}.{name}", table.table_name);
+            let permissions = [relation_reader, target_reader].map(|p| UserPermission::allow(*p));
+            let relation_alone = user_with_perms(P1, permissions[..1].to_vec());
+            let both = user_with_perms(P1, permissions.to_vec());
+            let check = |props: &InteractionProps, column: &str| {
+                let held = RbacEngine::held_permissions_for(props, Some(P1));
+                let select = object(json!({ name: { column: true } }));
+                rbac.check_select_permission(table, &select, props, &held)
+                    .map(|_| ())
+            };
+            assert_eq!(check(&relation_alone, "_id"), Ok(()), "{place}");
+            let times = ["createdAt", "updatedAt", "deletedAt", "version"];
+            for time in times {
+                let refused = check(&relation_alone, time)
+                    .err()
+                    .ok_or_else(|| place.clone())?;
+                assert!(matches!(refused, DbError::NotAuthorized(_)), "{refused:?}");
+                let words = format!("You do not have permissions to read {time} of ");
+                assert!(
+                    refused.to_string().starts_with(&words),
+                    "{place}: {refused}"
+                );
+                assert_eq!(check(&both, time), Ok(()), "{place}.{time}");
+            }
+            let all: Map<String, Value> = times
+                .iter()
+                .chain(&["_id"])
+                .map(|column| (column.to_string(), json!(true)))
+                .collect();
+            let select = object(json!({ name: all }));
+            let kept = rbac.without_unreadable_columns(table, &select, &relation_alone);
+            assert_eq!(
+                Value::Object(kept),
+                json!({ name: { "_id": true } }),
+                "{place}"
+            );
+            let kept = rbac.without_unreadable_columns(table, &select, &both);
+            assert_eq!(kept, select, "{place}");
+        }
+    }
+    assert!(relations > 700, "{relations} relations");
     Ok(())
 }
 
@@ -3170,7 +3247,7 @@ fn sort_permission_enforces_relation_permissions_single_and_multi_hop(
 }
 
 #[test]
-fn single_tenant_cross_tenant_filters_enforce_rbac_and_preserve_exclusions(
+fn a_request_in_one_project_reads_that_project_whatever_project_its_query_names(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rbac = RbacEngine::new();
     let monitor = find_table("Monitor").ok_or("Monitor")?;
@@ -3232,62 +3309,42 @@ fn single_tenant_cross_tenant_filters_enforce_rbac_and_preserve_exclusions(
         "{denied_sort:?}"
     );
 
-    // 3. Authorized caller whose projectId filter excludes their own tenant MUST get ScopePredicate::False
-    //    (never silently widened back to all rows of P1).
-    for excluded_filter in [
+    // 3. Whoever may read reads the request's project, whatever the query says of the project's
+    //    column: a script sends the project of the documentation, an old one, or none (#17043).
+    for filter in [
+        json!(P1),
         json!(P2),
+        json!("my-project"),
+        Value::Null,
         json!({ "_type": "EqualTo", "value": P2 }),
         json!({ "_type": "NotEqual", "value": P1 }),
-        json!({ "_type": "NotEqualOrNull", "value": P1 }),
+        json!({ "_type": "Includes", "value": [P1, P2] }),
         json!({ "_type": "Includes", "value": [P2] }),
-        json!({ "_type": "Includes", "value": [] }),
         json!({ "_type": "IncludesNone", "value": [P1] }),
         json!({ "_type": "IsNull" }),
-        Value::Null,
+        json!({ "_type": "Search", "value": "2222" }),
     ] {
-        let q = object(json!({ "projectId": excluded_filter }));
-        let res = rbac.check_query_permissions(
-            monitor,
-            &q,
-            None,
-            None,
-            &owner,
+        let q = object(json!({ "projectId": filter, "name": "Checkout" }));
+        for op in [
             DatabaseRequestType::Read,
-            None,
-        )?;
-        assert_eq!(
-            res.branches[0].scope_predicates,
-            vec![ScopePredicate::False],
-            "expected False for excluded filter {excluded_filter}"
-        );
+            DatabaseRequestType::Update,
+            DatabaseRequestType::Delete,
+        ] {
+            let res = rbac.check_query_permissions(monitor, &q, None, None, &owner, op, None)?;
+            let asked = object(json!({ "projectId": P1, "name": "Checkout" }));
+            assert_eq!(res.branches.len(), 1);
+            assert_eq!(res.branches[0].query, asked, "{op:?} {filter}");
+            assert_eq!(res.branches[0].scope_predicates, vec![], "{op:?} {filter}");
+        }
     }
 
-    // 4. Authorized caller whose filter keeps P1 gets pinned to P1 without ScopePredicate::False.
-    for kept_filter in [
-        json!(P1),
-        json!({ "_type": "EqualTo", "value": P1 }),
-        json!({ "_type": "NotEqual", "value": P2 }),
-        json!({ "_type": "Includes", "value": [P1, P2] }),
-        json!({ "_type": "IncludesNone", "value": [P2] }),
-        json!({ "_type": "NotNull" }),
-    ] {
-        let q = object(json!({ "projectId": kept_filter }));
-        let res = rbac.check_query_permissions(
-            monitor,
-            &q,
-            None,
-            None,
-            &owner,
-            DatabaseRequestType::Read,
-            None,
-        )?;
-        assert_eq!(res.branches[0].query["projectId"], json!(P1));
-        assert!(
-            !res.branches[0]
-                .scope_predicates
-                .contains(&ScopePredicate::False),
-            "expected P1 kept for filter {kept_filter}"
-        );
+    // 4. A project asked for by its own id is that project or none, never the request's instead.
+    let project = find_table("Project").ok_or("Project")?;
+    for (id, kept) in [(P1, vec![]), (P2, vec![ScopePredicate::False])] {
+        let q = object(json!({ "_id": id }));
+        let read = DatabaseRequestType::Read;
+        let res = rbac.check_query_permissions(project, &q, None, None, &owner, read, None)?;
+        assert_eq!(res.branches[0].scope_predicates, kept, "{id}");
     }
 
     Ok(())

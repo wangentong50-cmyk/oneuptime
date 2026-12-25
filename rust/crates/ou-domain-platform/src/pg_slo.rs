@@ -1,7 +1,9 @@
 //! PostgreSQL persistence for SLOs, burn rate rules, and error budget policy tiers.
 
 use crate::pg_store::{failed, id_of, id_text, PgPlatformStore, SYSTEM_ACTOR};
-use crate::slo::{compute_burn_rate, ReleaseCheckMeasurement};
+use crate::slo::{
+    analytics_away, compute_burn_rate, ReleaseCheckMeasurement, SloSetup, NO_METRIC_CHOSEN,
+};
 use crate::slo_metric_counting::{
     count_recent_metric_events, SLO_METRIC_COUNT_TIME_LIMIT_SECONDS,
     SLO_RELEASE_CHECK_VERSION_ATTRIBUTE,
@@ -9,20 +11,18 @@ use crate::slo_metric_counting::{
 use crate::slo_request_filter::{parse_slo_request_filter, request_filter_statement};
 use crate::state::{
     MonitorTimelineEntry, SliType, SloBurnRateRuleRecord, SloErrorBudgetPolicyTierRecord,
-    SloEventBucket, SloMetricQueryConfig, SloMultiMonitorMode, SloRecord, SloStatus, SloWindowType,
-    StoreResult,
+    SloMetricQueryConfig, SloMultiMonitorMode, SloRecord, SloStatus, SloWindowType, StoreResult,
 };
 use crate::PlatformError;
 use chrono::{DateTime, Utc};
 use ou_db_ch::{
-    format_clickhouse_datetime64, parse_datetime_value, to_array_text, wire_value_to_f64,
-    ChParamType, ClickHouseClient, QuerySettings, Statement, StatementGenerator,
-    TimeoutOverflowMode,
+    format_clickhouse_datetime64, to_array_text, wire_value_to_f64, ChParamType, ClickHouseClient,
+    QuerySettings, Statement, StatementGenerator, TimeoutOverflowMode,
 };
 use ou_schema_ir::find_ch_table;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -64,9 +64,9 @@ fn parse_slo_status(raw: &str) -> SloStatus {
         "Healthy" => SloStatus::Healthy,
         "At Risk" => SloStatus::AtRisk,
         "Budget Exhausted" => SloStatus::BudgetExhausted,
+        "Waiting" => SloStatus::Waiting,
         "Misconfigured" => SloStatus::Misconfigured,
         "Paused" => SloStatus::Paused,
-        // "Waiting" means set up cleanly and awaiting the first measurement.
         _ => SloStatus::Healthy,
     }
 }
@@ -76,81 +76,6 @@ fn truncate_chars(value: &str, max: usize) -> String {
 }
 
 impl PgPlatformStore {
-    async fn fetch_slo_event_buckets(
-        &self,
-        project_id: &str,
-        slo_id: &str,
-    ) -> StoreResult<Vec<SloEventBucket>> {
-        let Some(ch) = self.clickhouse() else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = Statement::from_sql(
-            "SELECT bucketStart, metricName, argMax(value, version) AS val FROM ",
-        );
-        stmt.push_identifier(ch.database());
-        stmt.push_sql(".SloHistory WHERE projectId = ");
-        stmt.push_param(ChParamType::String, project_id.to_string());
-        stmt.push_sql(" AND sloId = ");
-        stmt.push_param(ChParamType::String, slo_id.to_string());
-        stmt.push_sql(
-            " AND metricName IN ('good.count', 'total.count') \
-             GROUP BY bucketStart, metricName \
-             ORDER BY bucketStart ASC",
-        );
-
-        let rows = ch
-            .query_statement_json_values(&stmt, &QuerySettings::interactive())
-            .await
-            .map_err(|err| {
-                tracing::warn!(
-                    error = %err,
-                    project_id = %project_id,
-                    slo_id = %slo_id,
-                    "Failed to read SloHistory event buckets from ClickHouse."
-                );
-                PlatformError::ServiceUnavailable {
-                    message: "OneUptime could not reach its analytics database. Please try again in a moment."
-                        .to_string(),
-                    retry_after_secs: None,
-                }
-            })?;
-
-        let mut by_bucket: BTreeMap<DateTime<Utc>, (u64, u64)> = BTreeMap::new();
-        for row in &rows {
-            let Some(bucket_start) = row
-                .get("bucketStart")
-                .and_then(|v| parse_datetime_value(v).ok())
-            else {
-                continue;
-            };
-            let Some(metric_name) = row.get("metricName").and_then(Value::as_str) else {
-                continue;
-            };
-            let val = row
-                .get("val")
-                .and_then(|v| wire_value_to_f64(v, "SloHistory.value").ok())
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(|v| v.round() as u64)
-                .unwrap_or(0);
-            let entry = by_bucket.entry(bucket_start).or_insert((0, 0));
-            match metric_name {
-                "good.count" => entry.0 = val,
-                "total.count" => entry.1 = val,
-                _ => {}
-            }
-        }
-
-        Ok(by_bucket
-            .into_iter()
-            .map(|(bucket_start, (good_count, total_count))| SloEventBucket {
-                bucket_start,
-                good_count,
-                total_count,
-                service_version: None,
-            })
-            .collect())
-    }
-
     async fn hydrate_slo(&self, row: &PgRow) -> StoreResult<SloRecord> {
         let slo_id: Uuid = row.try_get("_id").map_err(failed)?;
         let project_id = id_text(row, "projectId").map_err(failed)?;
@@ -260,20 +185,11 @@ impl PgPlatformStore {
             entries
         };
 
-        let sli_type = parse_sli_type(&sli_type_raw);
-        let slo_id_str = slo_id.to_string();
-        let event_buckets = if sli_type.is_event_sli() {
-            self.fetch_slo_event_buckets(&project_id, &slo_id_str)
-                .await?
-        } else {
-            Vec::new()
-        };
-
         Ok(SloRecord {
-            id: slo_id_str,
+            id: slo_id.to_string(),
             project_id,
             name: row.try_get("name").map_err(failed)?,
-            sli_type,
+            sli_type: parse_sli_type(&sli_type_raw),
             target_percentage: row.try_get("targetPercentage").map_err(failed)?,
             window_type: parse_window_type(&window_type_raw),
             window_days: u32::try_from(window_days_i32).ok(),
@@ -284,7 +200,7 @@ impl PgPlatformStore {
             downtime_status_ids,
             monitor_timelines,
             monitor_first_measured_at,
-            event_buckets,
+            event_buckets: Vec::new(),
             metric_query_config,
             status: parse_slo_status(&slo_status_raw),
             at_risk_threshold_percentage: f64::from(at_risk_i32),
@@ -578,59 +494,26 @@ impl PgPlatformStore {
     }
 }
 
-/// Live ClickHouse release-check measurement for Request Success, Request Latency, and Metric
-/// SLOs (`SloReleaseCheckMeasurement.measureRequests`), querying `SpanItemV3` / `MetricItemV3`
-/// directly over `[window_start, window_end)` and optionally filtering by `serviceVersion`
-/// (`attributes['resource.service.version']`).
+/// What the services of a request or Metric SLO did between `window_start` and `window_end`
+/// (`SloReleaseCheckMeasurement.measureRequests`), counted from their spans or metric points as
+/// they are at this moment: those of `service_version` alone when it names one.
 pub(crate) async fn measure_live_event_release_check(
-    pool: &PgPool,
     ch: &ClickHouseClient,
     slo: &SloRecord,
-    window_start: DateTime<Utc>,
-    window_end: DateTime<Utc>,
+    setup: &SloSetup,
+    (window_start, window_end): (DateTime<Utc>, DateTime<Utc>),
     service_version: Option<&str>,
 ) -> Result<ReleaseCheckMeasurement, PlatformError> {
-    let (Some(project_uuid), Some(slo_uuid)) = (id_of(&slo.project_id), id_of(&slo.id)) else {
-        return Err(PlatformError::NotFound(
-            "Service Level Objective not found.".to_string(),
-        ));
-    };
-
-    let service_rows: Vec<Uuid> = sqlx::query_scalar(
-        r#"SELECT "serviceId"
-           FROM "ServiceLevelObjectiveService"
-           WHERE "serviceLevelObjectiveId" = $1
-           ORDER BY "serviceId" ASC"#,
-    )
-    .bind(slo_uuid)
-    .fetch_all(pool)
-    .await
-    .map_err(failed)?;
-    let service_ids: Vec<String> = service_rows.into_iter().map(|id| id.to_string()).collect();
-
-    let is_metric = slo.sli_type == SliType::Metric;
-    if service_ids.is_empty() {
-        return Err(PlatformError::BadData(
-            if is_metric {
-                "This SLO measures a metric, but no services are chosen, so there are no events to check. Choose the services whose metric it measures first."
-            } else {
-                "This SLO measures requests, but no services are chosen, so there are no requests to check. Choose the services whose requests it measures first."
-            }
-            .to_string(),
-        ));
-    }
-
-    let (good_count, total_count) = if is_metric {
-        let metric_cfg = slo.metric_query_config.as_ref().ok_or_else(|| {
-            PlatformError::BadData(
-                "This Metric SLO has no metric it can count. Choose its metric, and how its good events are told apart, first."
-                    .to_string(),
-            )
-        })?;
+    let service_ids = &setup.services;
+    let (good_count, total_count) = if slo.sli_type == SliType::Metric {
+        let metric_cfg = slo
+            .metric_query_config
+            .as_ref()
+            .ok_or_else(|| PlatformError::BadData(NO_METRIC_CHOSEN.to_string()))?;
         count_recent_metric_events(
             ch,
             &slo.project_id,
-            &service_ids,
+            service_ids,
             metric_cfg,
             (window_start, window_end),
             service_version,
@@ -638,36 +521,7 @@ pub(crate) async fn measure_live_event_release_check(
         .await
         .map_err(|err| map_live_ch_error(&slo.project_id, &slo.id, err))?
     } else {
-        let cfg_row = sqlx::query(
-            r#"SELECT "latencyThresholdInMilliseconds"::float8 AS "latencyThresholdInMilliseconds",
-                      "requestFilter"
-               FROM "ServiceLevelObjective"
-               WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL"#,
-        )
-        .bind(slo_uuid)
-        .bind(project_uuid)
-        .fetch_optional(pool)
-        .await
-        .map_err(failed)?;
-        let latency_threshold_ms: Option<f64> = cfg_row
-            .as_ref()
-            .and_then(|row| row.try_get("latencyThresholdInMilliseconds").ok())
-            .flatten();
-        let request_filter: Option<String> = cfg_row
-            .as_ref()
-            .and_then(|row| row.try_get("requestFilter").ok())
-            .flatten();
-
-        if slo.sli_type == SliType::RequestLatency
-            && !latency_threshold_ms.is_some_and(|v| v.is_finite() && v >= 1.0)
-        {
-            return Err(PlatformError::BadData(
-                "This Request Latency SLO has no latency threshold, so no request can be checked as fast enough. Set its latency threshold first."
-                    .to_string(),
-            ));
-        }
-
-        let terms = parse_slo_request_filter(request_filter.as_deref())
+        let terms = parse_slo_request_filter(setup.request_filter.as_deref())
             .map_err(|err| PlatformError::BadData(err.message()))?;
         let span_table = find_ch_table("SpanItemV3").ok_or_else(|| {
             PlatformError::Internal("The SpanItemV3 table is not known.".to_string())
@@ -676,7 +530,8 @@ pub(crate) async fn measure_live_event_release_check(
 
         let mut stmt = Statement::from_sql("SELECT count() AS totalCount, ");
         if slo.sli_type == SliType::RequestLatency {
-            let threshold_ns = (latency_threshold_ms.unwrap_or(0.0) * 1_000_000.0).round() as i64;
+            let threshold_ms = setup.latency_threshold_ms.unwrap_or(0.0);
+            let threshold_ns = (threshold_ms * 1_000_000.0).round() as i64;
             stmt.push_sql("countIf(durationUnixNano > ");
             stmt.push_param(ChParamType::Int64, threshold_ns.to_string());
             stmt.push_sql(") AS badCount");
@@ -698,7 +553,7 @@ pub(crate) async fn measure_live_event_release_check(
             format_clickhouse_datetime64(window_end),
         );
         stmt.push_sql(" AND isEntrySpan = 1 AND primaryEntityId IN ");
-        stmt.push_param(ChParamType::ArrayString, to_array_text(&service_ids));
+        stmt.push_param(ChParamType::ArrayString, to_array_text(service_ids));
         stmt.push_sql(" AND retentionDate >= now()");
         if let Some(version) = service_version.map(str::trim).filter(|v| !v.is_empty()) {
             stmt.push_sql(" AND attributes[");
@@ -731,11 +586,7 @@ pub(crate) async fn measure_live_event_release_check(
                     slo_id = %slo.id,
                     "Failed to count live SpanItemV3 requests for SLO release check."
                 );
-                PlatformError::ServiceUnavailable {
-                    message: "OneUptime could not reach its analytics database. Please try again in a moment."
-                        .to_string(),
-                    retry_after_secs: None,
-                }
+                analytics_away()
             })?;
         let parse_count = |val: Option<&Value>| -> u64 {
             val.and_then(|v| wire_value_to_f64(v, "count").ok())
@@ -770,12 +621,7 @@ fn map_live_ch_error(project_id: &str, slo_id: &str, err: String) -> PlatformErr
             slo_id = %slo_id,
             "Failed to count live MetricItemV3 events for SLO release check."
         );
-        PlatformError::ServiceUnavailable {
-            message:
-                "OneUptime could not reach its analytics database. Please try again in a moment."
-                    .to_string(),
-            retry_after_secs: None,
-        }
+        analytics_away()
     } else {
         PlatformError::BadData(err)
     }

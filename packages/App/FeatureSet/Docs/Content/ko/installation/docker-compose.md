@@ -55,6 +55,8 @@ flowchart TB
 
 새 설치는 `postgres:17`을 실행합니다. PostgreSQL이 처음 시작하기 전에 `npm start`가 `config.env`에 `POSTGRES_VERSION=17`을 설정하기 때문입니다. `config.env`에 `POSTGRES_VERSION`이 없는 설치는 [PostgreSQL을 더 새로운 메이저 버전으로 옮기기](#postgresql을-더-새로운-메이저-버전으로-옮기기)에 나온 대로 `npm run upgrade-postgres`가 PostgreSQL 17과 `postgres-17` 볼륨으로 옮길 때까지 `postgres:15`를 실행합니다. 독립 실행 빠른 시작은 `postgres:15`를 실행합니다.
 
+Valkey가 없으면 `app`은 Valkey가 보관할 것을 자신의 메모리에 보관합니다. 멈출 때 이를 PostgreSQL에 기록하므로 OneUptime을 재시작하거나 업데이트해도 아무것도 잃지 않습니다. 강제로 종료되거나 서버가 고장 나도 호출하려던 사람은 모두 호출됩니다. 몇몇 집계의 마지막 몇 초만 사라지고, 그 순간 로그인하던 사람은 처음부터 다시 합니다. 나중에 OneUptime에 Valkey를 마련하면, 다음에 시작할 때 보관하던 것을 그리로 옮깁니다.
+
 > [!NOTE]
 > `valkey` 서비스를 실행하려면 `config.env`에서 `COMPOSE_PROFILES`에 `ha`를 추가하고 `VALKEY_HOST=valkey`로 설정하세요. 이 서비스는 Redis 7.2의 BSD 라이선스 포크인 [Valkey](https://valkey.io)를 실행하며, `VALKEY_*` 설정으로 구성합니다. Redis 프로토콜을 쓰는 서버라면 무엇이든 동작합니다. 원한다면 관리형 Redis로 `VALKEY_HOST`를 지정하세요. 이 설정들은 13.0.0까지 `REDIS_*`라는 이름이었습니다. 예전 이름도 계속 읽히고, 컨테이너는 여전히 호스트 이름 `redis`에도 응답합니다. 이전 `config.env`는 수정할 필요가 없습니다. 그 `VALKEY_HOST`나 `REDIS_HOST`가 `valkey` 서비스를 가리키는데 이를 시작하는 것이 없으면, `npm start`가 그 설정을 비우고 알려 줍니다.
 
@@ -93,7 +95,7 @@ Docker는 OneUptime의 데이터베이스를 데이터 루트인 `/var/lib/docke
 | 4100 | `browser-runner` | `GLOBAL_PROBE_1_BROWSER_RUNNER_PORT` | Where `probe-1` hands it synthetic checks, on `127.0.0.1` only. When another program holds the port, `npm start` says so: set this to a free one. |
 | 5140(UDP 및 TCP) | `probe-1` | `GLOBAL_PROBE_1_SYSLOG_RECEIVER_PORT` | 네트워크 디바이스에서 오는 syslog. [네트워크 이벤트](/docs/monitor/network-events)를 참고하세요. |
 | 2055, 4739, 6343(UDP) | `probe-1` | `GLOBAL_PROBE_1_NETFLOW_RECEIVER_PORT`, `GLOBAL_PROBE_1_IPFIX_RECEIVER_PORT`, `GLOBAL_PROBE_1_SFLOW_RECEIVER_PORT` | 네트워크 디바이스에서 오는 NetFlow, IPFIX, sFlow. [네트워크 트래픽](/docs/monitor/network-traffic)을 참고하세요. |
-| 162(UDP) | `probe-1` | `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT` | SNMP 트랩. 프로브에는 1024 미만 포트에 대한 권한이 없으므로 대부분의 서버에서 이 포트를 열 수 없습니다. `1162`처럼 1024보다 큰 포트를 설정하고 디바이스의 트랩을 그곳으로 보내세요. [네트워크 장치 모니터](/docs/monitor/network-device-monitor)를 참고하세요. |
+| 162(UDP) | `probe-1` | `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT` | SNMP 트랩. 서버의 다른 프로그램이 이 포트를 쓰고 있으면 `1162`처럼 1024보다 큰 포트를 설정하고 디바이스의 트랩을 그곳으로 보내세요. [네트워크 장치 모니터](/docs/monitor/network-device-monitor)를 참고하세요. |
 
 `probe-1`은 호스트의 네트워크를 사용하므로 서버의 모든 주소에서 syslog, 플로 레코드, SNMP 트랩을 수신합니다. 방화벽에서 네트워크 디바이스만 그 포트에 닿을 수 있게 하세요. 수신기를 닫으려면 `config.env`에서 해당 설정을 `false`로 하고 `npm start`를 실행하세요: `GLOBAL_PROBE_1_SYSLOG_RECEIVER_ENABLED`, `GLOBAL_PROBE_1_NETFLOW_RECEIVER_ENABLED`(플로 포트 세 개 모두) 또는 `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED`. 플로 포트를 `0`으로 설정하면 그 포트만 닫힙니다. 저사양 RAM 오버레이인 `docker-compose.low-ram.yml`은 syslog 수신기와 플로 수집기를 꺼 둡니다.
 
@@ -164,7 +166,7 @@ docker compose -f compose.quickstart.yml logs app | grep "Create the admin accou
 docker compose -f compose.quickstart.yml run --rm doctor
 ```
 
-PostgreSQL, Valkey, ClickHouse가 응답하는지와 앱이 준비되었는지 확인하고, `npm run doctor`처럼 OneUptime이 스스로 보는 것을 물어본 다음, 잘못된 것을 가장 심각한 것부터 각각의 해결 방법과 함께 나열하고, 이어서 어떤 제품이 꺼져 있는지처럼 문제는 아니지만 알아 둘 만한 것을 • 표시와 함께 나열합니다. ✗ 표시된 항목을 고쳐야 하면 `1`로 종료하며, `npm run doctor`처럼 `--json`과 `--quiet`를 받습니다. 컨테이너 자체는 보지 못하므로 `docker compose -f compose.quickstart.yml ps`로 확인하라고 알려 주는데, 그 실행에 Docker 소켓을 읽기 전용으로 넘겨주면 컨테이너도 확인합니다:
+PostgreSQL과 ClickHouse(`.env`에 Valkey가 지정되어 있으면 Valkey도)가 응답하는지와 앱이 준비되었는지 확인하고, `npm run doctor`처럼 OneUptime이 스스로 보는 것을 물어본 다음, 잘못된 것을 가장 심각한 것부터 각각의 해결 방법과 함께 나열하고, 이어서 어떤 제품이 꺼져 있는지처럼 문제는 아니지만 알아 둘 만한 것을 • 표시와 함께 나열합니다. ✗ 표시된 항목을 고쳐야 하면 `1`로 종료하며, `npm run doctor`처럼 `--json`과 `--quiet`를 받습니다. 컨테이너 자체는 보지 못하므로 `docker compose -f compose.quickstart.yml ps`로 확인하라고 알려 주는데, 그 실행에 Docker 소켓을 읽기 전용으로 넘겨주면 컨테이너도 확인합니다:
 
 ```bash
 docker compose -f compose.quickstart.yml run --rm -u root -v /var/run/docker.sock:/var/run/docker.sock:ro doctor
@@ -1398,7 +1400,7 @@ DATABASE_PORT=6432
 
 `config.env`에서 `POSTGRES_SHARED_BUFFERS`, `POSTGRES_EFFECTIVE_CACHE_SIZE`, `POSTGRES_MAX_CONNECTIONS`, `POSTGRES_WORK_MEM`, `POSTGRES_MAINTENANCE_WORK_MEM`, `POSTGRES_AUTOVACUUM_WORK_MEM`, `POSTGRES_AUTOVACUUM_MAX_WORKERS`, `CLICKHOUSE_MAX_CONCURRENT_QUERIES`, `CLICKHOUSE_MAX_SERVER_MEMORY_USAGE_RATIO`, `CLICKHOUSE_MARK_CACHE_SIZE`, `CLICKHOUSE_INDEX_MARK_CACHE_SIZE`와 Valkey의 메모리로 데이터 저장소 제한을 직접 세밀하게 조정할 수도 있습니다. 이 오버레이에서 Valkey의 메모리는 `VALKEY_MAX_MEMORY`가 아니라 `SCALE_VALKEY_MAX_MEMORY`(비어 있으면 `4gb`)입니다.
 
-`pgbouncer` 프로필을 쓰면 PostgreSQL에는 PgBouncer의 풀이 여는 연결만 보입니다. 그 수는 최대 `PGBOUNCER_DEFAULT_POOL_SIZE`(기본값 200)이며, `PGBOUNCER_MAX_DB_CONNECTIONS`로 상한이 정해집니다. 연결이 모두 사용 중이면 SQL 문은 PgBouncer에서 기다리다가 `PGBOUNCER_QUERY_WAIT_TIMEOUT`(30초)이 지나면 거부됩니다. **상태 > 용량**은 PgBouncer의 풀을 읽습니다. SQL 문이 풀에서 1초를 기다렸거나, 1초 간격으로 두 번 읽었을 때 모두 SQL 문이 기다리고 있으면 **PostgreSQL 연결**이 한도에 가깝다고 표시되고 마스터 관리자에게 이메일이 갑니다. 기다리는 것 없이 가득 찬 풀은 정상입니다. `config.env`에서 `PGBOUNCER_DEFAULT_POOL_SIZE`를 `PGBOUNCER_MAX_DB_CONNECTIONS`(기본값 450)와 `POSTGRES_MAX_CONNECTIONS`(기본값 500) 범위 안에서 올리고, 더 필요하면 이 둘도 올린 다음 `npm start`를 실행하세요. 또는 PostgreSQL에 CPU를 더 주어 각 SQL 문이 연결을 붙잡는 시간을 줄이세요.
+`pgbouncer` 프로필을 쓰면 PostgreSQL에는 PgBouncer의 풀이 여는 연결만 보입니다. 그 수는 최대 `PGBOUNCER_DEFAULT_POOL_SIZE`(기본값 200)이며, `PGBOUNCER_MAX_DB_CONNECTIONS`로 상한이 정해집니다. 연결이 모두 사용 중이면 SQL 문은 PgBouncer에서 기다리다가 `PGBOUNCER_QUERY_WAIT_TIMEOUT`(30초)이 지나면 거부됩니다. **상태 > 용량**은 PgBouncer의 풀을 읽습니다. SQL 문이 풀에서 1초를 기다렸거나, 1초 간격으로 두 번 읽었을 때 모두 SQL 문이 기다리고 있으면 **PostgreSQL 연결**이 한도에 가깝다고 표시되고 마스터 관리자에게 이메일이 갑니다. 기다리는 것 없이 가득 찬 풀은 정상입니다. `config.env`에서 `PGBOUNCER_DEFAULT_POOL_SIZE`를 `PGBOUNCER_MAX_DB_CONNECTIONS`(기본값 450)와 `POSTGRES_MAX_CONNECTIONS`(기본값 500) 범위 안에서 올리고, 더 필요하면 이 둘도 올린 다음 `npm start`를 실행하세요. 또는 PostgreSQL에 CPU를 더 주어 각 SQL 문이 연결을 붙잡는 시간을 줄이세요. 풀의 연결 말고도 PostgreSQL에는 백그라운드 작업을 실행하는 서버마다 하나씩, 새 작업을 알려 주는 연결이 있습니다.
 
 `npm start`와 `npm run update`를 거쳐도 오버레이와 그 프로필이 계속 켜져 있게 하려면 `config.env`에 설정하세요. `COMPOSE_FILE=docker-compose.yml:docker-compose.scale.yml`과, 실행하는 프로필을 담은 `COMPOSE_PROFILES`(예: `worker,pgbouncer`)입니다. `config.example.env`에는 오버레이가 읽는 모든 설정이 나와 있습니다.
 
@@ -1783,7 +1785,7 @@ OneUptime은 이메일, 프로브, 데이터베이스가 실패하면 마스터 
 
 OneUptime의 백그라운드 작업은 5분마다 OneUptime이 스스로 보는 상태를 확인하고, 찾은 것을 90일 동안 보관합니다. **OneUptime 상태**는 마지막 확인 결과를 각 문제가 언제부터 있었는지, 지난 24시간 동안 무엇이 해결되었는지와 함께 보여 주며, 그 기록 페이지는 지난 30일을 보여 줍니다. 각 문제가 언제 시작되어 언제 해결되었는지, 그리고 날마다 고칠 것을 찾지 못한 확인의 비율입니다. 기록에는 서버에서 바뀐 것도 표시됩니다. 시작된 각 `app` 또는 `worker` 프로세스와 그 버전, 각 버전 변경, 각 마이그레이션 실행, 그리고 서버 설정의 각 저장과 그 설정의 이름, 저장한 사람이며, 값은 절대 표시하지 않습니다. 버전 변경, 설정 변경, 마이그레이션 실행 후 2시간 안에 시작된 문제는 그것과 함께 표시됩니다. 마지막 확인이 15분보다 오래되었으면 두 페이지 모두 그렇게 알려 줍니다. `app` 서비스, 또는 확장 오버레이의 `worker` 서비스가 실행 중인지 확인하세요. 페이지의 다시 확인, `npm run doctor`, `diagnose.sh`는 언제나 즉시 확인합니다.
 
-앱은 시작할 때 다시 시작하는 대신 PostgreSQL, ClickHouse, 그리고 사용하는 경우 Valkey가 각각 응답할 때까지 기다립니다. 다시 시도할 때마다 무엇을 기다리는지, 그 이유와 확인할 항목을 로그에 기록합니다. doctor도 같은 원인을 보여 줍니다:
+앱은 시작할 때 다시 시작하는 대신 PostgreSQL이 응답할 때까지 기다립니다. ClickHouse와, 사용하는 경우 Valkey의 응답은 몇 초만 기다리고, 그 뒤에는 없이 시작합니다. 모니터, 인시던트, 온콜 호출은 계속되고, 응답하지 않는 것은 `/status/ready`와 **OneUptime 상태**에서 알 수 있습니다. 다시 시도할 때마다 무엇을 기다리는지, 그 이유와 확인할 항목을 로그에 기록합니다. doctor도 같은 원인을 보여 줍니다:
 
 ```text
 Waiting for Valkey at valkey:6379: authentication failed (WRONGPASS). Check VALKEY_PASSWORD in config.env (Helm: valkey.auth.password, or externalValkey.password or its existingSecret). Trying again in 20 s.
@@ -1928,10 +1930,10 @@ Admin Dashboard에서 **OneUptime 상태 > 진단 로그**를 열고 한 서비�
 :::
 
 :::details 오류 메시지에 참조가 표시됨
-`1a2b3c4d` 같은 참조는 실패한 요청 ID의 앞부분이며, 그 요청에 대한 OneUptime의 응답은 `X-Request-Id` 헤더에 전체 ID를 담습니다. ingress와 앱은 모두 그 요청의 줄에 ID를 기록합니다. ingress는 접근 로그 줄 끝에 `req=`와 ID로, 앱은 요청에 응답하는 동안 쓰는 각 줄의 시각과 수준 뒤에 `[ref 1a2b3c4d]`로 기록합니다. 앱은 오류를 스택과 함께 참조가 들어 있는 별도의 줄에 기록하므로, 두 로그에서 참조를 검색하면 무엇이 어디서 실패했는지 알 수 있습니다:
+`1a2b3c4d` 같은 참조는 실패한 요청 ID의 앞부분이며, 그 요청에 대한 OneUptime의 응답은 `X-Request-Id` 헤더에 전체 ID를 담습니다. ingress와 앱은 모두 그 요청의 줄에 ID를 기록합니다. ingress는 접근 로그 줄 끝에 `req=`와 ID로, 앱은 요청에 응답하는 동안 쓰는 각 줄의 시각과 수준 뒤에 `[ref 1a2b3c4d]`로 기록합니다. 실패한 요청에 대해서는 앱이 어떤 요청이었고 무엇이 잘못되었는지 알려 주는 줄도 기록하므로, 두 로그에서 참조를 검색하면 무엇이 왜 실패했는지 알 수 있습니다:
 
 ```bash
-sh Scripts/Install/WithConfig.sh docker compose logs app ingress | grep -i -A 20 1a2b3c4d
+sh Scripts/Install/WithConfig.sh docker compose logs app ingress | grep -i 1a2b3c4d
 ```
 
 `LOG_FORMAT=json`이면 앱의 각 줄은 `reference` 필드에 참조를, `requestId`에 전체 ID를 담습니다.

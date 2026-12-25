@@ -113,7 +113,7 @@ async fn run_on(
     action: &str,
     args: Value,
 ) -> (Value, Vec<String>) {
-    let mut logs = Vec::new();
+    let mut logs = StepLog::default();
     let component_id = format!("{}-{action}", pascal_case_to_dashes(table));
     let result = run_base_model_component(
         &component_id,
@@ -124,7 +124,7 @@ async fn run_on(
         &mut logs,
     )
     .await;
-    (summary(result), logs)
+    (summary(result), logs.to_vec())
 }
 
 async fn run_label(store: &dyn BaseModelStore, action: &str, args: Value) -> (Value, Vec<String>) {
@@ -150,9 +150,12 @@ async fn rows(store: &dyn BaseModelStore) -> Result<Vec<Value>, WorkflowError> {
     Ok(rows)
 }
 
-/// A store that fails whatever it is asked to do.
-#[derive(Debug)]
-struct BrokenStore;
+/// A store that fails whatever it is asked to do, but a delete when `deletes` says how many
+/// records it takes.
+#[derive(Debug, Default)]
+struct BrokenStore {
+    deletes: Option<usize>,
+}
 
 fn broken() -> WorkflowError {
     WorkflowError::Internal("the database is down".to_string())
@@ -191,6 +194,7 @@ impl BaseModelStore for BrokenStore {
         _: &Map<String, Value>,
         _: &Map<String, Value>,
         _: usize,
+        _: usize,
     ) -> Result<usize, WorkflowError> {
         Err(broken())
     }
@@ -201,7 +205,17 @@ impl BaseModelStore for BrokenStore {
         _: &RunPrincipal,
         _: &Map<String, Value>,
         _: usize,
+        _: usize,
     ) -> Result<usize, WorkflowError> {
+        self.deletes.ok_or_else(broken)
+    }
+
+    async fn count_kept_on_delete(
+        &self,
+        _: &str,
+        _: &RunPrincipal,
+        _: &Map<String, Value>,
+    ) -> Result<u64, WorkflowError> {
         Err(broken())
     }
 }
@@ -370,7 +384,7 @@ async fn an_unknown_component_or_table_stops_the_run() {
         ("Label", "labelfind-one"),
         ("NoSuchTable", "no-such-table-find-one"),
     ] {
-        let mut logs = Vec::new();
+        let mut logs = StepLog::default();
         let result = run_base_model_component(
             component_id,
             table,
@@ -574,9 +588,22 @@ async fn a_step_takes_its_error_output_when_the_store_fails() {
         ("delete-one", json!({ "query": {} })),
         ("delete-many", json!({ "query": {} })),
     ] {
-        let (outcome, logs) = run_label(&BrokenStore, action, args).await;
+        let (outcome, logs) = run_label(&BrokenStore::default(), action, args).await;
         assert_eq!(outcome, error_port(reason), "{action}");
         assert_eq!(logs, failed_log(reason), "{action}");
+    }
+}
+
+/// The records are gone before the step counts what stayed: it tells of the delete, and leaves
+/// by Success.
+#[tokio::test]
+async fn a_delete_whose_kept_records_cannot_be_counted_is_a_delete_all_the_same() {
+    let store = BrokenStore { deletes: Some(4) };
+    for action in ["delete-one", "delete-many"] {
+        let query = json!({ "query": { "monitorId": uid(7) } });
+        let (outcome, logs) = run_on(&store, "MonitorStatusTimeline", action, query).await;
+        assert_eq!(outcome, success(json!({ "items-deleted": 4 })), "{action}");
+        assert_eq!(logs, ["Deleted 4 Monitor Status Event(s)."], "{action}");
     }
 }
 
@@ -1639,7 +1666,7 @@ async fn a_trigger_stops_the_run_when_it_cannot_read_the_record_again() {
     );
     assert!(logs.is_empty());
     let (outcome, logs) = run_label(
-        &BrokenStore,
+        &BrokenStore::default(),
         "on-delete",
         json!({ "_id": uid(1), "select": { "name": true } }),
     )
@@ -1876,11 +1903,11 @@ async fn the_store_updates_a_project_s_records_but_not_their_id_or_project(
     let name_a = object(json!({ "name": "a" }));
     let data = object(json!({ "description": "new", "_id": uid(9), "projectId": OTHER_PROJECT }));
     let updated = store
-        .update_many("Label", &principal(PROJECT), &name_a, &data, 1)
+        .update_many("Label", &principal(PROJECT), &name_a, &data, 0, 1)
         .await?;
     assert_eq!(updated, 1);
     let updated = store
-        .update_many("Label", &principal(PROJECT), &name_a, &data, 10)
+        .update_many("Label", &principal(PROJECT), &name_a, &data, 0, 10)
         .await?;
     assert_eq!(updated, 2);
     let mut first = label(1, "a");
@@ -1910,13 +1937,13 @@ async fn the_store_deletes_a_project_s_records_that_are_not_private() -> Result<
     let name_a = object(json!({ "name": "a" }));
     assert_eq!(
         store
-            .delete_many("Label", &principal(PROJECT), &name_a, 1)
+            .delete_many("Label", &principal(PROJECT), &name_a, 0, 1)
             .await?,
         1
     );
     assert_eq!(
         store
-            .delete_many("Label", &principal(PROJECT), &Map::new(), 10)
+            .delete_many("Label", &principal(PROJECT), &Map::new(), 0, 10)
             .await?,
         3
     );
@@ -1926,7 +1953,7 @@ async fn the_store_deletes_a_project_s_records_that_are_not_private() -> Result<
         .is_empty());
     assert_eq!(
         store
-            .delete_many("Label", &principal(PROJECT), &Map::new(), 10)
+            .delete_many("Label", &principal(PROJECT), &Map::new(), 0, 10)
             .await?,
         0
     );

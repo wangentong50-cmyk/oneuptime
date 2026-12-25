@@ -780,7 +780,7 @@ Greifen Sie zu einem, wenn:
 
 Zwei Dinge, die Sie vor einem Lauf wissen sollten:
 
-- Die Sonde braucht eine Laufzeit, die ICMP erlaubt. Der Scan pingt mit `fping`, einem Prozess für Tausende von Adressen, und gibt jeder Adresse die zwei Echos im Abstand von einer Sekunde, die ihr auch `ping` geben würde. Fehlt `fping` oder schlägt es fehl, führt der Scan stattdessen für jede Adresse einmal das `ping` des Betriebssystems aus, was die Sonde mehr CPU kostet. So oder so braucht der Container der Sonde die Capability `NET_RAW`. Die eigenen Bereitstellungen von OneUptime haben sie: `docker-compose.base.yml` und `probeContainerSecurityContext` des Helm-Charts fügen `NET_RAW` hinzu, und das Sonden-Image installiert `fping` und `iputils-ping`. Ein Fehler hier bedeutet meist, dass ein gehärteter Kubernetes-`securityContext` `NET_RAW` entfernt hat oder ein eigenes Sonden-Image sowohl `fping` als auch `ping` weggelassen hat. Ein ICMP-Scan hat dann nichts mehr zu versuchen und schlägt mit einer Meldung fehl, die das sagt, statt einen leeren Bereich zu melden. Wenn Ping mitten im Lauf nicht mehr funktioniert, behält der Scan die Hosts, die er schon bestätigt hat, und sagt, dass der Bereich nicht vollständig geprüft wurde.
+- Die Sonde braucht eine Laufzeit, die ICMP erlaubt. Der Scan pingt mit `fping`, einem Prozess für Tausende von Adressen, und gibt jeder Adresse die zwei Echos im Abstand von einer Sekunde, die ihr auch `ping` geben würde. Fehlt `fping` oder schlägt es fehl, führt der Scan stattdessen für jede Adresse einmal das `ping` des Betriebssystems aus, was die Sonde mehr CPU kostet. `fping` braucht die Capability `NET_RAW`; `ping` braucht sie oder einen `net.ipv4.ping_group_range`, der den Benutzer der Sonde einschließt. Die eigenen Bereitstellungen von OneUptime haben sie: `docker-compose.base.yml` und `probeContainerSecurityContext` des Helm-Charts fügen `NET_RAW` hinzu, und das Sonden-Image installiert `fping` und `iputils-ping`. Ein Fehler hier bedeutet meist, dass ein gehärteter Kubernetes-`securityContext` `NET_RAW` entfernt hat oder ein eigenes Sonden-Image sowohl `fping` als auch `ping` weggelassen hat. Ein ICMP-Scan hat dann nichts mehr zu versuchen und schlägt mit einer Meldung fehl, die das sagt, statt einen leeren Bereich zu melden. Wenn Ping mitten im Lauf nicht mehr funktioniert, behält der Scan die Hosts, die er schon bestätigt hat, und sagt, dass der Bereich nicht vollständig geprüft wurde.
 - Alles, was er findet, wird als sondenabgefragtes Gerät ohne Anmeldedaten importiert und ab der ersten Abfrage von der Sonde des Scans angepingt. Fügen Sie Anmeldedaten hinzu, auf dem Gerät oder als Profil auf ihm oder seinem Standort, wann immer Sie sie haben, und die Sonde beginnt, das Gerät auch abzufragen.
 
 Ein ICMP-Scan findet nur Hosts, die auf ICMP-Echo antworten. Hosts, die Ping verwerfen (Windows-Hosts standardmäßig, und oft Management-VLANs), bleiben für ihn unsichtbar, auch wenn sie auf SNMP antworten. Ein SNMP-Scan deckt diesen Fall ab: Wenn sein Ping-Durchgang überhaupt keinen SNMP-Antwortenden findet, geht er zurück und fragt auch die stillen Adressen per SNMP. Wenn Sie also verwaltete Geräte in einem Bereich erwarten und ein ICMP-Scan leer zurückkommt, stellen Sie seine **Scanmethode** auf **SNMP** um.
@@ -952,7 +952,7 @@ Legen Sie nach dem Hinzufügen des Pakets wie üblich für jedes Kriterium Schwe
 
 ## SNMP-Traps
 
-Die Abfrage erkennt ein Problem bei der nächsten Abfrage; Traps erkennen es in Sekunden. Jede Sonde betreibt einen SNMP-Trap-Empfänger, der v1-, v2c- und v3-Traps und Informs annimmt und an OneUptime weiterleitet. Er bestätigt jeden Inform, damit das Gerät ihn nicht erneut sendet.
+Die Abfrage erkennt ein Problem bei der nächsten Abfrage; Traps erkennen es in Sekunden. Jede Sonde betreibt einen SNMP-Trap-Empfänger, der v1-, v2c- und v3-Traps und Informs annimmt und an OneUptime weiterleitet. Er bestätigt jeden Inform, den er annimmt, damit das Gerät ihn nicht erneut sendet.
 
 ```mermaid title="Vom Trap zum Vorfall"
 flowchart TB
@@ -978,6 +978,8 @@ Der Empfänger ist standardmäßig an und lauscht auf UDP 162. Konfigurieren Sie
 | `PROBE_SNMP_TRAP_RATE_LIMIT_PER_MINUTE` | Wie viele Traps er pro Minute weiterleitet, bevor er den Rest verwirft. | `300` |
 | `PROBE_SNMP_ENGINE_ID` | Die SNMPv3-Engine-ID der Sonde, in Hex (5 bis 32 Oktette). Setzen Sie sie nur, um die Engine-ID eines Empfängers zu behalten, den diese Sonde ersetzt. | Aus der ID der Sonde abgeleitet |
 
+Das Limit gilt für alle Geräte zusammen. Ist es aufgebraucht, kommen die Traps eines Geräts, das weniger als ein Zehntel davon gesendet hat, weiterhin durch, für alle diese Geräte zusammen noch einmal so viele. So bringt ein einzelnes lautes Gerät die anderen nicht zum Schweigen. Den Rest verwirft die Sonde und schreibt ins Log, wie viele es waren und welche Adresse am meisten gesendet hat. Einen Inform, den sie verwirft, bestätigt sie nicht, sodass das Gerät ihn erneut sendet.
+
 Mit Host-Networking, das jede Einrichtung auf der Seite [Benutzerdefinierte Sonden](/docs/probe/custom-probe) verwendet, empfängt die Sonde Traps unter der eigenen Adresse des Hosts. Ohne Host-Networking veröffentlichen Sie den UDP-Port, damit Traps die Sonde erreichen:
 
 ```bash
@@ -986,7 +988,7 @@ docker run ... -p 162:162/udp oneuptime/probe
 
 Außerhalb von Docker braucht ein Port unter 1024 erhöhte Rechte: Führen Sie die Sonde mit ihnen aus, oder setzen Sie `PROBE_SNMP_TRAP_RECEIVER_PORT` auf einen Port über 1024 und senden Sie die Traps Ihrer Geräte dorthin. Ein fehlgeschlagenes Binden wird protokolliert und beeinträchtigt die Abfrage nie. Die Seite der Sonde nennt einen Port, den sie nicht öffnen kann, und die Sonde versucht es alle 30 Sekunden erneut.
 
-`probe-1`, die Sonde, die ein selbst gehostetes OneUptime mit Docker Compose betreibt, nutzt das eigene Netzwerk des Servers und hat keine Rechte für Port 162. Setzen Sie `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` in `config.env`, führen Sie `npm start` aus, und senden Sie die Traps Ihrer Geräte an Port 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` schaltet ihren Trap-Empfänger aus.
+`probe-1`, die Sonde, die ein selbst gehostetes OneUptime mit Docker Compose betreibt, nutzt das eigene Netzwerk des Servers und nimmt Traps an dessen Port 162 an. Belegt ein anderes Programm auf dem Server diesen Port, setzen Sie `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` in `config.env`, führen Sie `npm start` aus, und senden Sie die Traps Ihrer Geräte an Port 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` schaltet ihren Trap-Empfänger aus.
 
 Richten Sie dann das Trap-Ziel Ihrer Geräte auf die Sonde, auf Cisco IOS zum Beispiel:
 

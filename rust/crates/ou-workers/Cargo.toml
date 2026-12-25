@@ -18,16 +18,16 @@ hex.workspace = true
 ou-admin.workspace = true
 ou-auth.workspace = true
 ou-base-api.workspace = true
+ou-billing.workspace = true
 ou-blob.workspace = true
 ou-cache.workspace = true
 ou-config.workspace = true
 ou-crypto.workspace = true
-ou-data-classifier.workspace = true
 ou-databases.workspace = true
 ou-db-ch.workspace = true
 ou-db-pg.workspace = true
 ou-delivery-ledger.workspace = true
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 ou-i18n.workspace = true
 ou-ical.workspace = true
 ou-jobs.workspace = true
@@ -61,6 +61,7 @@ uuid.workspace = true
 flate2.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+ou-cache = { workspace = true, features = ["testing"] }
 ou-db-ch = { workspace = true, features = ["testing"] }
 ou-db-pg = { workspace = true, features = ["testing"] }
 # An outbound proxy, and tests run again in a child process behind it.

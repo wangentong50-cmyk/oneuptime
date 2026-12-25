@@ -9,6 +9,7 @@
 //! - `ServerProducts` enforcement via `GlobalConfig.serverProducts` toggling `"incidents"`,
 //!   `"alerts"`, and `"on-call"` across real Axum HTTP routes.
 
+use crate::readiness_pg::without_a_method;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -38,7 +39,7 @@ use ou_domain_incidents::live_ai::{
     AI_INCIDENT_INTERNAL_NOTE_FEATURE, AI_INCIDENT_POSTMORTEM_FEATURE,
     AI_INCIDENT_PUBLIC_NOTE_FEATURE,
 };
-use ou_domain_incidents::live_notifications::{LiveNotificationDispatcher, SETUP_REMINDER_SUBJECT};
+use ou_domain_incidents::live_notifications::LiveNotificationDispatcher;
 use ou_domain_incidents::on_their_way;
 use ou_domain_incidents::pg::{PgIncidentsStore, PgOnCallStore};
 use ou_domain_incidents::policy_runs::user_on_call_pending::USER_ON_CALL_EXECUTE_PENDING;
@@ -590,7 +591,7 @@ async fn pg_ai_activity_logs_across_tables_and_incident_over_alert_precedence() 
            INSERT INTO "OnCallDutyPolicyExecutionLog" ("_id", "projectId", "onCallDutyPolicyId", "triggeredByIncidentId", "status", "statusMessage", "userNotificationEventType", "aiHoldOutcome", "version", "createdAt", "updatedAt")
            VALUES ('{held_run_id}', '{PROJ}', '{policy_id}', '{INC_1}', 'Executed', 'Resolved while held', 'Incident Created', 'Resolved by AI', 1, '2026-06-10T10:06:00Z', '2026-06-10T10:06:00Z');
            INSERT INTO "AIInsight" ("_id", "projectId", "fingerprint", "title", "detailMarkdown", "insightType", "severity", "status", "occurrenceCount", "firstSeenAt", "lastSeenAt", "version", "createdAt", "updatedAt")
-           VALUES ('{ai_insight_id}', '{PROJ}', 'fp-checkout-latency', 'Latency drift on checkout', 'p99 rose 3x', 'LatencyRegression', 'High', 'Open', 4, '2026-06-09T10:00:00Z', '2026-06-10T10:00:00Z', 1, '2026-06-10T10:00:00Z', '2026-06-10T10:00:00Z');"#
+           VALUES ('{ai_insight_id}', '{PROJ}', 'fp-checkout-latency', 'Latency drift on checkout', 'p99 rose 3x', 'LatencyRegression', 'High', 'ActionRequired', 4, '2026-06-09T10:00:00Z', '2026-06-10T10:00:00Z', 1, '2026-06-10T10:00:00Z', '2026-06-10T10:00:00Z');"#
     )))
     .execute(&pool)
     .await?;
@@ -942,7 +943,7 @@ async fn pg_user_readiness_methods_masking_undelivered_coverage_and_reminders() 
     )
     .bind(Uuid::parse_str(PROJ)?)
     .bind(Uuid::parse_str(ADA)?)
-    .bind(SETUP_REMINDER_SUBJECT)
+    .bind("Finish your on-call notification setup in Acme Corp")
     .bind(email_log_time)
     .execute(&pool)
     .await?;
@@ -1154,13 +1155,19 @@ async fn live_notification_dispatcher_pages_reminders_and_ics_refresh() -> TestR
     assert!(!opted_out);
     assert_eq!(transports.sent.lock().len(), 1);
 
-    // 4. dispatch_setup_reminder loads User.email & Project.name and sends exact subject.
-    strict_dispatcher.dispatch_setup_reminder(PROJ, ADA).await?;
+    // 4. dispatch_setup_reminder names the project and goes to the person's own address.
+    let ada = without_a_method(ADA.parse()?, "ada@example.com");
+    strict_dispatcher
+        .dispatch_setup_reminder(PROJ, &ada)
+        .await?;
     {
         let sent = transports.sent.lock();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[1].to, "ada@example.com");
-        assert_eq!(sent[1].subject, SETUP_REMINDER_SUBJECT);
+        assert_eq!(
+            sent[1].subject,
+            "Action needed: nothing can page you in Acme Corp"
+        );
         assert!(sent[1].html.contains("Acme Corp"));
     }
 
@@ -1548,7 +1555,29 @@ async fn live_ai_draft_provider_calls_llm_and_queues_code_task_in_pg() -> TestRe
         .await;
     assert!(matches!(missing_repo, Err(DomainError::NotFound(_))));
 
+    // Closed, done or decided against: refused, and no run is made.
+    let set_status = |status: &'static str| {
+        sqlx::query(r#"UPDATE "IncidentPostmortemActionItem" SET "status" = $2 WHERE "_id" = $1"#)
+            .bind(item_id)
+            .bind(status)
+            .execute(&pool)
+    };
+    for status in ["Done", "WontDo"] {
+        set_status(status).await?;
+        let (item, repo) = (item_id.to_string(), repo_id.to_string());
+        let closed = provider
+            .start_code_task(PROJ, &item, "PullRequest", &repo, None)
+            .await;
+        assert!(matches!(closed, Err(DomainError::BadData(_))), "{status}");
+    }
+    let runs: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AIRun""#)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(runs, 0);
+    set_status("Open").await?;
+
     // Happy path: inserts queued CodeFix AIRun and links IncidentPostmortemActionItem.codeTaskId.
+    let told = ou_db_pg::testing::ToldWorkflows::install(&pool);
     let task_id_str = provider
         .start_code_task(
             PROJ,
@@ -1600,6 +1629,18 @@ async fn live_ai_draft_provider_calls_llm_and_queues_code_task_in_pg() -> TestRe
     .fetch_one(&pool)
     .await?;
     assert_eq!(linked_task, Some(task_uuid));
+    let in_feed: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT "incidentFeedEventType", "feedInfoInMarkdown" FROM "IncidentFeed"
+           WHERE "incidentId" = $1"#,
+    )
+    .bind(Uuid::parse_str(INC_1)?)
+    .fetch_all(&pool)
+    .await?;
+    let asked = "🤖 Asked OneUptime AI to open a pull request for the action item **Add connection pool timeout**, in **Backend**.";
+    assert!(
+        in_feed.contains(&("PostmortemNote".to_string(), asked.to_string())),
+        "{in_feed:?}"
+    );
 
     // Starting a second task while the first is still Queued -> Conflict.
     let dup = provider
@@ -1612,6 +1653,13 @@ async fn live_ai_draft_provider_calls_llm_and_queues_code_task_in_pg() -> TestRe
         )
         .await;
     assert!(matches!(dup, Err(DomainError::Conflict(_))), "{dup:?}");
+
+    // The one task started told of its feed entry.
+    let entries = told.rows_created("IncidentFeed");
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0]["feedInfoInMarkdown"]
+        .as_str()
+        .is_some_and(|text| text.contains("Add connection pool timeout")));
 
     Ok(())
 }
@@ -1858,6 +1906,8 @@ async fn server_products_enforces_incidents_alerts_and_oncall_write_routes() -> 
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         })
         .await?;
     oncall_store
@@ -1984,7 +2034,7 @@ async fn server_products_enforces_incidents_alerts_and_oncall_write_routes() -> 
         (format!("/on-call-page/seen/incident/{INC_1}"), json!({})),
         (
             "/on-call-readiness/send-setup-reminder".to_string(),
-            json!({ "userId": ADA }),
+            json!({ "userIds": [ADA] }),
         ),
         (
             "/on-call-test-page/page-person".to_string(),
@@ -2182,7 +2232,8 @@ async fn live_postgres_pager_delayed_rules_claims_fallback_and_stuck_timelines()
     assert_eq!(rep_again.rules_dispatched, 0);
     assert_eq!(transports.sent.lock().len(), 1);
 
-    // 4. Stuck 'Sending' timeline >15m settles with STUCK_NOTIFICATION_STATUS_MESSAGE and version 2.
+    // 4. A timeline still 'Sending' after the day in which it is sent again settles with
+    //    STUCK_NOTIFICATION_STATUS_MESSAGE and version 2.
     let stuck_tl_id = Uuid::new_v4();
     sqlx::query(
         r#"INSERT INTO "UserOnCallLogTimeline" (
@@ -2197,7 +2248,7 @@ async fn live_postgres_pager_delayed_rules_claims_fallback_and_stuck_timelines()
     .bind(uocl_id)
     .bind(exec_id)
     .bind(exec_tl_id)
-    .bind(Utc::now() - chrono::Duration::minutes(20))
+    .bind(Utc::now() - chrono::Duration::minutes(25 * 60 + 30))
     .execute(&pool)
     .await?;
 
@@ -2491,7 +2542,7 @@ async fn the_worker_s_page_to_a_custom_channel_is_not_sent_while_custom_channels
         fallback,
         (
             "Error".to_string(),
-            "No verified notification methods available for fallback.".to_string()
+            "Ada Lovelace has no verified notification method, so this page could not be delivered. Ask them to add one in User Settings > Notification Methods.".to_string()
         )
     );
 

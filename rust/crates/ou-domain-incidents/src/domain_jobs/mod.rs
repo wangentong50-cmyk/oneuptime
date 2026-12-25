@@ -16,9 +16,12 @@
 //!   `ScheduledMaintenanceOwner:SendUnresolvedReminderNotification`
 //!   ([`crate::owner_reminders`]).
 //!
-//! And runs one of its own: monitors that nothing pauses any more are checked again
-//! ([`give_back_monitors_nothing_pauses`]).
+//! And runs three of its own: monitors that nothing pauses any more are checked again
+//! ([`give_back_monitors_nothing_pauses`]), a record that is in another state than its timeline
+//! says is put right ([`put_states_right`]), and an incident's owners are told of an SLA deadline
+//! it missed ([`sla_breach_notice`]).
 
+use crate::hooks::put_states_right;
 use crate::maintenance_schedule::MaintenanceTemplateSchedule;
 use crate::monitor_pause::give_back_monitors_nothing_pauses;
 use crate::owner_reminders::send_unresolved_reminders;
@@ -28,13 +31,14 @@ use crate::rules::{
     ReminderRecordKind, RuleLocks,
 };
 use crate::sla::{IncidentSlaBreachType, IncidentSlaEngine, IncidentSlaRecord, IncidentSlaStatus};
-use crate::sla_breach_notice;
+use crate::sla_breach_notice::{self, MissedDeadline, SlaBreachType, TELL_OWNERS_OF_BREACH_JOB};
 use crate::sla_note_reminder;
 use crate::state::{is_acknowledged_among, is_resolved_among, StateDefinition};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ou_db_pg::metadata::find_table;
 use ou_db_pg::{CreateBy, InteractionProps};
+use ou_model_hooks::DashboardUrl;
 use ou_workers::catalog::{
     DomainExecutorRegistry, DomainJobExecutor, JobDomain, JobExecutionResult, JobKind, JobSpec,
 };
@@ -42,7 +46,6 @@ use ou_workers::cron::{HandlerError, WorkerJobContext};
 use ou_workers::execution::JobDeadline;
 use ou_workers::executors::support::{failed, root, ExecutorDeps};
 use ou_workers::queues::QueueName;
-use ou_workers::user_notifications::UserNotificationService;
 use serde_json::{json, Map, Value};
 use sqlx::Row;
 use std::sync::Arc;
@@ -51,6 +54,7 @@ use uuid::Uuid;
 mod episodes;
 mod recurring_maintenance;
 
+pub(crate) use episodes::acknowledge_episodes_of;
 pub use episodes::{auto_resolve_episodes, resolve_inactive_episodes};
 pub use recurring_maintenance::schedule_recurring_maintenance_events;
 const PAGE_SIZE: i64 = 200;
@@ -71,27 +75,54 @@ pub const OVERRIDDEN_JOBS: [&str; 11] = [
 ];
 
 const GIVE_BACK_MONITORS_JOB: &str = "Monitor:GiveBackMonitorsNothingPauses";
+/// Of alerts, episodes and maintenance events, too.
+const PUT_STATES_RIGHT_JOB: &str = "Incident:KeepCurrentStateConsistent";
 
 /// The jobs of this crate that Node's catalog does not have.
-static JOBS_NODE_DID_NOT_HAVE: [JobSpec; 1] = [JobSpec {
-    name: GIVE_BACK_MONITORS_JOB,
-    domain: JobDomain::Monitor,
-    kind: JobKind::ScheduledCron {
-        schedule: "*/5 * * * *",
-        dev_schedule: None,
-        run_on_startup: true,
+static JOBS_NODE_DID_NOT_HAVE: [JobSpec; 3] = [
+    JobSpec {
+        name: GIVE_BACK_MONITORS_JOB,
+        domain: JobDomain::Monitor,
+        kind: JobKind::ScheduledCron {
+            schedule: "*/5 * * * *",
+            dev_schedule: None,
+            run_on_startup: true,
+        },
+        queue: QueueName::Worker,
+        timeout_ms: 300_000,
+        allow_overlap: false,
+        is_enterprise: false,
     },
-    queue: QueueName::Worker,
-    timeout_ms: 300_000,
-    allow_overlap: false,
-    is_enterprise: false,
-}];
+    JobSpec {
+        name: PUT_STATES_RIGHT_JOB,
+        domain: JobDomain::Incident,
+        kind: JobKind::ScheduledCron {
+            schedule: "0 8 * * *",
+            dev_schedule: None,
+            run_on_startup: true,
+        },
+        queue: QueueName::Worker,
+        timeout_ms: 1_800_000,
+        allow_overlap: false,
+        is_enterprise: false,
+    },
+    JobSpec {
+        name: TELL_OWNERS_OF_BREACH_JOB,
+        domain: JobDomain::IncidentSla,
+        kind: JobKind::OneOff,
+        queue: QueueName::Worker,
+        timeout_ms: 300_000,
+        allow_overlap: false,
+        is_enterprise: false,
+    },
+];
 
 /// Registers all domain worker job overrides onto `registry`, and the jobs Node did not have.
 pub fn register_executors(registry: &mut DomainExecutorRegistry, deps: &ExecutorDeps) {
     let executor: Arc<dyn DomainJobExecutor> =
         Arc::new(IncidentsDomainJobsExecutor { deps: deps.clone() });
-    for job in OVERRIDDEN_JOBS.into_iter().chain([GIVE_BACK_MONITORS_JOB]) {
+    let own = JOBS_NODE_DID_NOT_HAVE.iter().map(|job| job.name);
+    for job in OVERRIDDEN_JOBS.into_iter().chain(own) {
         registry.register_job(job, Arc::clone(&executor));
     }
     registry.register_extra_jobs(&JOBS_NODE_DID_NOT_HAVE);
@@ -154,6 +185,12 @@ impl DomainJobExecutor for IncidentsDomainJobsExecutor {
                     .await
                     .map_err(failed)?
             }
+            PUT_STATES_RIGHT_JOB => {
+                put_states_right(&self.deps.service, &self.deps.pool, &ctx.deadline).await?
+            }
+            TELL_OWNERS_OF_BREACH_JOB => {
+                sla_breach_notice::tell_owners(&self.deps, &ctx.payload).await?
+            }
             other => {
                 return Err(HandlerError::Failed(format!(
                     "IncidentsDomainJobsExecutor received unexpected job {other}"
@@ -182,6 +219,7 @@ pub async fn declare_incidents_when_wait_is_up(
         return Ok(0);
     }
     let now = Utc::now();
+    let dashboard_url = DashboardUrl::from_env(&deps.env);
     let mut after_id: Option<Uuid> = None;
     let mut processed = 0u64;
 
@@ -219,6 +257,7 @@ pub async fn declare_incidents_when_wait_is_up(
                 &deps.pool,
                 &deps.service,
                 deps.service.encryption_secret(),
+                &dashboard_url,
                 *project_id,
                 *alert_id,
                 now,
@@ -273,9 +312,42 @@ fn sla_status_str(status: IncidentSlaStatus) -> &'static str {
     }
 }
 
+/// Moves an SLA on from the status it was read in, and queues the notice of the deadline it
+/// `missed` in the same transaction: the incident shows it at once, and its owners are told
+/// whatever happens to the server next. `false` when another run was first, or it was resolved.
+async fn move_sla_on(
+    deps: &ExecutorDeps,
+    sla_id: Uuid,
+    (from, to): (&str, &str),
+    missed: Option<MissedDeadline>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = deps.pool.begin().await?;
+    let moved = sqlx::query(
+        r#"UPDATE "IncidentSla"
+           SET "status" = $3, "updatedAt" = NOW(), "version" = "version" + 1
+           WHERE "_id" = $1 AND "status" = $2 AND "resolvedAt" IS NULL AND "deletedAt" IS NULL"#,
+    )
+    .bind(sla_id)
+    .bind(from)
+    .bind(to)
+    .execute(&mut *tx)
+    .await?;
+    if moved.rows_affected() == 0 {
+        return Ok(false);
+    }
+    if let Some(missed) = missed {
+        missed.job().queue_on(&mut tx).await?;
+    }
+    tx.commit().await?;
+    deps.service
+        .announce_update("IncidentSla", &[sla_id], &["status"])
+        .await;
+    Ok(true)
+}
+
 /// Scans open `IncidentSla` rows for at-risk / response breach / resolution breach,
 /// auto-closing any SLA whose incident is already in a resolved-or-later state (by order),
-/// and notifying incident owners on breach with per-SLA error isolation.
+/// and having the incident's owners told on breach, with per-SLA error isolation.
 pub async fn check_sla_breaches(
     deps: &ExecutorDeps,
     deadline: &JobDeadline,
@@ -284,7 +356,6 @@ pub async fn check_sla_breaches(
         return Ok(0);
     }
     let now = Utc::now();
-    let notif_service = UserNotificationService::from_executor_deps(deps);
     let mut after_id: Option<Uuid> = None;
     let mut updated = 0u64;
 
@@ -295,16 +366,12 @@ pub async fn check_sla_breaches(
         let rows = sqlx::query(
             r#"SELECT s."_id", s."projectId", s."incidentId", s."incidentSlaRuleId",
                       s."slaStartedAt", s."responseDeadline", s."resolutionDeadline",
-                      s."respondedAt", s."resolvedAt", s."status", s."breachNotificationSentAt",
-                      i."currentIncidentStateId", i."title" AS "incidentTitle",
-                      i."incidentNumberWithPrefix",
-                      r."name" AS "ruleName",
-                      r."responseTimeInMinutes", r."resolutionTimeInMinutes",
-                      r."atRiskThresholdInPercentage"
+                      s."respondedAt", s."resolvedAt", s."status",
+                      i."currentIncidentStateId", r."atRiskThresholdInPercentage"
                FROM "IncidentSla" s
                JOIN "Incident" i ON i."_id" = s."incidentId" AND i."deletedAt" IS NULL
                LEFT JOIN "IncidentSlaRule" r ON r."_id" = s."incidentSlaRuleId" AND r."deletedAt" IS NULL
-               WHERE s."deletedAt" IS NULL
+               WHERE s."deletedAt" IS NULL AND s."resolvedAt" IS NULL
                  AND s."status" NOT IN ('Met', 'Resolution Breached')
                  AND ($1::uuid IS NULL OR s."_id" > $1)
                ORDER BY s."_id" ASC
@@ -337,12 +404,9 @@ pub async fn check_sla_breaches(
                 row.try_get("resolutionDeadline").ok().flatten();
             let responded_at: Option<DateTime<Utc>> = row.try_get("respondedAt").ok().flatten();
             let resolved_at: Option<DateTime<Utc>> = row.try_get("resolvedAt").ok().flatten();
-            let breach_told_at: Option<DateTime<Utc>> =
-                row.try_get("breachNotificationSentAt").map_err(failed)?;
             let status_raw: String = row
                 .try_get("status")
                 .unwrap_or_else(|_| "On Track".to_string());
-            let rule_name: Option<String> = row.try_get("ruleName").ok().flatten();
             let at_risk_pct: Option<i32> =
                 row.try_get("atRiskThresholdInPercentage").ok().flatten();
 
@@ -387,44 +451,28 @@ pub async fn check_sla_breaches(
                     return Ok(false);
                 };
 
-                let mut columns = vec![("status", json!(sla_status_str(check.new_status)))];
-                if check.breach_type.is_some() && breach_told_at.is_none() {
-                    columns.push(("breachNotificationSentAt", json!(now)));
-                }
-                deps.service
-                    .write_columns("IncidentSla", sla_id, columns)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if check.breach_type.is_some() {
-                    // Each breach is told of, as Node's job told of it: the response
-                    // deadline's, then the resolution deadline's (`sendBreachNotification`).
-                    let breach = match check.breach_type {
-                        Some(IncidentSlaBreachType::Response) => Some((
-                            sla_breach_notice::SlaBreachType::Response,
-                            response_deadline,
-                        )),
-                        Some(IncidentSlaBreachType::Resolution) => Some((
-                            sla_breach_notice::SlaBreachType::Resolution,
-                            resolution_deadline,
-                        )),
-                        None => None,
+                // Each breach is told of, as Node's job told of it: the response deadline's, then
+                // the resolution deadline's (`sendBreachNotification`).
+                let missed = check.breach_type.map(|breach_type| {
+                    let (breach_type, deadline) = match breach_type {
+                        IncidentSlaBreachType::Response => {
+                            (SlaBreachType::Response, response_deadline)
+                        }
+                        IncidentSlaBreachType::Resolution => {
+                            (SlaBreachType::Resolution, resolution_deadline)
+                        }
                     };
-                    if let Some((breach_type, missed_deadline)) = breach {
-                        sla_breach_notice::tell_owners_of_breach(
-                            &deps.pool,
-                            &notif_service,
-                            &deps.public_base_url(),
-                            project_id,
-                            incident_id,
-                            breach_type,
-                            missed_deadline,
-                            rule_name.clone(),
-                            now,
-                        )
-                        .await;
+                    MissedDeadline {
+                        incident_sla_id: sla_id,
+                        breach_type,
+                        deadline,
+                        found_at: now,
                     }
-                }
-                Ok(true)
+                });
+                let new_status = sla_status_str(check.new_status);
+                move_sla_on(deps, sla_id, (&status_raw, new_status), missed)
+                    .await
+                    .map_err(|e| e.to_string())
             }
             .await;
 

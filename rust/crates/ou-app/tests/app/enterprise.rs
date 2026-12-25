@@ -323,6 +323,7 @@ impl Parts {
             log_levels: &self.log_levels,
             migrations: None,
             incoming_request_stores: None,
+            mqtt_broker: None,
         }
     }
 
@@ -632,6 +633,7 @@ async fn community_code_asks_the_module_what_it_asks_nodes() -> TestResult {
         None
     );
     assert_eq!(bare.product_branding_logo(), None);
+    assert_eq!(bare.held_product_branding(), None);
     assert!(bare.billing_provider(&context).is_none());
     // Nor is a marketplace-billed project's plan change told to it.
     assert!(project_billing_hooks(Some(&bare)).is_none());
@@ -698,6 +700,7 @@ async fn the_composed_server_runs_the_modules_init_and_serves_its_routers() -> T
             longest_retry: Duration::from_millis(20),
         },
         datastore_wait: Duration::from_secs(5),
+        clickhouse_tables: Default::default(),
         health_interval: Duration::from_millis(50),
         enterprise: Some(Arc::clone(&module) as Arc<dyn EnterpriseModule>),
         migrations: None,

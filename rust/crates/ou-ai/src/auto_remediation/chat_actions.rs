@@ -336,7 +336,7 @@ impl AiRemediationApprovalPresses {
                 let title: Option<String> = row.try_get("title").ok().flatten();
                 let prefixed: Option<String> =
                     row.try_get("incidentNumberWithPrefix").ok().flatten();
-                let num: Option<i64> = row.try_get("incidentNumber").ok().flatten();
+                let num: Option<i32> = row.try_get("incidentNumber").ok().flatten();
                 let number = prefixed
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| num.map(|n| format!("#{n}")));
@@ -360,7 +360,7 @@ impl AiRemediationApprovalPresses {
             {
                 let title: Option<String> = row.try_get("title").ok().flatten();
                 let prefixed: Option<String> = row.try_get("alertNumberWithPrefix").ok().flatten();
-                let num: Option<i64> = row.try_get("alertNumber").ok().flatten();
+                let num: Option<i32> = row.try_get("alertNumber").ok().flatten();
                 let number = prefixed
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| num.map(|n| format!("#{n}")));
@@ -457,6 +457,13 @@ fn plain_answer(text: String) -> RemediationPressOutcome {
         incident_id: None,
         alert_id: None,
     }
+}
+
+/// What is said when a fix could not be approved for a reason of the server's own, which goes to
+/// its log.
+fn could_not_approve(suggestion_id: Uuid, error: &str) -> RemediationPressOutcome {
+    tracing::error!(%suggestion_id, %error, "could not approve remediation suggestion from chat");
+    plain_answer("Could not approve this fix right now. Please try again in a minute.".to_owned())
 }
 
 fn fix_subject_words(incident_id: Option<Uuid>, alert_id: Option<Uuid>) -> &'static str {
@@ -631,6 +638,9 @@ impl RemediationApprovalPresses for AiRemediationApprovalPresses {
                                 alert_id: loaded.fix.alert_id,
                             }
                         }
+                    }
+                    Err((http::StatusCode::INTERNAL_SERVER_ERROR, error)) => {
+                        could_not_approve(value.suggestion_id, &error)
                     }
                     Err((status, msg)) => {
                         if status == http::StatusCode::CONFLICT

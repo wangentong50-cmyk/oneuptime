@@ -1,6 +1,6 @@
 //! A monitor whose probes disagree. Half and half (#17159): as on Node, the probe that was added
-//! to it last decides which half is believed, whichever reports last. A probe that no longer
-//! checks the monitor disagrees with nobody.
+//! to it last decides which half is believed, whichever reports last. On all but the status: they
+//! set it, and nothing else. A probe that no longer checks the monitor disagrees with nobody.
 
 use crate::complete_monitoring::{
     attach_probe, build_evaluator_and_store, seed_monitor, seed_probe_row, seed_project_fixture,
@@ -11,7 +11,7 @@ use chrono::{Duration, Utc};
 use ou_cache::LocalCacheBackend;
 use ou_db_pg::testing::fresh_pool;
 use ou_domain_core::MonitorStore;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::error::Error;
 use std::sync::Arc;
@@ -29,6 +29,100 @@ async fn open_incidents(pool: &PgPool, monitor: Uuid) -> Result<Vec<Uuid>, sqlx:
     .bind(monitor)
     .fetch_all(pool)
     .await
+}
+
+/// Where the steps of [`single_criteria_steps`] have their criteria.
+const CRITERIA: &str =
+    "/value/monitorStepsInstanceArray/0/value/monitorCriteria/value/monitorCriteriaInstanceArray";
+
+/// With "Keep Response Content" off nothing of a page is in the monitor's logs and incidents. The
+/// probes' last checks are kept whole for OneUptime itself, which judges them again when a
+/// criteria has active hours or was changed: without the text no probe would ever have found it.
+#[tokio::test]
+async fn probes_agree_on_the_text_of_a_page_that_the_logs_do_not_keep() -> TestResult {
+    let Some((_db, pool)) = fresh_pool().await? else {
+        return Ok(());
+    };
+    let seeded = seed_project_fixture(&pool).await?;
+    let (evaluator, store) =
+        build_evaluator_and_store(&pool, Arc::new(LocalCacheBackend::new(100)))?;
+    let log = crate::wave3_monitor_turn2::RecordingLogWriter::default();
+    let evaluator = evaluator.with_monitor_log_writer(Arc::new(log.clone()));
+    let mut probes = Vec::new();
+    for name in ["Berlin", "Paris"] {
+        let project = seeded.project_id;
+        probes.push(seed_probe_row(&pool, project, name, "connected", false).await?);
+    }
+    let looking_for = |text: &str| {
+        let filters = json!([
+            { "checkOn": "Response Body", "filterType": "Contains", "value": text },
+            { "checkOn": "Response Header Value", "filterType": "Contains", "value": "degraded" },
+        ]);
+        single_criteria_steps("step", "down", &seeded, filters, None)
+    };
+    let mut with_active_hours = looking_for("Sold out");
+    let criteria = with_active_hours.pointer_mut(CRITERIA);
+    let criteria = criteria.and_then(serde_json::Value::as_array_mut);
+    criteria.ok_or("the criteria")?.push(json!({ "value": {
+        "id": "night", "name": "Offline at night", "filterCondition": "All",
+        "filters": [{ "checkOn": "Is Online", "filterType": "False" }],
+        "activeHoursTimezone": "UTC",
+        "activeHours": { "days": [0, 1, 2, 3, 4, 5, 6], "from": "00:00", "to": "01:00" },
+        "changeMonitorStatus": false, "createIncidents": false, "createAlerts": false,
+    } }));
+
+    // The criteria, what they are changed to once both probes have reported, and the incidents
+    // that are open before that.
+    for (steps, changed_to, open_before) in [
+        (with_active_hours, None, 1),
+        (looking_for("Closed"), Some(looking_for("Sold out")), 0),
+    ] {
+        let monitor = seed_monitor(&pool, &store, &seeded, "API", steps, None, false).await?;
+        for probe in probes.iter().copied() {
+            attach_probe(&pool, seeded.project_id, monitor, probe, true).await?;
+        }
+        // PostgreSQL takes no null character, wherever a site sends one.
+        let check = |probe: Uuid| {
+            json!({
+                "monitorId": monitor, "probeId": probe, "monitorStepId": "step",
+                "isOnline": true, "responseCode": 200,
+                "responseBody": "Sold out\u{0}, Ada Example",
+                "responseHeaders": { "x-status": "degraded", "x-\u{0}name": "Ada\u{0} Example" },
+            })
+        };
+        let mut now = Utc::now();
+        for (probe, open) in probes.iter().copied().zip([0, open_before]) {
+            now += Duration::seconds(5);
+            evaluator
+                .evaluate_probe_response(&check(probe), now)
+                .await?;
+            assert_eq!(open_incidents(&pool, monitor).await?.len(), open);
+        }
+        if let Some(steps) = changed_to {
+            sqlx::query(r#"UPDATE "Monitor" SET "monitorSteps" = $2 WHERE "_id" = $1"#)
+                .bind(monitor)
+                .bind(steps)
+                .execute(&pool)
+                .await?;
+            now += Duration::seconds(5);
+            let check = check(probes[0]);
+            evaluator.evaluate_probe_response(&check, now).await?;
+        }
+        assert_eq!(open_incidents(&pool, monitor).await?.len(), 1);
+    }
+
+    let logged = log.rows.lock().clone();
+    assert!(!logged.is_empty());
+    for entry in &logged {
+        assert!(!entry.to_string().contains("Example"), "{entry}");
+    }
+    let quoting: Vec<String> = sqlx::query_scalar(
+        r#"SELECT row_to_json(i)::text FROM "Incident" i WHERE row_to_json(i)::text LIKE '%Example%'"#,
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert!(quoting.is_empty(), "{quoting:?}");
+    Ok(())
 }
 
 #[tokio::test]
@@ -105,6 +199,79 @@ async fn the_probe_added_last_decides_when_the_probes_are_split() -> TestResult 
             );
         }
     }
+    Ok(())
+}
+
+/// A shop answers with errors, and once it does no more only one of its two probes finds it slow.
+/// They no longer say the same, but neither says it is down.
+#[tokio::test]
+async fn probes_that_agree_on_the_status_alone_set_it() -> TestResult {
+    let Some((_db, pool)) = fresh_pool().await? else {
+        return Ok(());
+    };
+    let seeded = seed_project_fixture(&pool).await?;
+    let (evaluator, store) =
+        build_evaluator_and_store(&pool, Arc::new(LocalCacheBackend::new(100)))?;
+    let above = |check_on: &str, value: u32| json!([{ "checkOn": check_on, "filterType": "Greater Than", "value": value }]);
+    let has_errors = above("Response Status Code", 499);
+    let mut steps = single_criteria_steps("step", "down", &seeded, has_errors, None);
+    let slow = json!({ "value": {
+        "id": "slow", "name": "Slow", "filterCondition": "All",
+        "filters": above("Response Time (in ms)", 1000),
+        "changeMonitorStatus": false, "createIncidents": false, "createAlerts": false,
+    } });
+    let criteria = steps.pointer_mut(
+        "/value/monitorStepsInstanceArray/0/value/monitorCriteria/value/monitorCriteriaInstanceArray",
+    );
+    let criteria = criteria.and_then(Value::as_array_mut);
+    criteria.ok_or("the criteria")?.insert(0, slow);
+    let monitor = seed_monitor(&pool, &store, &seeded, "API", steps, None, true).await?;
+    let mut probes = Vec::new();
+    for _ in 0..2 {
+        let probe = seed_probe_row(&pool, seeded.project_id, "Probe", "connected", false).await?;
+        attach_probe(&pool, seeded.project_id, monitor, probe, true).await?;
+        probes.push(probe);
+    }
+
+    let (up, down) = (seeded.online_status_id, seeded.offline_status_id);
+    let mut now = Utc::now();
+    // What each probe reads, the status after both have reported, and the open incidents.
+    for (codes, times, status, open) in [
+        ([200, 200], [90, 90], up, 0),
+        // They agree on nothing.
+        ([200, 500], [90, 90], up, 0),
+        // Both say it is down, and one of them that it is slow before that: nobody is paged yet.
+        ([500, 500], [2000, 90], down, 0),
+        ([500, 500], [90, 90], down, 1),
+        // Nothing resolves until they agree on that, but the monitor is back.
+        ([200, 200], [90, 2000], up, 1),
+        ([200, 200], [90, 90], up, 0),
+    ] {
+        for (probe, (code, time)) in probes.iter().zip(codes.into_iter().zip(times)) {
+            now += Duration::seconds(5);
+            let check = json!({
+                "monitorId": monitor, "probeId": probe, "monitorStepId": "step",
+                "isOnline": true, "responseCode": code, "responseTimeInMs": time,
+            });
+            evaluator.evaluate_probe_response(&check, now).await?;
+        }
+        let read = store.get_monitor(&monitor.to_string()).await?;
+        let read = read.ok_or("the monitor")?.current_monitor_status_id;
+        let said = format!("{codes:?} in {times:?}");
+        assert_eq!(read, status.to_string(), "{said}");
+        assert_eq!(open_incidents(&pool, monitor).await?.len(), open, "{said}");
+    }
+    // It went down once, for what the criteria that says so found.
+    let causes: Vec<String> = sqlx::query_scalar(
+        r#"SELECT COALESCE("rootCause", '') FROM "MonitorStatusTimeline"
+           WHERE "monitorId" = $1 AND "monitorStatusId" = $2"#,
+    )
+    .bind(monitor)
+    .bind(down)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(causes.len(), 1, "{causes:?}");
+    assert!(causes[0].contains("Response Status Code"), "{causes:?}");
     Ok(())
 }
 

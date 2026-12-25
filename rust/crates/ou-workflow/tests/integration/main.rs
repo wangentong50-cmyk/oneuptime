@@ -2,6 +2,7 @@
 
 mod affected_resources;
 mod approval_store;
+mod approvals_in_mattermost;
 mod behind_a_proxy;
 mod coverage_live_pg_and_runtime;
 mod coverage_steps_and_integrations;
@@ -11,14 +12,19 @@ mod model_store;
 mod nested_templates;
 mod oauth2_token;
 mod record_events;
+mod record_files_pg;
+mod refused_steps;
 mod resume_state;
+mod run_log_and_trace;
 mod runs_cut_off;
 mod scheduled_runs;
 mod send_email_step;
+mod state_timelines;
 mod template_oauth_suite;
 mod template_runs;
 mod templates;
 mod typed_record_values;
+mod webhook_bodies;
 mod workflow_api_parity;
 mod workflow_api_suite;
 mod workflow_approvals;

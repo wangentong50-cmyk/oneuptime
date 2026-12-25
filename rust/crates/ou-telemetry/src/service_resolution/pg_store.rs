@@ -391,6 +391,11 @@ impl PgTelemetryServiceStore {
         if !seen.is_empty() {
             query.push(r#", "otelCollectorStatus""#);
         }
+        // `applyNewApplicationDefaults`: on for a new application, though not by the column.
+        let sends_product_analytics = kind == NonServiceResourceKind::RumApplication;
+        if sends_product_analytics {
+            query.push(r#", "isProductAnalyticsEnabled""#);
+        }
         query
             .push(r#", "version", "createdByActorType") VALUES ("#)
             .push_bind(project_id)
@@ -403,6 +408,9 @@ impl PgTelemetryServiceStore {
         }
         if !seen.is_empty() {
             query.push(", 'connected'");
+        }
+        if sends_product_analytics {
+            query.push(", TRUE");
         }
         query.push(
             r#", 1, 'System') RETURNING "_id"::text, "retainTelemetryDataForDays", "telemetryRetentionConfig""#,
@@ -472,8 +480,14 @@ impl PgTelemetryServiceStore {
         project_id: &str,
         labels: &[String],
     ) -> Vec<String> {
+        if labels.len() >= MAX_LABELS_OF_A_RESOURCE {
+            tracing::warn!(
+                project_id,
+                "a resource has {MAX_LABELS_OF_A_RESOURCE} labels or more, and no more are kept"
+            );
+        }
         let mut ids = Vec::new();
-        for name in labels {
+        for name in labels.iter().take(MAX_LABELS_OF_A_RESOURCE) {
             let found: Option<String> = sqlx::query_scalar(FIND_LABEL_BY_NAME_SQL)
                 .bind(project_id)
                 .bind(name)
@@ -1004,9 +1018,16 @@ impl TelemetryServiceStore for PgTelemetryServiceStore {
             else {
                 continue;
             };
+            let sent: Vec<KeyValue> = attributes
+                .iter()
+                .map(|(key, value)| KeyValue {
+                    key: key.clone(),
+                    value: AnyValue::String(value.clone()),
+                })
+                .collect();
             let entities =
-                extract_registry_entities(project_id, &attributes, &[], "", "", &BTreeMap::new());
-            reconcile_entities_in_pg(&self.pool, project_id, &entities, &[], chrono::Utc::now())
+                extract_registry_entities(project_id, &attributes, &sent, "", "", &BTreeMap::new());
+            reconcile_entities_in_pg(&self.pool, project_id, &entities, &sent, chrono::Utc::now())
                 .await;
         }
         Ok(())

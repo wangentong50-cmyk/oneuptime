@@ -451,7 +451,6 @@ struct AnswersWithAList;
 impl McpToolBackend for AnswersWithAList {
     async fn execute_tool(
         &self,
-        _: &McpCatalog,
         _: &McpToolDescriptor,
         _: &serde_json::Map<String, Value>,
         _: &ToolExecutionContext,
@@ -474,7 +473,7 @@ async fn a_result_that_is_no_object_is_text_alone() -> TestResult {
     );
     let reply = post_rpc(
         &build_router(Arc::new(listing)),
-        rpc("tools/call", json!({"name": "oneuptime_help"})),
+        rpc("tools/call", json!({"name": "search_docs"})),
     )
     .await?;
     assert_eq!(
@@ -1210,14 +1209,14 @@ async fn a_tool_call_is_refused_in_nodes_words_and_shapes() -> TestResult {
     .await?;
     assert_eq!(
         error_result(&reply),
-        json!({"success": false, "tool": "get_incident", "error": "id is required", "suggestion": check_schema})
+        json!({"success": false, "tool": "get_incident", "error": "ID is required for read operation", "suggestion": check_schema})
     );
     let reply = post_rpc_as(
         &open,
         ("x-api-key", "rw-key"),
         rpc(
             "tools/call",
-            json!({"name": "create_residency_rule", "arguments": {"data": {}}}),
+            json!({"name": "create_residency_rule", "arguments": {"data": {"name": "EU"}}}),
         ),
     )
     .await?;
@@ -1265,18 +1264,18 @@ async fn a_tool_call_is_refused_in_nodes_words_and_shapes() -> TestResult {
         reply.json()["error"],
         json!({
             "code": JSONRPC_METHOD_NOT_FOUND,
-            "message": "Unknown tool: list_incident. Did you mean: list_incidents, list_incident_alerts, list_incident_states, list_incident_severities, list_incident_public_notes? Use 'oneuptime_list_resources' or 'oneuptime_help' to see available tools."
+            "message": "MCP error -32601: Unknown tool: list_incident. Did you mean: list_incidents, list_incident_alerts, list_incident_states, list_incident_severities, list_incident_public_notes? Use 'oneuptime_list_resources' or 'oneuptime_help' to see available tools."
         })
     );
     let reply = post_rpc(&open, rpc("tools/call", json!({"name": "zzzz"}))).await?;
     assert_eq!(
         reply.json()["error"]["message"],
-        "Unknown tool: zzzz. Use 'oneuptime_list_resources' or 'oneuptime_help' to see available tools."
+        "MCP error -32601: Unknown tool: zzzz. Use 'oneuptime_list_resources' or 'oneuptime_help' to see available tools."
     );
     for (tool, words) in [
         ("get_alert", "Connect with ?toolsets=alerts (or use ?toolsets=all) to enable it."),
-        ("list_status_pages", "Connect with ?toolsets=status-pages (available in: status-pages, core, or use ?toolsets=all) to enable it."),
-        ("list_required_tags", "Connect with ?toolsets=all to enable every tool."),
+        ("list_status_pages", "Connect with ?toolsets=status-pages (available in: status-pages, setup, core, or use ?toolsets=all) to enable it."),
+        ("list_required_tags", "Connect with ?toolsets=cloud-costs (or use ?toolsets=all) to enable it."),
     ] {
         let reply = call(
             &open,
@@ -1288,7 +1287,7 @@ async fn a_tool_call_is_refused_in_nodes_words_and_shapes() -> TestResult {
         .await?;
         assert_eq!(
             reply.json()["error"]["message"],
-            format!("Tool '{tool}' is not enabled in the requested toolsets. {words}")
+            format!("MCP error -32601: Tool '{tool}' is not enabled in the requested toolsets. {words}")
         );
     }
     Ok(())

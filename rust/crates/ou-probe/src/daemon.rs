@@ -14,6 +14,8 @@
 //!   says it (#12835)
 //! - Clean graceful drain via `ou_runtime::ShutdownSignal`.
 
+mod asked_for;
+mod device_polls;
 mod runtime;
 
 #[cfg(test)]
@@ -26,9 +28,10 @@ use crate::check_slots::{Reservation, SyntheticLane, SyntheticPlace, SyntheticRe
 use crate::client::{MonitorsDueHint, ProbeApiClient, ProbeClientError};
 use crate::config::ProbeConfig;
 use crate::cron_runs;
+use crate::device_poll_places::DevicePollPlaces;
 use crate::ingress::{
     build_incoming_request_ingress_router, build_probe_control_router, IngressState,
-    NetworkDevicePollTracker, ProbeControlState,
+    ProbeControlState,
 };
 use crate::interface_addresses::{
     for_check_in as combine_interface_addresses, list_local_interface_addresses,
@@ -37,12 +40,8 @@ use crate::interface_addresses::{
 use crate::monitors::check_budget::{self, CheckLimit};
 use crate::monitors::icmp_capability::ICMP_RECHECK_INTERVAL;
 use crate::monitors::probe_egress::{self, PROBE_EGRESS_CHECK_INTERVAL};
-use crate::monitors::MonitorExecutor;
-use crate::network_device::{
-    poll_network_device, run_network_device_diagnostic, unread_diagnostic, DevicePollBatch,
-    DevicePollConfig, DeviceReachabilityCheck, NetworkDeviceBatcherConfig, NetworkDevicePollReport,
-    NetworkDeviceResponseBatcher, DIAGNOSTIC_CONCURRENCY, NETWORK_DEVICE_DIAGNOSTIC_CLAIM_LIMIT,
-};
+use crate::monitors::{secret_values_in, MonitorExecutor};
+use crate::network_device::{NetworkDeviceBatcherConfig, NetworkDeviceResponseBatcher};
 use crate::packet_capture::describe_packet_capture_settings;
 use crate::pending_work::{AnswerDueHint, ProbePendingWorkFeature, ProbePendingWorkGate};
 use crate::receivers::closed_ports::{ClosedPorts, Receiver, ReceiverPort};
@@ -67,13 +66,12 @@ use crate::unreadable;
 use axum::routing::get as axum_get;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::future::join_all;
-use futures::stream::{self, StreamExt};
 use http::{header, HeaderName, HeaderValue, StatusCode};
 use ou_runtime::faults::{self, Panicked};
+use ou_runtime::hidden_values::keep_out_of_logs;
 use ou_runtime::log_level::{apply_raised_log_level, LogLevelSwitch, RaiseApplied, RaisedLogLevel};
 use ou_runtime::own_telemetry::describe_serve_failure;
 use ou_runtime::{read_process_rss_bytes, RuntimeState, ShutdownSignal};
-use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,6 +92,8 @@ struct DaemonWakeups {
     monitors: Arc<Notify>,
     monitor_tests: Arc<Notify>,
     network_devices: Arc<Notify>,
+    discovery_scans: Arc<Notify>,
+    diagnostics: Arc<Notify>,
     fast_aux: Arc<Notify>,
     slow_aux: Arc<Notify>,
     packet_captures: Arc<Notify>,
@@ -128,11 +128,11 @@ impl DaemonWakeups {
             match feature {
                 ProbePendingWorkFeature::Monitors => self.monitors.notify_one(),
                 ProbePendingWorkFeature::MonitorTests => self.monitor_tests.notify_one(),
-                ProbePendingWorkFeature::NetworkDevices
-                | ProbePendingWorkFeature::DiscoveryScans => self.network_devices.notify_one(),
+                ProbePendingWorkFeature::NetworkDevices => self.network_devices.notify_one(),
+                ProbePendingWorkFeature::DiscoveryScans => self.discovery_scans.notify_one(),
                 ProbePendingWorkFeature::PacketCaptures => self.packet_captures.notify_one(),
-                ProbePendingWorkFeature::NetworkDeviceDiagnostics
-                | ProbePendingWorkFeature::HostCollection
+                ProbePendingWorkFeature::NetworkDeviceDiagnostics => self.diagnostics.notify_one(),
+                ProbePendingWorkFeature::HostCollection
                 | ProbePendingWorkFeature::VMware
                 | ProbePendingWorkFeature::XcpNg
                 | ProbePendingWorkFeature::StorageArray
@@ -327,9 +327,7 @@ fn next_check_of(
 const DEFAULT_SNMP_TRAP_SYNC_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Default per-device poll deadline (`DEVICE_POLL_DEADLINE_MS` in `FetchList.ts`: 10 minutes).
-pub const NETWORK_DEVICE_POLL_DEADLINE: Duration = Duration::from_secs(10 * 60);
-/// Maximum random minute-tick jitter before network device fetches (`PROBE_CRON_JITTER_1M_MAX_MS`).
-const NETWORK_DEVICE_MINUTE_JITTER_MAX_MS: u64 = 15_000;
+const NETWORK_DEVICE_POLL_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 /// Native Rust Probe daemon instance.
 #[derive(Debug, Clone)]
@@ -349,8 +347,7 @@ pub struct ProbeDaemon {
     server_holds_synthetic_limit: Arc<AtomicBool>,
     /// The check of each monitor running now, and the hand-out of each that waits for it.
     running_checks: Arc<RunningChecks>,
-    network_device_sem: Arc<Semaphore>,
-    network_device_poll: NetworkDevicePollTracker,
+    device_poll_places: Arc<DevicePollPlaces>,
     pending_work: ProbePendingWorkGate,
     server_busy: ServerBusyTracker,
     recent_problems: ProbeRecentProblemsTracker,
@@ -395,14 +392,13 @@ impl ProbeDaemon {
         let executor = MonitorExecutor::from_config(&config);
         let lightweight_sem = Arc::new(Semaphore::new(config.max_concurrent_monitor_checks()));
         let synthetic_lane = SyntheticLane::new(
-            config.synthetic_max_concurrency.max(1),
+            config.synthetic_max_concurrency,
             config.synthetic_max_queue_size,
         );
+        synthetic_lane.set_capacity(executor.synthetic_checks_at_once());
         synthetic_lane.observe_slots();
-        let nd_conc = config.network_device_poll_concurrency.max(1);
-        let network_device_sem = Arc::new(Semaphore::new(nd_conc));
-        let network_device_poll = NetworkDevicePollTracker::new(nd_conc);
-        network_device_poll.observe_slots();
+        let device_poll_places = DevicePollPlaces::new(config.network_device_poll_concurrency);
+        device_poll_places.observe();
         let pending_work = ProbePendingWorkGate::new();
         let server_busy = ServerBusyTracker::new();
         let agentless = AgentlessCoordinator::new(
@@ -434,8 +430,7 @@ impl ProbeDaemon {
             synthetic_lane,
             server_holds_synthetic_limit: Arc::new(AtomicBool::new(false)),
             running_checks: Arc::default(),
-            network_device_sem,
-            network_device_poll,
+            device_poll_places,
             pending_work,
             server_busy,
             recent_problems,
@@ -468,7 +463,7 @@ impl ProbeDaemon {
         let monitor_total = self.config.max_concurrent_monitor_checks();
         let monitor_used = monitor_total.saturating_sub(self.lightweight_sem.available_permits());
         let synthetic_total = if playwright_ready {
-            self.config.synthetic_max_concurrency.max(1)
+            self.synthetic_lane.capacity()
         } else {
             0
         };
@@ -477,7 +472,6 @@ impl ProbeDaemon {
         } else {
             0
         };
-        let nd_snap = self.network_device_poll.snapshot();
         let mut diagnostics = json!({
             "instanceId": self.instance_id,
             "hostname": self.config.hostname,
@@ -493,9 +487,9 @@ impl ProbeDaemon {
             "syntheticSlotsTotal": synthetic_total,
             "syntheticWaiterCount": self.synthetic_lane.waiting(),
             "syntheticRejectedCount": self.synthetic_lane.rejected_count(),
-            "devicePollSlotsUsed": nd_snap.in_flight,
-            "devicePollSlotsTotal": nd_snap.limit,
-            "devicePollSaturated": nd_snap.saturated,
+            "devicePollSlotsUsed": self.device_poll_places.in_use(),
+            "devicePollSlotsTotal": self.device_poll_places.capacity(),
+            "devicePollSaturated": self.device_poll_places.is_saturated(),
             "monitorBatcherQueueSize": self.batcher.pending_count(),
             "monitorBatcherDroppedCount": self.batcher.dropped_count(),
             "deviceBatcherQueueSize": self.network_device_batcher.pending_count(),
@@ -754,6 +748,7 @@ impl ProbeDaemon {
                             Some((place, reservation.slot().await))
                         }
                     };
+                    let _kept_out = keep_out_of_logs(secret_values_in(&monitor));
                     // An error in its code ends the check alone: its slot is given back, and
                     // the monitor is checked again when it is due.
                     let check =
@@ -792,6 +787,8 @@ impl ProbeDaemon {
         in_flight: &mut JoinSet<()>,
         slot_freed: Option<Arc<Notify>>,
     ) -> Result<(usize, MonitorsDueHint), ProbeClientError> {
+        self.synthetic_lane
+            .set_capacity(self.executor.synthetic_checks_at_once());
         let now_ms = now_epoch_ms();
         if !self
             .pending_work
@@ -944,65 +941,6 @@ impl ProbeDaemon {
         Ok((count, hint))
     }
 
-    /// Polls `/monitor-test/list` once and posts each result to `/probe/response/monitor-test-ingest/:testId`.
-    /// Respects [`ProbePendingWorkGate`] and HTTP 429 [`ServerBusyTracker`] backoff.
-    pub async fn poll_and_execute_monitor_tests_once(&self) -> Result<usize, ProbeClientError> {
-        let now_ms = now_epoch_ms();
-        if !self.pending_work.should_poll(
-            ProbePendingWorkFeature::MonitorTests,
-            false,
-            None,
-            now_ms,
-        ) {
-            return Ok(0);
-        }
-        if self.server_busy.is_backing_off(WORK_MONITOR_TESTS) {
-            return Ok(0);
-        }
-        let probe_id = self
-            .client
-            .probe_id()
-            .ok_or_else(|| ProbeClientError::Config("probe not registered".to_string()))?;
-        self.pending_work
-            .mark_polled(ProbePendingWorkFeature::MonitorTests, now_ms);
-        let resp = match self.client.fetch_monitor_test_list(10).await {
-            Ok(resp) => resp,
-            Err(err) if ServerBusyTracker::is_busy_error(&err) => {
-                self.server_busy.note(WORK_MONITOR_TESTS, &err);
-                return Ok(0);
-            }
-            Err(err) => return Err(err),
-        };
-        let count = resp.list.data.len();
-
-        for test_item in resp.list.data {
-            let test_id = test_item
-                .get("_id")
-                .or_else(|| test_item.get("id"))
-                .and_then(|v| {
-                    v.as_str()
-                        .or_else(|| v.get("value").and_then(Value::as_str))
-                })
-                .unwrap_or("unknown-test")
-                .to_string();
-
-            let results = self
-                .executor
-                .execute_monitor_json(&test_item, &probe_id)
-                .await;
-            for result in results {
-                if let Err(err) = self
-                    .client
-                    .ingest_monitor_test_response(&test_id, &result)
-                    .await
-                {
-                    tracing::warn!(test_id, error = %err, "failed to report monitor test result");
-                }
-            }
-        }
-        Ok(count)
-    }
-
     /// Refreshes pending-work hints (`POST /probe/pending-work`), stopping on HTTP 404 until
     /// `/alive` re-advertises `pendingWorkRefreshInMs`, and waking newly active features.
     pub async fn refresh_pending_work_once(
@@ -1034,188 +972,6 @@ impl ProbeDaemon {
             }
             Err(err) => Err(err),
         }
-    }
-
-    /// Claims due network devices (`POST /probe/network-device/list`), polls them concurrently
-    /// (ping + optional SNMP walk) up to `PROBE_NETWORK_DEVICE_POLL_CONCURRENCY`, updates
-    /// `/metrics/network-device-poll`, and batches results via [`NetworkDeviceResponseBatcher`].
-    pub async fn poll_and_execute_network_devices_once(&self) -> Result<usize, ProbeClientError> {
-        let now_ms = now_epoch_ms();
-        if !self.pending_work.should_poll(
-            ProbePendingWorkFeature::NetworkDevices,
-            false,
-            None,
-            now_ms,
-        ) {
-            return Ok(0);
-        }
-        if self.server_busy.is_backing_off(WORK_NETWORK_DEVICES) {
-            return Ok(0);
-        }
-        self.pending_work
-            .mark_polled(ProbePendingWorkFeature::NetworkDevices, now_ms);
-
-        let mut total_polled = 0usize;
-        loop {
-            if self.server_busy.is_backing_off(WORK_NETWORK_DEVICES) {
-                break;
-            }
-            let concurrency = self.config.network_device_poll_concurrency.max(1);
-            // Match Node's `DEVICE_ROOM_TO_ASK = Math.max(1, Math.ceil(DEVICE_POLLS_AT_ONCE / 2))`.
-            let target_batch = concurrency.div_ceil(2);
-            let room = self
-                .network_device_sem
-                .available_permits()
-                .min(target_batch)
-                .max(1);
-            let body = match self.client.fetch_network_device_list(room).await {
-                Ok(b) => b,
-                Err(err) if ServerBusyTracker::is_busy_error(&err) => {
-                    self.server_busy.note(WORK_NETWORK_DEVICES, &err);
-                    break;
-                }
-                Err(err) => return Err(err),
-            };
-            let batch = DevicePollBatch::from_json(&body, room);
-            if batch.devices.is_empty() {
-                break;
-            }
-            let batch_len = batch.devices.len();
-            self.network_device_poll.set_queued(batch_len);
-            let deadline = self.network_device_poll_deadline;
-            let mut tasks = JoinSet::new();
-            for device in batch.devices {
-                let sem = Arc::clone(&self.network_device_sem);
-                let tracker = self.network_device_poll.clone();
-                let exec = self.executor.clone();
-                let batcher = self.network_device_batcher.clone();
-                tasks.spawn(async move {
-                    tracker.inc_waiting();
-                    let _permit = sem.acquire_owned().await;
-                    tracker.dec_waiting();
-                    tracker.inc_in_flight();
-                    let started = Instant::now();
-                    let mode = || {
-                        device.poll_mode.clone().unwrap_or_else(|| {
-                            if device.snmp_monitor.is_some() {
-                                "snmp".to_string()
-                            } else {
-                                "ping".to_string()
-                            }
-                        })
-                    };
-                    let poll = unreadable::checking(
-                        format!("Network device {}", device.network_device_id),
-                        unreadable::part(poll_network_device(&exec, &device)),
-                    );
-                    let report = match tokio::time::timeout(deadline, poll).await {
-                        // A device whose polls never came to an end would keep its status.
-                        Ok(None) => {
-                            let mode = mode();
-                            record_device_poll(&mode, "error", started.elapsed());
-                            let cause = unreadable::not_read("this device");
-                            Some(failed_device_poll(&device, mode, cause))
-                        }
-                        Ok(Some(report)) => {
-                            if let Some(report) = &report {
-                                let outcome = if report.is_online {
-                                    "online"
-                                } else {
-                                    "offline"
-                                };
-                                record_device_poll(&report.poll_mode, outcome, started.elapsed());
-                            }
-                            report
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                device_id = %device.network_device_id,
-                                deadline_secs = deadline.as_secs(),
-                                "network device poll exceeded per-device deadline; releasing slot"
-                            );
-                            let mode = mode();
-                            record_device_poll(&mode, "timeout", started.elapsed());
-                            let cause = format!(
-                                "Network device poll exceeded {}s deadline.",
-                                deadline.as_secs()
-                            );
-                            Some(failed_device_poll(&device, mode, cause))
-                        }
-                    };
-                    if let Some(report) = report {
-                        if let Err(err) = batcher.enqueue(report).await {
-                            tracing::warn!(error = %err, "failed to report network device poll");
-                        }
-                    }
-                    tracker.dec_in_flight();
-                });
-            }
-            while tasks.join_next().await.is_some() {}
-            self.network_device_poll.set_queued(0);
-            total_polled = total_polled.saturating_add(batch_len);
-            if !batch.is_full_batch {
-                break;
-            }
-        }
-        Ok(total_polled)
-    }
-
-    /// Claims pending on-demand network device diagnostics (`Ping`, `Traceroute`, `SNMP Walk`),
-    /// executes up to [`DIAGNOSTIC_CONCURRENCY`] in parallel, and posts each report back.
-    pub async fn poll_and_execute_network_device_diagnostics_once(
-        &self,
-    ) -> Result<usize, ProbeClientError> {
-        let now_ms = now_epoch_ms();
-        if !self.pending_work.should_poll(
-            ProbePendingWorkFeature::NetworkDeviceDiagnostics,
-            false,
-            None,
-            now_ms,
-        ) {
-            return Ok(0);
-        }
-        if self
-            .server_busy
-            .is_backing_off(WORK_NETWORK_DEVICE_DIAGNOSTICS)
-        {
-            return Ok(0);
-        }
-        self.pending_work
-            .mark_polled(ProbePendingWorkFeature::NetworkDeviceDiagnostics, now_ms);
-
-        let body = match self
-            .client
-            .fetch_network_device_diagnostics(NETWORK_DEVICE_DIAGNOSTIC_CLAIM_LIMIT)
-            .await
-        {
-            Ok(b) => b,
-            Err(err) if ServerBusyTracker::is_busy_error(&err) => {
-                self.server_busy.note(WORK_NETWORK_DEVICE_DIAGNOSTICS, &err);
-                return Ok(0);
-            }
-            Err(err) => return Err(err),
-        };
-        let jobs = body
-            .get("diagnostics")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let count = jobs.len();
-        stream::iter(jobs)
-            .for_each_concurrent(DIAGNOSTIC_CONCURRENCY, |job| async move {
-                let diagnostic = run_network_device_diagnostic(&self.executor, &job);
-                let ran = unreadable::checking(
-                    "A network device diagnostic".to_string(),
-                    unreadable::part(diagnostic),
-                );
-                if let Some(report) = ran.await.unwrap_or_else(|| unread_diagnostic(&job)) {
-                    if let Err(err) = self.client.ingest_network_device_diagnostic(report).await {
-                        tracing::warn!(error = %err, "failed to report network device diagnostic");
-                    }
-                }
-            })
-            .await;
-        Ok(count)
     }
 
     async fn wake_features(&self, woken: &[ProbePendingWorkFeature]) {
@@ -1318,12 +1074,6 @@ impl ProbeDaemon {
             wakeups.notify_features(&woken);
             wakeups.arm_due_wakes(&self.pending_work, now_epoch_ms());
         }
-        let _ = cron_runs::counted_carrying_on(
-            true,
-            cron_runs::NETWORK_DEVICE_DIAGNOSTICS,
-            Box::pin(self.poll_and_execute_network_device_diagnostics_once()),
-        )
-        .await;
         let collects = self.agentless.is_agentless_allowed();
         let _ = cron_runs::counted_carrying_on(
             collects,
@@ -1390,33 +1140,6 @@ impl ProbeDaemon {
             }
             Err(err) => Err(err),
         }
-    }
-
-    async fn run_minute_auxiliary_tick(&self, shutdown: &ShutdownSignal) {
-        // Apply minute cron jitter (`ProbeCronJitter`, up to 15s) on real 1-minute schedules
-        // so fleets of probes do not thundering-herd `/probe/network-device/list`.
-        if self.auxiliary_minute_interval >= Duration::from_secs(30) {
-            let jitter_ms = rand::thread_rng().gen_range(0..=NETWORK_DEVICE_MINUTE_JITTER_MAX_MS);
-            if jitter_ms > 0 {
-                tokio::select! {
-                    () = shutdown.clone().wait() => return,
-                    () = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
-                }
-            }
-        }
-        let now_ms = now_epoch_ms();
-        let _ = cron_runs::counted_carrying_on(
-            true,
-            cron_runs::NETWORK_DEVICE_FETCH_LIST,
-            Box::pin(self.poll_and_execute_network_devices_once()),
-        )
-        .await;
-        let _ = cron_runs::counted_carrying_on(
-            true,
-            cron_runs::DISCOVERY_SCAN_FETCH,
-            self.agentless.poll_discovery_scans_once(now_ms),
-        )
-        .await;
     }
 
     /// Syncs `/probe/snmp-trap/receiver` once and loads the returned SNMPv3 users into the
@@ -1568,39 +1291,6 @@ fn monitor_label(monitor: &Value, keys: &[&str]) -> String {
         .to_string()
 }
 
-/// The report of a poll of `device` that found nothing out, because of `cause`.
-fn failed_device_poll(
-    device: &DevicePollConfig,
-    poll_mode: String,
-    cause: String,
-) -> NetworkDevicePollReport {
-    NetworkDevicePollReport {
-        network_device_id: device.network_device_id.clone(),
-        is_online: false,
-        poll_mode,
-        ping_response: DeviceReachabilityCheck {
-            is_online: false,
-            avg_rtt_ms: None,
-            packet_loss_percent: Some(100.0),
-            failure_cause: Some(cause),
-            resolved_host: None,
-            resolved_address: None,
-            packets_sent: None,
-            packets_received: None,
-        },
-        snmp_response: None,
-        monitored_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-    }
-}
-
-/// Records a network device poll as the TS probe's `recordDevicePollMetrics` does.
-fn record_device_poll(poll_mode: &str, outcome: &str, took: Duration) {
-    let attributes = [("poll_mode", poll_mode), ("outcome", outcome)];
-    ou_runtime::app_metrics::probe::NETWORK_DEVICE_POLL_COUNT.add(1.0, &attributes);
-    ou_runtime::app_metrics::probe::NETWORK_DEVICE_POLL_DURATION
-        .record(took.as_secs_f64() * 1000.0, &attributes);
-}
-
 /// Whether OneUptime answered that it has no such route: it is older than what the probe asked
 /// for.
 fn has_no_route(error: &ProbeClientError) -> bool {
@@ -1622,8 +1312,12 @@ fn trap_receiver_sync_problem(error: &ProbeClientError) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod asked_for;
+    mod browser_slots;
+    mod device_polls;
     mod first_checks;
     mod own_faults;
+    mod secret_values;
 
     use super::*;
     use crate::monitors::icmp_capability::IcmpCapability;
@@ -2129,6 +1823,10 @@ mod tests {
         let (logs, _guard) = capture_logs();
         let run = tokio::spawn(daemon.run_with_shutdown(runtime, shutdown.subscribe()));
         wait_until(&|| cp.check_ins.load(Ordering::SeqCst) >= 3).await?;
+        // The settings it runs with are in its log, also while it reaches no OneUptime.
+        assert_eq!(logs.count("INFO message=Settings of this probe: {"), 1);
+        let ingest_url = format!("\"probeIngestUrl\":\"{base}/probe-ingest\"");
+        assert_eq!(logs.count(&ingest_url), 1);
 
         // Meanwhile it is live, and not ready, and says why.
         let http = reqwest::Client::new();
@@ -2699,7 +2397,7 @@ mod tests {
                         let refused = test_id == "unknown-test";
                         reported.lock().push(test_id);
                         if refused {
-                            StatusCode::INTERNAL_SERVER_ERROR
+                            StatusCode::NOT_FOUND
                         } else {
                             StatusCode::OK
                         }
@@ -2711,10 +2409,8 @@ mod tests {
         let daemon = ProbeDaemon::new(daemon_config(&base, &[])?)?;
         let (logs, _guard) = capture_logs();
         assert_eq!(daemon.poll_and_execute_monitor_tests_once().await?, 3);
-        assert_eq!(
-            *reported.lock(),
-            vec!["t-wrapped", "t-plain", "unknown-test"]
-        );
+        reported.lock().sort();
+        assert_eq!(*reported.lock(), ["t-plain", "t-wrapped", "unknown-test"]);
         assert_eq!(logs.count("failed to report monitor test result"), 1);
         assert_eq!(logs.count("test_id=\"unknown-test\""), 1);
         Ok(())
@@ -3564,8 +3260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn network_device_poll_uses_ceil_half_batch_limit_and_enforces_per_device_deadline(
-    ) -> TestResult {
+    async fn a_device_poll_that_does_not_end_is_given_up_at_its_deadline() -> TestResult {
         let requested_limits = Arc::new(Mutex::new(Vec::<u64>::new()));
         let reported_batches = Arc::new(Mutex::new(Vec::<Value>::new()));
         let limits_c = Arc::clone(&requested_limits);
@@ -3641,8 +3336,7 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "per-device deadline must abort stalled SNMP poll promptly"
         );
-        // ceil(25 / 2) == 13!
-        assert_eq!(*requested_limits.lock(), vec![13]);
+        assert_eq!(*requested_limits.lock(), vec![25]);
 
         daemon.network_device_batcher.flush().await;
         let reports = reported_batches.lock().clone();
@@ -3749,6 +3443,8 @@ mod tests {
         holds_synthetic_limit: bool,
         lists_asked: Arc<AtomicUsize>,
         synthetic_limits_sent: Arc<Mutex<Vec<u64>>>,
+        /// The results of the checks.
+        told: Arc<Mutex<Vec<Value>>>,
     }
 
     impl SyntheticMonitorServer {
@@ -3815,7 +3511,14 @@ mod tests {
                     )
                     .route(
                         "/probe-ingest/probe/response/ingest-batch",
-                        post(|| async { Json(json!({ "ok": true })) }),
+                        post(
+                            |State(server): State<SyntheticMonitorServer>,
+                             Json(body): Json<Value>| async move {
+                                let results = body["probeMonitorResponses"].as_array().cloned();
+                                server.told.lock().extend(results.unwrap_or_default());
+                                Json(json!({ "ok": true }))
+                            },
+                        ),
                     )
                     .with_state(self.clone());
             Ok(format!("http://{}", serve(app).await?))
@@ -3894,6 +3597,7 @@ mod tests {
         let server = SyntheticMonitorServer::with_due(20, false);
         let runner = HeldRunner::default();
         let daemon = synthetic_lane_daemon(&server.serve().await?, &runner.serve().await?)?;
+        daemon.executor.sync_browser_runner_concurrency().await;
         let (queue_full, backpressure) = (
             rejected("waiter_queue_full"),
             rejected("claim_backpressure"),
@@ -3979,6 +3683,7 @@ mod tests {
         let server = SyntheticMonitorServer::with_due(10, true);
         let runner = HeldRunner::default();
         let daemon = synthetic_lane_daemon(&server.serve().await?, &runner.serve().await?)?;
+        daemon.executor.sync_browser_runner_concurrency().await;
         let (queue_full, backpressure) = (
             rejected("waiter_queue_full"),
             rejected("claim_backpressure"),
@@ -4218,6 +3923,7 @@ mod tests {
         *server.due.lock() = vec![monitor.clone(); 4];
         let runner = HeldRunner::default();
         let daemon = synthetic_lane_daemon(&server.serve().await?, &runner.serve().await?)?;
+        daemon.executor.sync_browser_runner_concurrency().await;
         let deferred = overlaps("Synthetic Monitor", "deferred");
         let mut in_flight = JoinSet::new();
 

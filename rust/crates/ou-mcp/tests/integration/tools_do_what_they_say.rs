@@ -599,7 +599,7 @@ fn incident_and_alert_creates_take_their_owners_beside_their_fields() -> TestRes
         ("create_label", false),
     ] {
         let schema = &catalog.find_tool(tool).ok_or(tool)?.input_schema;
-        for key in [OWNER_USERS_ON_CREATE_KEY, OWNER_TEAMS_ON_CREATE_KEY] {
+        for key in ["ownerUsers", "ownerTeams"] {
             assert_eq!(
                 schema["properties"].get(key).is_some(),
                 takes,
@@ -608,57 +608,6 @@ fn incident_and_alert_creates_take_their_owners_beside_their_fields() -> TestRes
         }
     }
 
-    // Owners are read as lists of IDs, each once, and left out of the record.
-    let args: Map<String, Value> = json!({
-        "title": "Checkout is down",
-        "ownerUsers": ["550E8400-E29B-41D4-A716-446655440000", "550e8400-e29b-41d4-a716-446655440000"],
-        "ownerTeams": "660e8400-e29b-41d4-a716-446655440000",
-    })
-    .as_object()
-    .cloned()
-    .ok_or("object")?;
-    let misc = extract_owners_on_create("Incident", &args)?;
-    assert_eq!(
-        Value::Object(misc),
-        json!({
-            "ownerUsers": ["550E8400-E29B-41D4-A716-446655440000"],
-            "ownerTeams": ["660e8400-e29b-41d4-a716-446655440000"],
-        })
-    );
-    let data = extract_create_data("Incident", &args).ok_or("data")?;
-    assert_eq!(Value::Object(data), json!({ "title": "Checkout is down" }));
-    // A table that takes no owners keeps such a field as one of its own.
-    assert!(extract_owners_on_create("Label", &args)?.is_empty());
-
-    // An owner that is not an ID is refused before anything is made, saying where to find one.
-    let bad: Map<String, Value> = json!({ "title": "x", "ownerTeams": ["SRE"] })
-        .as_object()
-        .cloned()
-        .ok_or("object")?;
-    let refused = extract_owners_on_create("Alert", &bad)
-        .err()
-        .ok_or("refused")?;
-    assert!(refused.contains("Invalid ownerTeams entry 'SRE'") && refused.contains("list_teams"));
-    Ok(())
-}
-
-#[test]
-fn update_tools_take_their_fields_in_data_or_at_the_top_level() -> TestResult {
-    let wrapped: Map<String, Value> = json!({ "id": "x", "data": { "name": "Prod" } })
-        .as_object()
-        .cloned()
-        .ok_or("object")?;
-    let flat: Map<String, Value> = json!({ "id": "x", "name": "Prod" })
-        .as_object()
-        .cloned()
-        .ok_or("object")?;
-    assert_eq!(extract_update_data(&wrapped), extract_update_data(&flat));
-    assert_eq!(
-        extract_update_data(&flat).map(Value::Object),
-        Some(json!({ "name": "Prod" }))
-    );
-    let only_id: Map<String, Value> = json!({ "id": "x" }).as_object().cloned().ok_or("object")?;
-    assert!(extract_update_data(&only_id).is_none());
     Ok(())
 }
 
@@ -682,7 +631,7 @@ async fn a_backend_never_answers_ok_for_a_tool_it_cannot_run() -> TestResult {
         .cloned()
         .ok_or("object")?;
     let error = backend
-        .execute_tool(&catalog, &tool, &args, &ctx)
+        .execute_tool(&tool, &args, &ctx)
         .await
         .err()
         .ok_or("a tool nothing runs answered a success")?;
@@ -690,7 +639,7 @@ async fn a_backend_never_answers_ok_for_a_tool_it_cannot_run() -> TestResult {
     Ok(())
 }
 
-fn state() -> (Arc<McpState>, Arc<InMemoryMcpBackend>) {
+pub(crate) fn state() -> (Arc<McpState>, Arc<InMemoryMcpBackend>) {
     let cfg = McpOAuthConfig::new("https", "mcp.oneuptime.test", "test-signing-key");
     let cache: Arc<dyn CacheBackend> = Arc::new(LocalCacheBackend::new(1000));
     let oauth = Arc::new(McpOAuthServer::new(
@@ -722,7 +671,7 @@ fn state() -> (Arc<McpState>, Arc<InMemoryMcpBackend>) {
     (state, backend)
 }
 
-async fn rpc(
+pub(crate) async fn rpc(
     app: &axum::Router,
     body: Value,
     api_key: Option<&str>,
@@ -865,7 +814,7 @@ async fn retired_tool_names_and_unwired_setup_tools_are_refused_and_not_audited_
     Ok(())
 }
 
-fn call(id: u64, name: &str, arguments: Value) -> Value {
+pub(crate) fn call(id: u64, name: &str, arguments: Value) -> Value {
     json!({
         "jsonrpc": "2.0", "id": id, "method": "tools/call",
         "params": { "name": name, "arguments": arguments }
@@ -1053,93 +1002,6 @@ async fn call_read_tool_runs_reads_and_refuses_the_rest_as_node_did() -> TestRes
     Ok(())
 }
 
-#[tokio::test]
-async fn describe_resource_takes_nodes_resource_and_list_resources_says_what_is_not_offered(
-) -> TestResult {
-    let (state, _) = state();
-    let app = build_router(Arc::clone(&state));
-    for name in [
-        "Incident Severity",
-        "IncidentSeverity",
-        "list_incident_severities",
-    ] {
-        let (_, body) = rpc(
-            &app,
-            call(
-                1,
-                "oneuptime_describe_resource",
-                json!({ "resource": name }),
-            ),
-            None,
-        )
-        .await?;
-        assert_eq!(
-            body["result"]["structuredContent"]["tableName"], "IncidentSeverity",
-            "{name}: {body}"
-        );
-    }
-    // The name it took before still works.
-    let (_, body) = rpc(
-        &app,
-        call(
-            2,
-            "oneuptime_describe_resource",
-            json!({ "tableName": "Incident" }),
-        ),
-        None,
-    )
-    .await?;
-    assert_eq!(body["result"]["structuredContent"]["tableName"], "Incident");
-    let (_, body) = rpc(
-        &app,
-        call(
-            3,
-            "oneuptime_describe_resource",
-            json!({ "resource": "Nope" }),
-        ),
-        None,
-    )
-    .await?;
-    assert_eq!(
-        body["result"]["structuredContent"]["error"],
-        "Unknown resource \"Nope\". Use oneuptime_list_resources to see the resources."
-    );
-    // Telemetry is described, with the tools that read it.
-    let (_, body) = rpc(
-        &app,
-        call(
-            4,
-            "oneuptime_describe_resource",
-            json!({ "resource": "list_logs" }),
-        ),
-        None,
-    )
-    .await?;
-    assert_eq!(
-        body["result"]["structuredContent"]["tableName"],
-        "LogItemV3"
-    );
-    assert_eq!(
-        body["result"]["structuredContent"]["tools"],
-        json!({ "list": "list_logs", "count": "count_logs" })
-    );
-    assert!(body["result"]["structuredContent"]
-        .get("toolsNotOfferedYet")
-        .is_none());
-
-    let (_, body) = rpc(&app, call(5, "oneuptime_list_resources", json!({})), None).await?;
-    let answer = &body["result"]["structuredContent"];
-    assert!(answer["postgresTables"]
-        .as_array()
-        .is_some_and(|tables| tables.iter().any(|t| t == "Incident")));
-    assert!(answer.get("telemetryNotOfferedYet").is_none());
-    assert!(answer["telemetryTables"]
-        .as_array()
-        .is_some_and(|tables| tables.iter().any(|t| t["name"] == "LogItemV3"
-            && t["tools"] == json!({ "list": "list_logs", "count": "count_logs" }))));
-    Ok(())
-}
-
 #[test]
 fn list_ai_insights_is_offered_read_only_in_the_closed_loop_sre_and_telemetry_toolsets(
 ) -> TestResult {
@@ -1170,10 +1032,7 @@ fn list_ai_insights_is_offered_read_only_in_the_closed_loop_sre_and_telemetry_to
             .any(|t| t.name == "list_ai_insights")
     };
     // `ai` names `closed-loop` where a request names its toolsets.
-    assert_eq!(
-        ou_mcp::catalog::normalize_toolset_name("ai"),
-        Some("closed-loop")
-    );
+    assert_eq!(ou_mcp::normalize_toolset_name("ai"), Some("closed-loop"));
     for toolset in ["closed-loop", "sre", "telemetry", "all"] {
         assert!(listed(Some(&[toolset]), read_only), "{toolset}");
     }

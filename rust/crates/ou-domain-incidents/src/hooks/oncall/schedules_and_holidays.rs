@@ -1,5 +1,6 @@
 use super::*;
 use crate::policy_runs::policy_notices;
+use ou_model_hooks::schedules_due::{leave_due, BY_ID, OFF_ON_CALENDARS};
 
 // ============================================================================
 // ScheduleHooks (`OnCallDutyPolicySchedule`): firstLayerUsers (#14414 F1) &
@@ -420,6 +421,7 @@ impl ModelHooks for ScheduleHooks {
                         error = %err,
                         "Failed marking schedule rosterRefreshDueAt after timezone update"
                     );
+                    leave_due(pool, None, BY_ID, &[sched_uuid], Utc::now()).await;
                 }
             }
         }
@@ -606,8 +608,31 @@ impl HolidayCalendarHooks {
                     schedules = carried.schedule_ids.len(),
                     "Could not have the schedules off on a deleted holiday calendar worked out again"
                 );
+                leave_due(pool, None, BY_ID, &carried.schedule_ids, Utc::now()).await;
             }
         }
+    }
+}
+
+/// A calendar's name without the white space around it; one that is blank is none.
+fn trim_name(data: &mut PgRow) {
+    if let Some(Value::String(name)) = data.get_mut("name") {
+        *name = js::trim(name).to_string();
+    }
+}
+
+/// The link a write gives a calendar, and its host; none for a calendar without one
+/// (`isNoLink`, `checkLink`).
+fn written_link(value: Option<&Value>) -> Result<Option<(String, String)>, DbError> {
+    let link = match value {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(link)) if js::trim(link).is_empty() => return Ok(None),
+        // What is no text is no link.
+        Some(link) => link.as_str().unwrap_or(""),
+    };
+    match normalize_external_calendar_link(link) {
+        Ok(link) => Ok(Some(link)),
+        Err(problem) => refuse(problem),
     }
 }
 
@@ -638,15 +663,8 @@ impl ModelHooks for HolidayCalendarHooks {
             ));
         }
 
-        if let Some(raw_url) = create_by
-            .data
-            .get("calendarUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let (normalized, host) = normalize_external_calendar_link(raw_url)
-                .map_err(|e| DbError::BadData(e.to_string()))?;
+        trim_name(&mut create_by.data);
+        if let Some((normalized, host)) = written_link(create_by.data.get("calendarUrl"))? {
             create_by
                 .data
                 .insert("calendarUrl".to_string(), json!(normalized));
@@ -666,30 +684,14 @@ impl ModelHooks for HolidayCalendarHooks {
         _ctx: HookContext<'_>,
         mut update_by: UpdateBy,
     ) -> Result<OnUpdate, DbError> {
-        if let Some(name) = update_by
-            .data
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_string())
-        {
-            update_by.data.insert("name".to_string(), json!(name));
-        }
+        trim_name(&mut update_by.data);
         if !update_by.data.contains_key("calendarUrl") {
             return Ok(OnUpdate::new(update_by));
         }
-        let maybe_url = update_by
-            .data
-            .get("calendarUrl")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
 
         // Derived/computed columns (`update: []`) are staged in `server_set_columns` so RBAC
         // checks only the caller's payload and non-root calendar edits succeed (`A4-T2-01`).
-        if let Some(raw_url) = maybe_url {
-            let (normalized, host) = normalize_external_calendar_link(&raw_url)
-                .map_err(|e| DbError::BadData(e.to_string()))?;
+        if let Some((normalized, host)) = written_link(update_by.data.get("calendarUrl"))? {
             update_by
                 .data
                 .insert("calendarUrl".to_string(), json!(normalized));
@@ -790,6 +792,7 @@ impl ModelHooks for HolidayCalendarHooks {
                         error = %err,
                         "Failed marking schedule rosterRefreshDueAt on holiday calendar change"
                     );
+                    leave_due(pool, None, OFF_ON_CALENDARS, &[cal_id], Utc::now()).await;
                 }
             }
         }
@@ -817,19 +820,12 @@ impl ModelHooks for HolidayCalendarHooks {
                 .as_ref()
                 .or_else(|| ctx.service.primary_pool())
             {
-                match crate::pg::get_schedule_ids_off_on_holiday_calendars(pool, &calendar_ids)
-                    .await
-                {
-                    Ok(ids) => schedule_ids = ids,
-                    // The calendars are deleted all the same: their schedules are worked out
-                    // again at their next hand-over.
-                    Err(err) => {
-                        tracing::error!(
-                            error = %err,
-                            "Could not read the schedules off on the holiday calendars being deleted"
-                        );
-                    }
-                }
+                // Nothing names them once the calendars are gone, so nothing is deleted without
+                // them.
+                schedule_ids =
+                    crate::pg::get_schedule_ids_off_on_holiday_calendars(pool, &calendar_ids)
+                        .await
+                        .map_err(|error| DbError::Database(error.to_string()))?;
             }
         }
         Ok(OnDelete::with_carry_forward(
@@ -901,6 +897,7 @@ impl HolidayHooks {
                 error = %err,
                 "Failed marking schedules rosterRefreshDueAt on holiday change"
             );
+            leave_due(pool, None, OFF_ON_CALENDARS, calendar_ids, Utc::now()).await;
         }
     }
 }
@@ -910,6 +907,16 @@ pub(super) struct HolidayCalendarIdsCarryForward {
     pub(super) entries: Vec<(Uuid, Uuid)>,
 }
 
+/// A holiday has a name (`HolidayService.readName`).
+fn name_holiday(data: &mut PgRow) -> Result<(), DbError> {
+    trim_name(data);
+    let name = data.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.is_empty() {
+        return refuse("Name the holiday.");
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl ModelHooks for HolidayHooks {
     async fn on_before_create(
@@ -917,6 +924,7 @@ impl ModelHooks for HolidayHooks {
         ctx: HookContext<'_>,
         mut create_by: CreateBy,
     ) -> Result<OnCreate, DbError> {
+        name_holiday(&mut create_by.data)?;
         let starts_on = create_by
             .data
             .get("startsOn")
@@ -938,19 +946,22 @@ impl ModelHooks for HolidayHooks {
         create_by.data.insert("endsOn".to_string(), json!(ends_on));
 
         if let Some(cal_id) = create_by.data.get("holidayCalendarId").and_then(read_id) {
-            let count = ctx
+            let typed_in = ctx
                 .service
                 .count_by(
                     ctx.table,
-                    object([("holidayCalendarId", json!(cal_id))]),
+                    object([
+                        ("holidayCalendarId", json!(cal_id)),
+                        ("isFromCalendarLink", json!(false)),
+                    ]),
                     None,
                     &InteractionProps::root(),
                     false,
                 )
                 .await?;
-            if count.count >= HOLIDAYS_PER_CALENDAR as u64 {
+            if typed_in.count >= HOLIDAYS_PER_CALENDAR as u64 {
                 return refuse(format!(
-                    "A holiday calendar can hold at most {HOLIDAYS_PER_CALENDAR} holidays."
+                    "A holiday calendar can hold up to {HOLIDAYS_PER_CALENDAR} holidays. Delete past ones to add more."
                 ));
             }
         }
@@ -990,6 +1001,9 @@ impl ModelHooks for HolidayHooks {
             .find_rows_and_hold_update_to_them(ctx.table, &mut update_by, &select)
             .await?;
 
+        if update_by.data.contains_key("name") {
+            name_holiday(&mut update_by.data)?;
+        }
         let mut entries = Vec::new();
         for row in &rows {
             if !update_by.props.is_root && row.get("isFromCalendarLink") == Some(&Value::Bool(true))
@@ -1187,6 +1201,26 @@ impl EscalationRuleTargetHooks {
             );
         }
     }
+
+    /// Works out again who is on call in `schedule_ids`, whose shifts are the same as before.
+    pub(super) async fn refresh_rosters(&self, pool: &PgPool, schedule_ids: &[Uuid]) {
+        let store = self.on_call_store(pool);
+        let now = Utc::now();
+        if let Some(teller) = self.teller.get() {
+            teller
+                .refresh_rosters(&store, self.dashboard_url.as_str(), schedule_ids, now)
+                .await;
+            return;
+        }
+        for schedule_id in schedule_ids {
+            if let Err(error) =
+                refresh_schedule_roster_and_bump_shift_config(pool, &store, *schedule_id, now).await
+            {
+                error!(%schedule_id, %error, "Could not work out again who is on call in a schedule");
+            }
+        }
+    }
+
     /// A row of the table, read as OneUptime with what its policy is told of it.
     pub(super) async fn read_target(&self, ctx: HookContext<'_>, id: &str) -> Option<RuleTarget> {
         let found = ctx
@@ -1541,7 +1575,7 @@ impl ModelHooks for EscalationRuleTargetHooks {
     }
 }
 
-pub(super) async fn open_policy_time_log_if_needed(
+pub(crate) async fn open_policy_time_log_if_needed(
     pool: &PgPool,
     project_id: Uuid,
     policy_id: Uuid,
@@ -1553,7 +1587,8 @@ pub(super) async fn open_policy_time_log_if_needed(
     // Scope explicitly on `(onCallDutyPolicyEscalationRuleId, teamId, onCallDutyPolicyScheduleId)`
     // using `IS NOT DISTINCT FROM` so direct-user, team, and schedule logs never dedup across
     // distinct contexts (Node `OnCallDutyPolicyTimeLogService.ts:51-75`, `A4-T2-08`). Nothing
-    // pages somebody who is no member of the project: they are logged once they join.
+    // pages somebody who is no member of the project: they are logged once they join. Nor does an
+    // archived policy page anybody: its people are logged once it is back in service.
     let needs_none: bool = sqlx::query_scalar(
         r#"SELECT EXISTS(
                SELECT 1 FROM "OnCallDutyPolicyTimeLog"
@@ -1569,6 +1604,8 @@ pub(super) async fn open_policy_time_log_if_needed(
                SELECT 1 FROM "TeamMember"
                WHERE "projectId" = $1 AND "userId" = $6
                  AND "hasAcceptedInvitation" = TRUE AND "deletedAt" IS NULL
+           ) OR EXISTS(
+               SELECT 1 FROM "OnCallDutyPolicy" WHERE "_id" = $2 AND "isArchived"
            )"#,
     )
     .bind(project_id)

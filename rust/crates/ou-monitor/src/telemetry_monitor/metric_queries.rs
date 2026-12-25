@@ -3,6 +3,7 @@
 use super::attribute_filters::{attribute_clauses, attributes_of};
 use super::metric_arrivals::{slot_arrivals, step_judges_freshness, ArrivalQuery, QueryArrivals};
 use super::metric_baselines::{hours_of, BaselinesAsked, JudgedQuery, StepBaselines};
+use super::promql::PromqlStep;
 use super::*;
 use crate::anomaly::metric_history::HistoryQuery;
 use crate::anomaly::payload::{add_baselines, METRIC_BASELINES};
@@ -15,18 +16,21 @@ use crate::grouping::{compute_series_fingerprint, WHOLE_MONITOR_FINGERPRINT};
 use crate::infra_scoping::{
     aggregation_bucket_seconds, build_distribution_metric_sql, build_scalar_metric_sql, ch_in_list,
     ch_quote, ch_ts, convert_value_for_legend, default_metric_lookback_seconds,
-    extract_group_by_keys, extract_lookback_seconds_with_default, load_metric_catalog,
-    longest_bucket_ms, metric_config_for_step, names_services, non_empty_str, of_services,
-    resolve_infra_scope, string_list, FinishedPods, ResolvedInfraScope,
+    extract_group_by_keys, extract_lookback_seconds_with_default, latest_reading_clause,
+    load_metric_catalog, longest_bucket_ms, metric_config_for_step, names_services, non_empty_str,
+    of_services, resolve_infra_scope, string_list, FinishedPods, ResolvedInfraScope,
     DEFAULT_LLM_LOOKBACK_SECONDS, DEFAULT_PROFILES_LOOKBACK_SECONDS, IS_PRESENT,
-    MAX_LLM_LOOKBACK_SECONDS, MAX_METRIC_QUERY_ROWS,
+    MAX_LLM_LOOKBACK_SECONDS, MAX_METRIC_QUERY_ROWS, METRIC_ROW_HAS_VALUE_SQL,
+    SCALAR_ROW_HAS_VALUE_SQL,
 };
 use crate::metric_formula::{evaluate_metric_formula, MetricPoint, NamedMetricSeries};
 use crate::metric_zero_fill::{is_total, MetricCatalog, ZeroFill};
 use crate::platform_metric_units::catalogue_unit;
 use crate::retry_hints::judged_criteria;
 use crate::silent_series::ExpectedSeries;
+use crate::step_metrics::view_of_step;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use ou_model_hooks::metric_name::stored_metric_name;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
@@ -146,6 +150,7 @@ struct MetricStepRead<'a> {
     catalog: &'a MetricCatalog,
     baselines_asked: &'a BaselinesAsked,
     judges_freshness: bool,
+    judges_latest_reading: bool,
 }
 
 /// What one query of a metric step read.
@@ -167,6 +172,8 @@ struct AggregatedMetricQuery<'a> {
     /// The pods whose rows do not count.
     finished_pods: Option<&'a FinishedPods>,
     aggregation_type: Option<&'a str>,
+    /// Whether a data point is what its series said last in the point's time, and not all it said.
+    reads_latest: bool,
     /// The attributes the rows are grouped by, and the label each is in a series.
     group_by: &'a [String],
     labels: &'a [String],
@@ -520,6 +527,7 @@ impl TelemetryMonitorEvaluator {
         &self,
         (project_id, monitor_id): (Uuid, Uuid),
         mtype: &str,
+        steps: &Value,
         step: &Map<String, Value>,
         now: DateTime<Utc>,
     ) -> Result<Value, EvaluationError> {
@@ -532,9 +540,8 @@ impl TelemetryMonitorEvaluator {
         );
         let start = now - ChronoDuration::seconds(lookback);
 
-        let view_config = cfg
-            .and_then(|c| c.get("metricViewConfig"))
-            .or_else(|| step.get("metricViewConfig"));
+        let view_config = view_of_step(cfg, step);
+        let view_config = view_config.as_ref();
 
         if cfg.is_none() && view_config.is_none() {
             let why = format!("This {mtype} monitor has no settings that say what it checks.");
@@ -544,10 +551,16 @@ impl TelemetryMonitorEvaluator {
         // The form keeps the PromQL query of a step that is written with the query builder again
         // (`MonitorStepMetricMonitor.ts`).
         let language = cfg.and_then(|cfg| cfg.get("queryLanguage")?.as_str());
-        if let Some(cfg) = cfg.filter(|_| language == Some("PromQL")) {
-            return self
-                .evaluate_promql((project_id, monitor_id), cfg, (start, now))
-                .await;
+        if let Some(config) = cfg.filter(|_| language == Some("PromQL")) {
+            let of = PromqlStep {
+                project_id,
+                monitor_id,
+                monitor_type: mtype,
+                steps,
+                step,
+                config,
+            };
+            return self.evaluate_promql(&of, (start, now)).await;
         }
 
         let aggregates_whole_window = cfg
@@ -577,10 +590,10 @@ impl TelemetryMonitorEvaluator {
         let query_configs = view_config
             .and_then(|vc| vc.get("queryConfigs"))
             .and_then(Value::as_array);
-        let all_metric_names = collect_metric_names(query_configs, cfg);
-        let catalog = load_metric_catalog(&self.pool, project_id, &all_metric_names).await;
-
         let StepQueries { specs, group_by } = queries_of_step(query_configs, cfg, mtype);
+        let names = specs.iter().filter_map(|spec| spec.metric_name.clone());
+        let names: Vec<String> = names.collect();
+        let catalog = load_metric_catalog(&self.pool, project_id, &names).await;
         let baselines_asked = BaselinesAsked::by_step(step, view_config);
         let step_read = MetricStepRead {
             project_id,
@@ -594,12 +607,14 @@ impl TelemetryMonitorEvaluator {
             catalog: &catalog,
             baselines_asked: &baselines_asked,
             judges_freshness: step_judges_freshness(step),
+            judges_latest_reading: judge_latest_reading,
         };
         let mut named_series: Vec<NamedMetricSeries> = Vec::new();
         let mut counting: Vec<String> = Vec::new();
         let mut query_arrivals: Vec<(String, Option<QueryArrivals>)> = Vec::new();
         let mut complete_from_ms: Option<i64> = None;
         let mut per_query_series: Vec<(String, SeriesByFingerprint)> = Vec::new();
+        let mut query_attributes: Vec<Value> = Vec::new();
         let is_grouped = !group_by.is_empty();
         let mut baselines = StepBaselines::default();
         let mut first_scope = resolve_infra_scope(&self.pool, project_id, mtype, cfg, None).await;
@@ -608,6 +623,7 @@ impl TelemetryMonitorEvaluator {
             let read = self
                 .read_metric_query(&step_read, place, spec, &mut baselines)
                 .await?;
+            query_attributes.push(spec.attributes_read(&read.scope.applied_attributes));
             if first_scope.absence_kind.is_none() && read.scope.absence_kind.is_some() {
                 first_scope = read.scope;
             }
@@ -686,6 +702,7 @@ impl TelemetryMonitorEvaluator {
             },
             "dataPointIntervalMs": step_read.data_point_ms,
             "nativeUnitsByMetricName": units_by_metric_name(mtype, &specs, &catalog),
+            "queryAttributes": query_attributes,
             "evaluatedAt": now.to_rfc3339(),
         });
         if let Some(obj) = payload.as_object_mut() {
@@ -790,6 +807,8 @@ impl TelemetryMonitorEvaluator {
                 narrowed_by: &narrowed_by,
                 finished_pods: finished_pods.as_ref(),
                 aggregation_type: spec.agg_type.as_deref(),
+                // The one value of a whole window is made of all that was said in it.
+                reads_latest: step.judges_latest_reading && step.bucket_secs.is_some(),
                 group_by: &group_by,
                 labels: step.group_by,
             })
@@ -876,6 +895,7 @@ impl TelemetryMonitorEvaluator {
             narrowed_by,
             finished_pods,
             aggregation_type,
+            reads_latest,
             group_by,
             labels,
         } = *query;
@@ -887,14 +907,30 @@ impl TelemetryMonitorEvaluator {
             in_window,
         ];
         let clauses = [&metric_in_window, narrowed_by, of_pods.as_slice()].concat();
+        let rows_read = |has_value: &str| {
+            let latest = reads_latest
+                .then(|| latest_reading_clause(&clauses, has_value, group_by, bucket_secs, now));
+            clauses.iter().cloned().chain(latest).collect::<Vec<_>>()
+        };
 
-        let dist_sql =
-            build_distribution_metric_sql(&clauses, aggregation_type, group_by, bucket_secs, now);
+        let dist_sql = build_distribution_metric_sql(
+            metric_name,
+            &rows_read(METRIC_ROW_HAS_VALUE_SQL),
+            aggregation_type,
+            group_by,
+            bucket_secs,
+            now,
+        );
         let rows = match self.query_rows(&dist_sql).await {
             Ok(r) => r,
             Err(err) if is_unknown_column_error(&err) => {
-                let scalar_sql =
-                    build_scalar_metric_sql(&clauses, aggregation_type, group_by, bucket_secs, now);
+                let scalar_sql = build_scalar_metric_sql(
+                    &rows_read(SCALAR_ROW_HAS_VALUE_SQL),
+                    aggregation_type,
+                    group_by,
+                    bucket_secs,
+                    now,
+                );
                 self.query_rows(&scalar_sql).await?
             }
             Err(err) => return Err(err),
@@ -1091,6 +1127,13 @@ impl MetricQuerySpec<'_> {
         own
     }
 
+    /// All filters on attributes the query is read with.
+    fn attributes_read(&self, watched: &Map<String, Value>) -> Value {
+        let mut read = watched.clone();
+        read.extend(self.own_attributes(watched));
+        Value::Object(read)
+    }
+
     /// The conditions the query itself is saved with, beside those of what the monitor watches.
     fn own_clauses(&self, watched: &Map<String, Value>) -> Result<Vec<String>, NotJudged> {
         let Some(filters) = self.filter_data else {
@@ -1108,29 +1151,6 @@ impl MetricQuerySpec<'_> {
         }
         Ok(clauses)
     }
-}
-
-fn collect_metric_names(
-    query_configs: Option<&Vec<Value>>,
-    cfg: Option<&Map<String, Value>>,
-) -> Vec<String> {
-    let mut all_metric_names: Vec<String> = Vec::new();
-    if let Some(configs) = query_configs {
-        for qc in configs {
-            let name = qc
-                .pointer("/metricQueryData/filterData/metricName")
-                .and_then(Value::as_str)
-                .or_else(|| qc.get("metricName").and_then(Value::as_str));
-            if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
-                if !all_metric_names.iter().any(|x| x == n) {
-                    all_metric_names.push(n.to_string());
-                }
-            }
-        }
-    } else if let Some(n) = cfg.and_then(|c| non_empty_str(c.get("metricName"))) {
-        all_metric_names.push(n.to_string());
-    }
-    all_metric_names
 }
 
 /// The queries of a metric step.
@@ -1212,7 +1232,7 @@ fn queries_of_step<'a>(
         group_by = extract_group_by_keys(cfg);
         specs.push(MetricQuerySpec {
             alias: "a".to_string(),
-            metric_name: Some(metric_name.to_string()),
+            metric_name: Some(stored_metric_name(metric_name)),
             filter_data: cfg,
             agg_type,
             legend_unit: None,

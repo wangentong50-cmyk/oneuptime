@@ -30,6 +30,7 @@ pub(super) use crate::workspace_messaging::{ChannelMessage, MAX_CHANNEL_HISTORY_
 
 mod channel_names;
 mod client;
+pub(crate) mod typed_text;
 
 pub use channel_names::{NamedSlackChannel, SlackChannelNames};
 pub use client::*;
@@ -68,8 +69,8 @@ pub enum SlackError {
         /// Human-readable message.
         message: String,
     },
-    /// Transport error.
-    #[error("Slack HTTP transport error: {0}")]
+    /// Slack was not reached, or gave no answer: why.
+    #[error("{0}")]
     Transport(String),
 }
 

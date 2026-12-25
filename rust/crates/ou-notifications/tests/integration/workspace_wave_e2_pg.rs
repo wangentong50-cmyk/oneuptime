@@ -21,11 +21,18 @@ use base64::Engine as _;
 use chrono::Utc;
 use hmac::{Hmac, Mac};
 use ou_db_pg::{PgService, PgServiceConfig, SqlxPgExecutor};
+use ou_markdown::FeedMarkdown;
 use ou_notifications::chat_ai::{
     ChatAiAnswer, ChatAiAnswerer, ChatAiCitation, ChatAiOutcome, ChatAiRequest,
     SLACK_AI_FAILED_TEXT,
 };
-use ou_notifications::router::NotificationRouterState;
+use ou_notifications::chat_members::{ChatMember, ChatRefusal};
+use ou_notifications::public_note_approval::{
+    encode_public_note_approval_value, public_note_text_digest, PublicNoteApprovalPresses,
+    PublicNoteApprovalValue, PublicNoteKind, PublicNotePress, PublicNotePressed,
+    UNVERIFIED_PUBLIC_NOTE_APPROVAL_MESSAGE,
+};
+use ou_notifications::router::{NotificationRouterState, CHAT_AI_NOT_AVAILABLE};
 use ou_notifications::slack::SlackClient;
 use ou_notifications::teams::{
     BotFrameworkTokenVerifier, MicrosoftTeamsClient, MicrosoftTeamsCloud,
@@ -38,10 +45,14 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use crate::router_support::{router, send, FakeProvider, Reply, TestResult};
+use crate::router_support::{router, send, until, FakeProvider, Reply, TestResult};
 
 const SLACK_SECRET: &str = "wave-e2-slack-signing-secret";
 const BOT_APP_ID: &str = "00000000-0000-0000-0000-00000000e202";
+
+/// A button press in Notification Logs: what was pressed, in which channel, by whom, and on
+/// which record.
+type LoggedPress = (String, Option<String>, Option<Uuid>, Option<Uuid>);
 
 fn slack_signature(
     secret: &str,
@@ -102,6 +113,33 @@ impl ChatAiAnswerer for StubChatAi {
                 stop_note_in_markdown: None,
             }),
         }
+    }
+}
+
+/// Stands in for what decides public notes: it keeps who pressed what, about which note.
+#[derive(Debug, Default)]
+struct RecordedNotePresses(Mutex<Vec<(Uuid, PublicNoteApprovalValue, String)>>);
+
+#[async_trait]
+impl PublicNoteApprovalPresses for RecordedNotePresses {
+    async fn press(
+        &self,
+        member: &ChatMember,
+        value: &PublicNoteApprovalValue,
+        press: PublicNotePress<'_>,
+    ) -> Result<PublicNotePressed, ChatRefusal> {
+        let answer = match press {
+            PublicNotePress::StartReject => PublicNotePressed::AskForReason,
+            PublicNotePress::Approve => {
+                PublicNotePressed::Decided(FeedMarkdown::as_markdown("You **approved** it."))
+            }
+            PublicNotePress::Reject { .. } => {
+                PublicNotePressed::Decided(FeedMarkdown::as_markdown("You **rejected** it."))
+            }
+        };
+        let pressed = (member.user_id, value.clone(), format!("{press:?}"));
+        self.0.lock().push(pressed);
+        Ok(answer)
     }
 }
 
@@ -423,7 +461,7 @@ async fn slack_router_edge_cases_events_actions_commands_and_ai_pg() -> TestResu
         .text()
         .contains("not connected to a OneUptime project yet"));
 
-    // Unknown slash command without chat_ai
+    // Without chat_ai, words that are no command are answered as the question they are
     let r = signed_slack(
         &app_no_ai,
         "/api/slack/command",
@@ -433,9 +471,9 @@ async fn slack_router_edge_cases_events_actions_commands_and_ai_pg() -> TestResu
     )
     .await?;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.text().contains("Unknown command `xyzzy`"));
+    assert!(r.text().contains(CHAT_AI_NOT_AVAILABLE));
 
-    // Events: unhandled event type + unconnected app_mention without chat_ai
+    // Events: unhandled event type + app_mention without chat_ai, answered behind the request
     let r = signed_slack(
         &app_no_ai,
         "/api/slack/events",
@@ -461,13 +499,16 @@ async fn slack_router_edge_cases_events_actions_commands_and_ai_pg() -> TestResu
     )
     .await?;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(slack_calls
-        .lock()
-        .iter()
-        .any(|(m, body)| m == "chat.postMessage"
-            && body["text"]
-                .as_str()
-                .is_some_and(|t| t.contains("connect your Slack account"))));
+    let told = |words: &str| {
+        let calls = slack_calls.lock();
+        calls.iter().any(|(m, body)| {
+            m == "chat.postEphemeral"
+                && body["user"] == "U_STRANGER"
+                && body["text"].as_str().is_some_and(|t| t.contains(words))
+        })
+    };
+    until(|| told(CHAT_AI_NOT_AVAILABLE)).await;
+    assert!(told(CHAT_AI_NOT_AVAILABLE));
 
     // Reaction added on Alert channel: 1) creates AlertInternalNote, 2) duplicate skips via note_exists, 3) empty text skips
     history_mode.store(1, Ordering::SeqCst);
@@ -691,7 +732,7 @@ async fn slack_router_edge_cases_events_actions_commands_and_ai_pg() -> TestResu
     .await?;
     assert_eq!(r.status, StatusCode::OK);
 
-    // Events with chat_ai: unconnected app_mention (refusal posted to thread), DM history fail, thread replies fail
+    // Events with chat_ai: unconnected app_mention (asked alone to connect), DM history fail, thread replies fail
     let event_payloads = [
         json!({
             "type": "event_callback",
@@ -735,6 +776,9 @@ async fn slack_router_edge_cases_events_actions_commands_and_ai_pg() -> TestResu
     }
     assert!(ai_calls.lock().iter().any(|q| q.contains("dm status?")));
     assert!(ai_calls.lock().iter().any(|q| q.contains("thread status?")));
+    let prompt = "Connect your Slack account";
+    until(|| told(prompt)).await;
+    assert!(told(prompt));
 
     Ok(())
 }
@@ -983,7 +1027,9 @@ async fn teams_router_edge_cases_actions_feedback_history_and_placeholder_fallba
     )
     .await?;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.text().contains("Unsupported action"));
+    assert!(r
+        .text()
+        .contains("This button no longer works. Open the record in OneUptime instead."));
 
     // Message button press with failing bot sign-in & no fallback teams_bot_token
     let r = post_teams_activity(
@@ -1130,6 +1176,10 @@ async fn teams_router_edge_cases_actions_feedback_history_and_placeholder_fallba
     .await?;
     assert_eq!(r.status, StatusCode::OK);
 
+    // A question is answered behind the request that brought it.
+    let is_asked = |question: &str| ai_calls.lock().iter().any(|q| q.contains(question));
+    let is_updated = || recorded.lock().iter().any(|(m, _)| m == "PUT");
+    until(|| is_asked("personal status?") && is_asked("channel status?") && is_updated()).await;
     assert!(ai_calls
         .lock()
         .iter()
@@ -1196,18 +1246,8 @@ async fn a4_t3_17_legacy_action_ids_public_note_approval_and_slack_page_incident
     .await?;
     let project_id = seeded.project_id;
     let approver_id = seeded.user_id;
-    let author_id = Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO "User" (_id, email, name, slug, version) VALUES ($1, $2, 'Author', $3, 1)"#,
-    )
-    .bind(author_id)
-    .bind(format!("author-{author_id}@example.test"))
-    .bind(format!("author-{}", author_id.simple()))
-    .execute(&pool)
-    .await?;
 
-    // Seed Incident, IncidentState, IncidentSeverity, OnCallDutyPolicy, ScheduledMaintenance,
-    // PublicNoteApprovalStep, and a WaitingForApproval IncidentPublicNote.
+    // Seed Incident, IncidentState, IncidentSeverity, OnCallDutyPolicy, ScheduledMaintenance.
     let inc_state_id = Uuid::new_v4();
     let inc_sev_id = Uuid::new_v4();
     let inc_id = Uuid::new_v4();
@@ -1216,10 +1256,6 @@ async fn a4_t3_17_legacy_action_ids_public_note_approval_and_slack_page_incident
     let sm_ended_id = Uuid::new_v4();
     let sm_id = Uuid::new_v4();
     let policy_id = Uuid::new_v4();
-    let step_id = Uuid::new_v4();
-    let note_id = Uuid::new_v4();
-    let submitted_at = "2026-12-23T01:00:00.000Z";
-    let note_text = "We are investigating checkout errors.";
 
     sqlx::query(
         r#"INSERT INTO "IncidentState" (_id, "projectId", name, slug, color, "order", "isCreatedState", version)
@@ -1285,43 +1321,8 @@ async fn a4_t3_17_legacy_action_ids_public_note_approval_and_slack_page_incident
     .bind(format!("chk-{policy_id}"))
     .execute(&pool)
     .await?;
-    sqlx::query(
-        r#"INSERT INTO "PublicNoteApprovalStep" (_id, "projectId", "eventType", name, "order", version)
-           VALUES ($1, $2, 'Incident', 'Comms', 1, 1)"#,
-    )
-    .bind(step_id)
-    .bind(project_id)
-    .execute(&pool)
-    .await?;
-    sqlx::query(
-        r#"INSERT INTO "PublicNoteApprovalStepUser" ("publicNoteApprovalStepId", "userId")
-           VALUES ($1, $2)"#,
-    )
-    .bind(step_id)
-    .bind(approver_id)
-    .execute(&pool)
-    .await?;
-    sqlx::query(
-        r#"INSERT INTO "IncidentPublicNote" (
-               _id, "projectId", "incidentId", note, "postedAt", "isPublished",
-               "approvalStatus", approval, "createdByUserId", version
-           ) VALUES ($1, $2, $3, $4, NOW(), FALSE, 'WaitingForApproval', $5, $6, 1)"#,
-    )
-    .bind(note_id)
-    .bind(project_id)
-    .bind(inc_id)
-    .bind(note_text)
-    .bind(json!({
-        "submittedAt": submitted_at,
-        "submittedByUserId": author_id.to_string(),
-        "isEdit": false,
-        "approvals": []
-    }))
-    .bind(author_id)
-    .execute(&pool)
-    .await?;
-
     let signing_key = "a4-t3-17-signing-key";
+    let note_presses = Arc::new(RecordedNotePresses::default());
     let service = Arc::new(PgService::new(
         Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
         PgServiceConfig::default(),
@@ -1330,6 +1331,7 @@ async fn a4_t3_17_legacy_action_ids_public_note_approval_and_slack_page_incident
         slack_signing_secret: Some(SLACK_SECRET.to_owned()),
         slack_client: Some(Arc::new(SlackClient::new(&slack_base, false))),
         token_signing_key: Some(signing_key.to_owned()),
+        public_note_approvals: Some(Arc::clone(&note_presses) as _),
         ..NotificationRouterState::default()
     }
     .with_pg_stores(pool.clone(), Arc::clone(&service), None);
@@ -1352,7 +1354,8 @@ async fn a4_t3_17_legacy_action_ids_public_note_approval_and_slack_page_incident
     )
     .await?;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.text().contains("Ongoing"), "got {}", r.text());
+    let told = "You marked Scheduled Maintenance as ongoing";
+    assert!(r.text().contains(told), "got {}", r.text());
 
     // 2. Legacy action ID `ViewAddIncidentNote` opens the note modal via `views.open`!
     let note_payload = json!({
@@ -1380,154 +1383,144 @@ async fn a4_t3_17_legacy_action_ids_public_note_approval_and_slack_page_incident
         "expected ViewAddIncidentNote to call views.open"
     );
 
-    // 3. `ApprovePublicNote` verifies signed value & approves/publishes the waiting public note!
-    let signed_pna = ou_notifications::public_note_approval::encode_public_note_approval_value(
-        &ou_notifications::public_note_approval::PublicNoteApprovalValue {
-            kind: ou_notifications::public_note_approval::PublicNoteKind::Incident,
-            project_id,
-            record_id: inc_id,
-            note_id,
-            submitted_at: submitted_at.to_owned(),
-            step_id: step_id.to_string(),
-            is_final: true,
-            is_edit: false,
-            text_digest: ou_notifications::public_note_approval::public_note_text_digest(note_text),
-        },
-        signing_key,
-    );
-    let approve_payload = json!({
-        "type": "block_actions",
-        "team": { "id": "T_A4_17" },
-        "user": { "id": "U_A4_APPROVER" },
-        "actions": [{ "action_id": "ApprovePublicNote", "value": signed_pna }]
-    })
-    .to_string();
-    let r = signed_slack(
-        &app,
-        "/api/slack/actions",
-        "application/json",
-        &approve_payload,
-        103,
-    )
-    .await?;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.text().contains("approved"), "got {}", r.text());
-    let (published, app_status): (bool, String) = sqlx::query_as(
-        r#"SELECT "isPublished", "approvalStatus" FROM "IncidentPublicNote" WHERE _id = $1"#,
-    )
-    .bind(note_id)
-    .fetch_one(&pool)
-    .await?;
-    assert!(published);
-    assert_eq!(app_status, "Approved");
+    // 3. A press on a public note's Approve or Reject goes to what decides public notes, with
+    //    what the button asked about, as the member the Slack account is connected to.
+    let asked = PublicNoteApprovalValue {
+        kind: PublicNoteKind::Incident,
+        project_id,
+        record_id: inc_id,
+        note_id: Uuid::new_v4(),
+        submitted_at: "2026-12-23T01:00:00.000Z".to_owned(),
+        step_id: Uuid::new_v4().to_string(),
+        is_final: true,
+        is_edit: false,
+        text_digest: public_note_text_digest("We are investigating checkout errors."),
+    };
+    let signed = encode_public_note_approval_value(&asked, signing_key);
+    let press = |action_id: &str, value: &str| {
+        json!({
+            "type": "block_actions",
+            "team": { "id": "T_A4_17" },
+            "user": { "id": "U_A4_APPROVER" },
+            "channel": { "id": "C_OPS" },
+            "trigger_id": "trig-pna",
+            "actions": [{ "action_id": action_id, "value": value }]
+        })
+        .to_string()
+    };
+    let interact = async |payload: String| -> Result<Reply, Box<dyn std::error::Error>> {
+        let reply = signed_slack(
+            &app,
+            "/api/slack/actions",
+            "application/json",
+            &payload,
+            103,
+        )
+        .await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        Ok(reply)
+    };
+    let sent = |method: &str| -> Vec<Value> {
+        let calls = recorded_slack.lock();
+        let of_method = calls.iter().filter(|(called, _)| called == method);
+        of_method.map(|(_, body)| body.clone()).collect()
+    };
+    let r = interact(press("ApprovePublicNote", &signed)).await?;
+    assert!(r.text().contains("You approved it."), "got {}", r.text());
 
-    // 4. `/oneuptime declare Checkout down` with trigger_id opens Declare Incident modal!
-    let r = signed_slack(
-        &app,
-        "/api/slack/command",
-        "application/x-www-form-urlencoded",
-        "team_id=T_A4_17&user_id=U_A4_APPROVER&command=%2Foneuptime&text=declare+Checkout+down&trigger_id=trig-inc-1",
-        104,
-    )
-    .await?;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(
-        recorded_slack.lock().iter().any(|(m, b)| {
-            m == "views.open"
-                && b["trigger_id"] == "trig-inc-1"
-                && b["view"]["callback_id"] == "SubmitNewIncident"
-        }),
-        "expected /oneuptime declare to open SubmitNewIncident modal"
-    );
-
-    // 5. `/oneuptime page Checkout` with trigger_id opens Page Someone modal!
-    let r = signed_slack(
-        &app,
-        "/api/slack/command",
-        "application/x-www-form-urlencoded",
-        "team_id=T_A4_17&user_id=U_A4_APPROVER&command=%2Foneuptime&text=page+Checkout&trigger_id=trig-page-1",
-        105,
-    )
-    .await?;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(
-        recorded_slack.lock().iter().any(|(m, b)| {
-            m == "views.open"
-                && b["trigger_id"] == "trig-page-1"
-                && b["view"]["callback_id"] == "SubmitPageSomeone"
-        }),
-        "expected /oneuptime page to open SubmitPageSomeone modal"
-    );
-
-    // 6. Submitting `SubmitNewIncident` creates an Incident in PostgreSQL!
-    let submit_inc_payload = json!({
-        "type": "view_submission",
-        "team": { "id": "T_A4_17" },
-        "user": { "id": "U_A4_APPROVER" },
-        "view": {
-            "callback_id": "SubmitNewIncident",
-            "private_metadata": project_id.to_string(),
-            "state": {
-                "values": {
-                    "incidentTitle": { "incidentTitle": { "value": "Payments failing" } },
-                    "incidentDescription": { "incidentDescription": { "value": "500s on /pay" } },
-                    "incidentSeverity": { "incidentSeverity": { "selected_option": { "value": inc_sev_id.to_string() } } }
-                }
+    // Reject asks why in a form, and says what came of it where the button was pressed. Without
+    // a reason the form stays open.
+    interact(press("ViewRejectPublicNote", &signed)).await?;
+    let form = sent("views.open")
+        .into_iter()
+        .find(|call| call["trigger_id"] == "trig-pna")
+        .ok_or("no form was opened")?;
+    let give_reason = |reason: &str| {
+        json!({
+            "type": "view_submission",
+            "team": { "id": "T_A4_17" },
+            "user": { "id": "U_A4_APPROVER" },
+            "view": {
+                "callback_id": "SubmitRejectPublicNote",
+                "private_metadata": form["view"]["private_metadata"],
+                "state": { "values": { "reason": { "reason": { "value": reason } } } }
             }
-        }
-    })
-    .to_string();
-    let r = signed_slack(
-        &app,
-        "/api/slack/actions",
-        "application/json",
-        &submit_inc_payload,
-        106,
-    )
-    .await?;
-    assert_eq!(r.status, StatusCode::OK);
-    let created_inc_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*)::bigint FROM "Incident" WHERE "projectId" = $1 AND title = 'Payments failing'"#,
-    )
-    .bind(project_id)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(created_inc_count, 1);
+        })
+        .to_string()
+    };
+    let r = interact(give_reason("  ")).await?;
+    assert!(r.text().contains("Say why the public note is rejected"));
+    interact(give_reason(" Name no vendor. ")).await?;
+    let told = sent("chat.postEphemeral");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0]["channel"], "C_OPS");
+    assert_eq!(told[0]["user"], "U_A4_APPROVER");
+    assert_eq!(told[0]["text"], "You *rejected* it.");
 
-    // 7. Submitting `SubmitPageSomeone` creates an OnCallDutyPolicyExecutionLog!
-    let submit_page_payload = json!({
-        "type": "view_submission",
-        "team": { "id": "T_A4_17" },
-        "user": { "id": "U_A4_APPROVER" },
-        "view": {
-            "callback_id": "SubmitPageSomeone",
-            "private_metadata": project_id.to_string(),
-            "state": {
-                "values": {
-                    "pageTargets": { "pageTargets": { "selected_option": { "value": policy_id.to_string(), "text": { "text": "Checkout On-Call" } } } },
-                    "pageMessage": { "pageMessage": { "value": "Need immediate help" } }
-                }
-            }
-        }
-    })
-    .to_string();
-    let r = signed_slack(
-        &app,
-        "/api/slack/actions",
-        "application/json",
-        &submit_page_payload,
-        107,
+    // A button somebody changed decides nothing.
+    let r = interact(press("ApprovePublicNote", &format!("{signed}x"))).await?;
+    assert!(r.text().contains(UNVERIFIED_PUBLIC_NOTE_APPROVAL_MESSAGE));
+    let pressed = [
+        "Approve",
+        "StartReject",
+        r#"Reject { reason: "Name no vendor." }"#,
+    ]
+    .map(|press| (approver_id, asked.clone(), press.to_owned()));
+    assert_eq!(*note_presses.0.lock(), pressed);
+
+    // Notification Logs name each press that did something, and where (#17478).
+    let logged: Vec<LoggedPress> = sqlx::query_as(
+        r#"SELECT "message", "channelId", "userId",
+                  COALESCE("incidentId", "scheduledMaintenanceId")
+           FROM "WorkspaceNotificationLog" WHERE "actionType" = 'ButtonPressed'
+           ORDER BY "createdAt""#,
     )
+    .fetch_all(&pool)
     .await?;
-    assert_eq!(r.status, StatusCode::OK);
-    let page_log_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*)::bigint FROM "OnCallDutyPolicyExecutionLog" WHERE "projectId" = $1 AND "onCallDutyPolicyId" = $2"#,
-    )
-    .bind(project_id)
-    .bind(policy_id)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(page_log_count, 1);
+    let did = [
+        ("mark_scheduled_maintenance_as_ongoing", None, sm_id),
+        ("approve_public_note", Some("C_OPS"), inc_id),
+        ("reject_public_note", Some("C_OPS"), inc_id),
+    ]
+    .map(|(button, channel, record)| {
+        let message = format!("User pressed button: {button}");
+        let channel = channel.map(str::to_owned);
+        (message, channel, Some(approver_id), Some(record))
+    });
+    assert_eq!(logged, did);
+
+    // 4. The form a command asks for is opened behind the request: Slack is answered first.
+    for (at, typed, trigger_id, callback_id) in [
+        (
+            104,
+            "incident Checkout down",
+            "trig-inc-1",
+            "SubmitNewIncident",
+        ),
+        (105, "page Checkout", "trig-page-1", "SubmitPageSomeone"),
+    ] {
+        let command = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("team_id", "T_A4_17"),
+                ("user_id", "U_A4_APPROVER"),
+                ("command", "/oneuptime"),
+                ("text", typed),
+                ("trigger_id", trigger_id),
+            ])
+            .finish();
+        let form_type = "application/x-www-form-urlencoded";
+        let r = signed_slack(&app, "/api/slack/command", form_type, &command, at).await?;
+        assert_eq!(r.status, StatusCode::OK);
+        let is_open = || {
+            recorded_slack.lock().iter().any(|(method, body)| {
+                method == "views.open"
+                    && body["trigger_id"] == trigger_id
+                    && body["view"]["callback_id"] == callback_id
+            })
+        };
+        until(is_open).await;
+        assert!(is_open(), "no form for {typed}");
+    }
 
     Ok(())
 }

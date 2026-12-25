@@ -14,6 +14,8 @@
 
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/logged.rs"]
+mod logged;
 #[allow(dead_code)]
 #[path = "support/stripe.rs"]
 mod stripe;
@@ -28,6 +30,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http_body_util::BodyExt;
 use identity::Identities;
+use logged::Logged;
 use ou_auth::crypto_tokens::{JsonWebToken, ResellerClaims, TokenSigningKey, UserSessionClaims};
 use ou_auth::session_length::{SessionLengthRule, SessionLengths};
 use ou_billing::{
@@ -1300,12 +1303,10 @@ async fn wave3f_scim_full_parity_and_rehash() -> TestResult {
     .execute(&pool)
     .await?;
 
-    let mailer = Arc::new(RecordingMailer::default());
     let license = make_license_provider(Some(5))?;
     let store = Arc::new(
         scim_store(&pool, false)?
-            .with_encryption_secrets("new-secret".into(), Some("old-secret".into()))
-            .with_mailer(mailer.clone(), "https://oneuptime.test".into()),
+            .with_encryption_secrets("new-secret".into(), Some("old-secret".into())),
     );
     let state = Arc::new(PgScimApiState {
         license: license.clone(),
@@ -1522,7 +1523,7 @@ async fn wave3f_scim_full_parity_and_rehash() -> TestResult {
     .await?;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    // 9. Status Page SCIM: invalid email -> 400; emails[0] -> 201 + password + welcome email; PATCH email -> 200; DELETE hard-deletes (#14489 #11)
+    // 9. Status Page SCIM: invalid email -> 400; emails[0] -> 201; PATCH email -> 200; DELETE hard-deletes (#14489 #11)
     let (st, _, bad_sp) = send_json(
         &app,
         "POST",
@@ -1544,10 +1545,6 @@ async fn wave3f_scim_full_parity_and_rehash() -> TestResult {
     .await?;
     assert_eq!(st, StatusCode::CREATED);
     let sp_uid = Uuid::parse_str(sp_u["id"].as_str().ok_or("sp uid")?)?;
-    assert!(mailer
-        .sent()
-        .iter()
-        .any(|m| m.template == "StatusPageWelcomeEmail.hbs" && m.to == "reader@sp3f.test"));
     let (st, _, sp_patched) = send_json(
         &app,
         "PATCH",
@@ -2185,9 +2182,14 @@ async fn wave3f_100_percent_coverage_edges() -> TestResult {
     let _ = svc
         .create(proj_table, p_no_promo, &non_root_ok, Vec::new())
         .await?;
-    let mut p_unk_promo = PgRow::new();
-    p_unk_promo.insert("name".into(), json!("PUnkPromo"));
-    p_unk_promo.insert("slug".into(), json!("p-unk-promo"));
+    let p_row_of = |name: &str| {
+        let slug = name.to_lowercase();
+        PgRow::from_iter([
+            ("name".to_string(), json!(name)),
+            ("slug".to_string(), json!(slug)),
+        ])
+    };
+    let mut p_unk_promo = p_row_of("PUnkPromo");
     p_unk_promo.insert("paymentProviderPromoCode".into(), json!("NOT_IN_TABLE"));
     let _ = svc
         .create(proj_table, p_unk_promo, &non_root_ok, Vec::new())
@@ -2198,9 +2200,42 @@ async fn wave3f_100_percent_coverage_edges() -> TestResult {
         .await?
         .record;
     let res_proj_id = Uuid::parse_str(created_res_proj["_id"].as_str().ok_or("res proj id")?)?;
+    // The project is made when the code cannot be marked as used and its reseller not written, too,
+    // and the log says so (#17876).
+    sqlx::raw_sql(
+        r#"INSERT INTO "PromoCode" (_id, version, "promoCodeId", "resellerId", "isPromoCodeUsed")
+               SELECT uuid_generate_v4(), 1, 'PROMO_LATE', "resellerId", false FROM "PromoCode"
+               WHERE "promoCodeId" = 'PROMO_OK';
+           ALTER TABLE "PromoCode"
+               ADD CONSTRAINT "refused" CHECK (NOT "isPromoCodeUsed") NOT VALID;
+           ALTER TABLE "Project"
+               ADD CONSTRAINT "refused" CHECK ("resellerId" IS NULL) NOT VALID"#,
+    )
+    .execute(&pool)
+    .await?;
+    let mut late = p_row_of("PLate");
+    late.insert("paymentProviderPromoCode".into(), json!("PROMO_LATE"));
+    let (logged, guard) = Logged::start();
+    let late = svc.create(proj_table, late, &non_root_ok, Vec::new());
+    let late = late.await?.record;
+    drop(guard);
+    let made = format!(
+        "Project {} was made with a promo code, ",
+        late["_id"].as_str().ok_or("no id")?
+    );
+    let said = logged.with(&made);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("which could not be marked as used"));
+    assert!(said[1].contains("which reseller it is from could not be written"));
+    sqlx::raw_sql(
+        r#"ALTER TABLE "PromoCode" DROP CONSTRAINT "refused";
+           ALTER TABLE "Project" DROP CONSTRAINT "refused""#,
+    )
+    .execute(&pool)
+    .await?;
 
     // Project update touching businessDetails: Stripe 200 AND Stripe 500 error AND provider=None
-    sqlx::query(r#"UPDATE "Project" SET "paymentProviderCustomerId" = 'cus_bd', "paymentProviderSubscriptionStatus" = 'past_due' WHERE _id = $1"#)
+    sqlx::query(r#"UPDATE "Project" SET "paymentProviderCustomerId" = 'cus_bd', "paymentProviderSubscriptionStatus" = 'unpaid' WHERE _id = $1"#)
         .bind(res_proj_id)
         .execute(&pool)
         .await?;
@@ -2977,13 +3012,9 @@ async fn wave3f_100_percent_coverage_edges() -> TestResult {
         StatusCode::UNAUTHORIZED
     );
 
-    // 4b. Hosted (is_billing_enabled=true) with mailer -> sends InviteMember.hbs!
+    // 4b. Hosted (is_billing_enabled=true) -> sends InviteMember.hbs!
     let hosted_lic = make_license_provider(None)?;
-    let hosted_store = Arc::new(
-        scim_store(&pool, true)?
-            .with_encryption_secrets("s".into(), None)
-            .with_mailer(mailer.clone(), "https://oneuptime.test".into()),
-    );
+    let hosted_store = Arc::new(scim_store(&pool, true)?.with_encryption_secrets("s".into(), None));
     let hosted_app = build_pg_scim_identity_router(Arc::new(PgScimApiState {
         license: hosted_lic,
         token_signing_key: TokenSigningKey::from_encryption_secret(Some("secret")),

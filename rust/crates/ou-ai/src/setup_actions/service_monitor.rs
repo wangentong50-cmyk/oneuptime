@@ -453,6 +453,7 @@ impl SetupAction for SetUpServiceMonitor {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
         let mut arguments = args;
@@ -473,7 +474,9 @@ impl SetupAction for SetUpServiceMonitor {
                 description,
                 named_arguments: vec!["monitor".to_string()],
                 described_arguments: vec!["service".to_string(), "serviceId".to_string()],
+                ..CardWords::default()
             },
+            not_run_without_approval: None,
         }
     }
 
@@ -555,6 +558,7 @@ impl SetupAction for SetUpServiceMonitor {
                 })),
                 test_page: None,
             }),
+            record_seen: None,
         })
     }
 }

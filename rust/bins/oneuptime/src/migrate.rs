@@ -26,26 +26,34 @@
 //! nothing. A step that fails stops the run, which exits 1, as the Node
 //! release's does; a startup migration that fails is recorded, and the run
 //! goes on.
+//!
+//! A server that applies the migrations as it starts goes on without
+//! ClickHouse ([`migrate_at_start`]): checks, incidents and paging need
+//! PostgreSQL alone (#17777).
 
 use ou_app::data_migration_domain::AppDomainDataMigrationRunner;
-use ou_cache::{CacheMode, DistributedLock, ValkeyCacheBackend, ValkeyTimeouts};
+use ou_app::datastore_wait::{Datastore, HintOptions};
+use ou_cache::{
+    CacheMode, DistributedLock, LocalCacheBackend, LockWhileAwayToo, ValkeyCacheBackend,
+    ValkeyTimeouts,
+};
 use ou_config::setup::SetupConfig;
 use ou_config::{
     ClickHouseSettings, DatastoreConfig, EnvSource, MigrationLockSettings, PostgresSettings,
 };
 use ou_db_ch::{
     apply_clickhouse_baseline, plan_clickhouse_baseline, ClickHouseBaseline, ClickHouseClient,
-    ClickHouseConfig, ClusterTarget,
+    ClickHouseConfig, ClickHouseSchemaReport, ClusterTarget, ReleaseTables,
 };
 use ou_db_pg::baseline::{decide, decide_with_bridge, inspect_database, pending_bridge_migrations};
 use ou_db_pg::password_file::{follow_password_file, PasswordFileNews};
+use ou_db_pg::tls::with_tls;
 use ou_db_pg::{
     applied_rust_migrations, apply_pending_bridge_migrations, plan_schema_migrations,
     run_schema_migrations_then, run_schema_migrations_with, rust_schema_migrations,
     validate_online_ddl, Baseline, BaselineStep, DatabaseState, MigrationOptions, PgError,
     SchemaMigrationPlan, SchemaMigrationReport, SqlMigration, StatementLockPolicy,
 };
-use ou_http_kit::process_extra_certificates_pem;
 use ou_jobs::PgJobQueue;
 use ou_runtime::ShutdownSignal;
 use ou_setup::change_event::record_schema_migrations_ran;
@@ -66,14 +74,16 @@ use ou_setup::run_record::{RunPhase, RunRecorder};
 use ou_setup::startup::{
     plan_startup_migrations, run_startup_migrations, StartupStep, STARTUP_MIGRATION_LOCK_WAIT,
 };
-use serde_json::{json, Value};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use serde_json::{json, Map, Value};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::datastores::ask_postgres;
+use crate::datastores::{
+    ask_clickhouse_and_valkey, ask_postgres, clickhouse_within, refusal, Asked,
+};
 
 /// Where the upgrade guide is.
 pub(crate) const UPGRADING_DOCS_URL: &str = "https://oneuptime.com/docs/installation/upgrading";
@@ -93,6 +103,9 @@ pub(crate) const SCHEMA_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How many pending migrations a wait message names at most (`MIGRATIONS_NAMED`).
 const WAIT_MIGRATIONS_NAMED: usize = 5;
+
+/// How long Valkey has to answer the migrations a server runs: they go on without it.
+const VALKEY_HAS: Duration = Duration::from_secs(2);
 
 /// The tasks of ClickHouse's distributed DDL queue that are not finished
 /// (`warnOnUnfinishedDistributedDdl`).
@@ -160,6 +173,15 @@ pub(crate) struct MigrateOptions {
     pub in_server: bool,
 }
 
+/// That a server starts, which goes on without ClickHouse.
+#[derive(Debug, Clone, Copy)]
+struct Start<'a> {
+    /// Told when ClickHouse's tables are not brought to this release.
+    tables: &'a ReleaseTables,
+    /// How long ClickHouse has to answer.
+    clickhouse_has: Duration,
+}
+
 /// What one run reads.
 struct Run<'a> {
     pool: &'a PgPool,
@@ -169,6 +191,8 @@ struct Run<'a> {
     version: &'a str,
     allow_major_skip: bool,
     in_server: bool,
+    /// Where a server starts: ClickHouse's part must succeed anywhere else.
+    start: Option<Start<'a>>,
     recorder: &'a RunRecorder,
     /// The backup an upgrade takes before this release's own schema
     /// migrations (#12908).
@@ -183,8 +207,7 @@ pub(crate) async fn run_migrate(
     env: &EnvSource,
     options: MigrateOptions,
 ) -> Result<String, String> {
-    let migrations = rust_schema_migrations();
-    run_migrate_with(env, options, &migrations).await
+    run_migrate_with(env, options, &rust_schema_migrations()).await
 }
 
 /// [`run_migrate`], with `schema_migrations` as this release's own.
@@ -192,6 +215,35 @@ async fn run_migrate_with(
     env: &EnvSource,
     options: MigrateOptions,
     schema_migrations: &[SqlMigration],
+) -> Result<String, String> {
+    run_as_asked(env, options, schema_migrations, None).await
+}
+
+/// Runs the migrations of a server that starts. ClickHouse has `clickhouse_has` to answer; when it
+/// does not, or its part fails, the server goes on without it and `tables` are said to be missing:
+/// whoever runs the migrations again and gets through says that they are there.
+pub(crate) async fn migrate_at_start(
+    env: &EnvSource,
+    tables: &ReleaseTables,
+    clickhouse_has: Duration,
+) -> Result<String, String> {
+    let options = MigrateOptions {
+        dry_run: false,
+        allow_major_skip: false,
+        in_server: true,
+    };
+    let start = Start {
+        tables,
+        clickhouse_has,
+    };
+    run_as_asked(env, options, &rust_schema_migrations(), Some(start)).await
+}
+
+async fn run_as_asked(
+    env: &EnvSource,
+    options: MigrateOptions,
+    schema_migrations: &[SqlMigration],
+    start: Option<Start<'_>>,
 ) -> Result<String, String> {
     let config = DatastoreConfig::from_env(env);
     let setup = SetupConfig::from_env(env);
@@ -210,10 +262,7 @@ async fn run_migrate_with(
     let allow_major_skip =
         options.allow_major_skip || is_major_skip_allowed(env.get("ONEUPTIME_ALLOW_MAJOR_SKIP"));
 
-    let pool = PgPoolOptions::new()
-        .max_connections(4)
-        .acquire_timeout(Duration::from_millis(config.postgres.connect_timeout_ms))
-        .connect_with(postgres_options(&config.postgres))
+    let pool = migration_pool(env, &config.postgres, 4)
         .await
         .map_err(|err| {
             if let Some(explained) =
@@ -233,6 +282,10 @@ async fn run_migrate_with(
         })?;
     follow_password_file(env, vec![pool.clone()], PasswordFileNews::log);
     check_postgres(&config.postgres).await?;
+    if start.is_none() {
+        // Said before anything is migrated: the release before this one goes on.
+        refuse(ask_clickhouse_and_valkey(env).await)?;
+    }
     let recorder = RunRecorder::begin_job(&version);
     let run = Run {
         pool: &pool,
@@ -242,6 +295,7 @@ async fn run_migrate_with(
         version: &version,
         allow_major_skip,
         in_server: options.in_server,
+        start,
         recorder: &recorder,
         backup: &backup,
         schema_migrations,
@@ -261,24 +315,82 @@ async fn run_migrate_with(
     report.map(|report| report.to_string())
 }
 
-/// `oneuptime migrate --check-connection`: whether this release can use the PostgreSQL the
-/// settings lead to, asked by an update while the release before it still runs.
+/// A pool of up to `connections` for migrations, whose locks belong to a session: at the address
+/// that keeps one where there is one and it answers ([`PostgresSettings::for_sessions`]), as a
+/// lock taken through a pooler that hands out its connections by transaction can stay taken for
+/// minutes after its process ended (#17260), and otherwise at the server's own.
+async fn migration_pool(
+    env: &EnvSource,
+    settings: &PostgresSettings,
+    connections: u32,
+) -> Result<PgPool, sqlx::Error> {
+    let open = |settings: &PostgresSettings| {
+        PgPoolOptions::new()
+            .max_connections(connections)
+            .acquire_timeout(Duration::from_millis(settings.connect_timeout_ms.max(1)))
+            .connect_with(postgres_options(settings))
+    };
+    if let Some(sessions) = settings.for_sessions(env, &mut Vec::new()) {
+        match open(&sessions).await {
+            Ok(pool) => return Ok(pool),
+            Err(err) => tracing::warn!(
+                "The migrations go through the connection pooler, where their locks can outlast them: could not connect to PostgreSQL at {}:{}/{}: {err}",
+                sessions.host,
+                sessions.port,
+                sessions.database
+            ),
+        }
+    }
+    open(settings).await
+}
+
+/// `oneuptime migrate --check-connection`: whether this release can use the datastores the
+/// settings lead to, asked by an update while the release before it still runs. Every refusal is
+/// a line of its own. A ClickHouse or a Valkey that is away is no refusal.
 pub(crate) async fn check_connection(env: &EnvSource) -> Result<String, String> {
-    check_postgres(&DatastoreConfig::from_env(env).postgres).await?;
-    Ok(json!({ "postgres": "ok" }).to_string())
+    let settings = DatastoreConfig::from_env(env);
+    let (postgres, others) = tokio::join!(
+        check_postgres(&settings.postgres),
+        ask_clickhouse_and_valkey(env)
+    );
+    let mut answers = Map::from_iter([("postgres".to_string(), Value::from("ok"))]);
+    for asked in &others {
+        answers.insert(asked.key.to_string(), Value::from(asked.answer.as_str()));
+    }
+    match (postgres, refuse(others)) {
+        (Ok(()), Ok(())) => Ok(Value::Object(answers).to_string()),
+        (Err(postgres), Err(others)) => Err(format!("{postgres}\n{others}")),
+        (Err(refused), Ok(())) | (Ok(()), Err(refused)) => Err(refused),
+    }
+}
+
+/// Fails if this release refuses the TLS of one of the datastores `asked`: a line for each.
+fn refuse(asked: Vec<Asked>) -> Result<(), String> {
+    let refused: Vec<String> = asked
+        .into_iter()
+        .filter_map(|asked| asked.refused)
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(refused.join("\n"))
 }
 
 /// Whether the PostgreSQL in `settings` takes what this server asks of it.
 async fn check_postgres(settings: &PostgresSettings) -> Result<(), String> {
     let limit = Duration::from_millis(settings.connect_timeout_ms.max(1));
-    ask_postgres(postgres_options(settings), limit)
-        .await
-        .map_err(|failure| {
-            format!(
-                "could not use PostgreSQL at {}:{} (DATABASE_HOST, DATABASE_PORT): {}",
-                settings.host, settings.port, failure.error
-            )
-        })
+    let Err(failure) = ask_postgres(postgres_options(settings), limit).await else {
+        return Ok(());
+    };
+    let target = format!("{}:{}", settings.host, settings.port);
+    if failure.is_tls_refused() {
+        let options = HintOptions::default();
+        return Err(refusal(Datastore::Postgres, &target, &failure, options));
+    }
+    Err(format!(
+        "could not use PostgreSQL at {target} (DATABASE_HOST, DATABASE_PORT): {}",
+        failure.error
+    ))
 }
 
 /// The connection options of the PostgreSQL in `settings`, with the TLS the
@@ -291,28 +403,7 @@ pub(crate) fn postgres_options(settings: &PostgresSettings) -> PgConnectOptions 
         .password(&settings.password)
         .database(&settings.database)
         .application_name("oneuptime-migrate");
-    let Some(tls) = &settings.tls else {
-        return options.ssl_mode(PgSslMode::Disable);
-    };
-    let mut options = options.ssl_mode(if tls.verify {
-        PgSslMode::VerifyFull
-    } else {
-        PgSslMode::Require
-    });
-    // Without a CA of its own, the server's certificate chains to this process's
-    // roots, as Node checks it: sqlx trusts the certificates of the file
-    // NODE_EXTRA_CA_CERTS names beside the web PKI's.
-    let ca = tls.ca_pem.as_ref().map(|ca| ca.as_bytes().to_vec());
-    if let Some(ca) = ca.or_else(process_extra_certificates_pem) {
-        options = options.ssl_root_cert_from_pem(ca);
-    }
-    if let Some(cert) = &tls.cert_pem {
-        options = options.ssl_client_cert_from_pem(cert.as_bytes());
-    }
-    if let Some(key) = &tls.key_pem {
-        options = options.ssl_client_key_from_pem(key.as_bytes());
-    }
-    options
+    with_tls(options, settings.tls.as_ref())
 }
 
 /// A client of the ClickHouse in `settings`, patient enough for `ON CLUSTER` DDL.
@@ -479,7 +570,23 @@ impl Prepared {
             }),
             domain_runner,
             lock_wait: DATA_MIGRATION_LOCK_WAIT,
+            without_clickhouse: false,
         }
+    }
+
+    /// Brings ClickHouse's tables to this release. It first has the time to answer that `run`
+    /// gives it as a server starts: it may be starting too.
+    async fn sync_clickhouse(&self, run: &Run<'_>) -> Result<ClickHouseSchemaReport, String> {
+        let settings = &run.config.clickhouse;
+        let said = |error: String| format!("ClickHouse at {}: {error}", settings.url);
+        if let Some(start) = run.start {
+            clickhouse_within(settings, start.clickhouse_has)
+                .await
+                .map_err(said)?;
+        }
+        apply_clickhouse_baseline(&self.clickhouse, self.clickhouse_baseline, &self.target)
+            .await
+            .map_err(|error| said(error.to_string()))
     }
 }
 
@@ -571,21 +678,19 @@ async fn migrate(run: &Run<'_>) -> Result<Value, String> {
 
     // The lock sign-ups take, which the first admin's election and domain data
     // migrations take too.
-    let valkey = connect_valkey(run.env).await?.map(Arc::new);
+    let valkey = connect_valkey(run.env, run.in_server).await?.map(Arc::new);
 
-    // ClickHouse.
+    // ClickHouse, which a server that starts goes on without.
     recorder.enter_phase(RunPhase::ClickhouseSchema).await;
-    let synced = apply_clickhouse_baseline(
-        &prepared.clickhouse,
-        prepared.clickhouse_baseline,
-        &prepared.target,
-    )
-    .await
-    .map_err(|err| format!("ClickHouse at {}: {err}", run.config.clickhouse.url));
+    let synced = prepared.sync_clickhouse(run).await;
     let clickhouse_schema_sync =
-        record_clickhouse_schema_sync(pool, run.version, synced.as_ref().err().map(String::as_str))
+        record_clickhouse_schema_sync(pool, run.version, synced.as_ref().map_err(String::as_str))
             .await;
-    let clickhouse = synced?;
+    let (clickhouse, mut clickhouse_waits) = match synced {
+        Ok(synced) => (json!(synced), None),
+        Err(why) if run.start.is_some() => (Value::Null, Some(why)),
+        Err(why) => return Err(why),
+    };
 
     // The data migrations.
     recorder.enter_phase(RunPhase::DataMigration).await;
@@ -598,26 +703,39 @@ async fn migrate(run: &Run<'_>) -> Result<Value, String> {
         setup.encryption.secret.clone(),
         setup.encryption.previous.clone(),
     );
-    let data = run_data_migrations(
-        pool,
-        recorder,
-        &prepared.data_step(run.version, &names, Some(&domain_runner)),
-    )
-    .await?;
-    warn_on_unfinished_distributed_ddl(&prepared.clickhouse).await;
+    let mut step = prepared.data_step(run.version, &names, Some(&domain_runner));
+    step.without_clickhouse = clickhouse_waits.is_some();
+    let data = match run_data_migrations(pool, recorder, &step).await {
+        Err(why) if run.start.is_some() && clickhouse_waits.is_none() => {
+            // One of those that need ClickHouse may have failed: a server needs the others alone.
+            step.without_clickhouse = true;
+            let others = run_data_migrations(pool, recorder, &step).await?;
+            clickhouse_waits = Some(why);
+            others
+        }
+        ran => ran?,
+    };
+    match (&clickhouse_waits, run.start) {
+        (Some(why), Some(start)) => {
+            tracing::error!(
+                "OneUptime starts without ClickHouse. Checks, incidents and paging go on, and what is sent to OneUptime meanwhile is kept, or refused so that its sender keeps it. ClickHouse's tables are brought to this release as soon as it answers. {why}"
+            );
+            start.tables.are_missing(why.as_str());
+        }
+        _ => warn_on_unfinished_distributed_ddl(&prepared.clickhouse).await,
+    }
 
     // The startup migrations.
     recorder.enter_phase(RunPhase::StartupMigration).await;
     let setup_token = known_setup_token(pool, run.env, setup, run.in_server).await;
+    let election = valkey.map(lock_while_away_too);
     let startup = run_startup_migrations(
         pool,
         &StartupStep {
             config: setup,
             version: run.version,
             lock_wait: STARTUP_MIGRATION_LOCK_WAIT,
-            election: valkey
-                .as_deref()
-                .map(|valkey| valkey as &dyn DistributedLock),
+            election: election.as_ref().map(|lock| lock as &dyn DistributedLock),
             setup_token: setup_token.as_deref(),
         },
     )
@@ -634,6 +752,7 @@ async fn migrate(run: &Run<'_>) -> Result<Value, String> {
         "settingsFromConfiguration": settings_from_configuration,
         "encryptionKeyCheck": key_check,
         "clickhouse": clickhouse,
+        "clickhouseWaits": clickhouse_waits,
         "dataMigrations": data,
         "startupMigrations": startup,
         "records": {
@@ -1080,20 +1199,16 @@ pub(crate) async fn run_startup_migrations_at_boot(env: &EnvSource) -> Result<St
     let config = DatastoreConfig::from_env(env);
     let setup = SetupConfig::from_env(env);
     let version = env.app_version();
-    let pool = PgPoolOptions::new()
-        // The lock's own connection, and one for the migrations.
-        .max_connections(2)
-        .acquire_timeout(Duration::from_millis(
-            config.postgres.connect_timeout_ms.max(1),
-        ))
-        .connect_with(postgres_options(&config.postgres))
+    // The lock's own connection, and one for the migrations.
+    let pool = migration_pool(env, &config.postgres, 2)
         .await
         .map_err(|err| {
             format!("could not connect to PostgreSQL to run the startup migrations: {err}")
         })?;
     follow_password_file(env, vec![pool.clone()], PasswordFileNews::log);
-    let report = match connect_valkey(env).await {
+    let report = match connect_valkey(env, true).await {
         Ok(valkey) => {
+            let election = valkey.map(Arc::new).map(lock_while_away_too);
             let setup_token = known_setup_token(&pool, env, &setup, true).await;
             let report = run_startup_migrations(
                 &pool,
@@ -1101,7 +1216,7 @@ pub(crate) async fn run_startup_migrations_at_boot(env: &EnvSource) -> Result<St
                     config: &setup,
                     version: &version,
                     lock_wait: STARTUP_MIGRATION_LOCK_WAIT,
-                    election: valkey.as_ref().map(|valkey| valkey as &dyn DistributedLock),
+                    election: election.as_ref().map(|lock| lock as &dyn DistributedLock),
                     setup_token: setup_token.as_deref(),
                 },
             )
@@ -1152,20 +1267,32 @@ async fn known_setup_token(
     }
 }
 
+/// `valkey`'s lock, taken in this process alone while Valkey is away, as a server takes those it
+/// cannot wait with.
+fn lock_while_away_too(valkey: Arc<ValkeyCacheBackend>) -> LockWhileAwayToo {
+    LockWhileAwayToo::new(valkey, Arc::new(LocalCacheBackend::new(16)))
+}
+
 /// The Valkey the server's sign-ups take their locks on (`REDIS_*` or
 /// `VALKEY_*`), as Migrate.ts connects to it; none when the server has
-/// none set, as then no sign-up runs meanwhile.
-async fn connect_valkey(env: &EnvSource) -> Result<Option<ValkeyCacheBackend>, String> {
+/// none set, as then no sign-up runs meanwhile. The migrations a server
+/// runs (`in_server`) go on without one that is away.
+async fn connect_valkey(
+    env: &EnvSource,
+    in_server: bool,
+) -> Result<Option<ValkeyCacheBackend>, String> {
     match CacheMode::from_env(env).map_err(say)? {
         CacheMode::Valkey { url, tls } => {
             // The server says what is wrong with these settings.
             let timeouts = ValkeyTimeouts::from_env(env, &mut Vec::new());
-            ValkeyCacheBackend::connect_with(&url, &tls, timeouts)
-                .await
-                .map(Some)
-                .map_err(|err| {
-                    format!("could not connect to Valkey (REDIS_HOST, REDIS_PORT): {err}")
-                })
+            let connected = if in_server {
+                ValkeyCacheBackend::connect_or_go_on(&url, &tls, timeouts, VALKEY_HAS).await
+            } else {
+                ValkeyCacheBackend::connect_with(&url, &tls, timeouts).await
+            };
+            connected.map(Some).map_err(|err| {
+                format!("could not connect to Valkey (REDIS_HOST, REDIS_PORT): {err}")
+            })
         }
         CacheMode::InProcess { .. } => Ok(None),
     }
@@ -1298,15 +1425,21 @@ pub(crate) fn check_major_version_jump(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migrations_at_start;
     use ou_config::{ClickHouseTls, PostgresTls};
     use ou_db_ch::tls::testing::TestTls;
+    use ou_db_pg::testing::outcome_over_tls;
     use ou_db_pg::DATA_MIGRATIONS_RUN_BY_THIS_RELEASE;
     use ou_http_kit::testing::{run_again, TestCa};
     use ou_setup::change_event::{instance_change_names, migrations_ran_summary};
     use ou_setup::data_migrations::REPAIRS;
     use ou_testkit::{TestClickHouseDatabase, TestPgDatabase};
-    use sqlx::ConnectOptions;
+    use ou_tls::testing::{
+        postgres_over_tls, Certificate, Speaks, TestError, Wanted, NO_USER_IS_LET_IN,
+    };
+    use sqlx::postgres::PgSslMode;
     use std::ffi::OsString;
+    use std::io::Write;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1457,49 +1590,49 @@ mod tests {
         assert!(matches!(unchecked.get_ssl_mode(), PgSslMode::Require));
     }
 
-    /// Set in the child: the certificates the root certificate must hold
-    /// without DATABASE_SSL_CA, as PEM, or none.
-    const CHILD_EXTRA: &str = "OU_MIGRATE_POSTGRES_ROOTS_CHILD_EXTRA";
+    /// Set in the child: the port of a PostgreSQL that shows a certificate signed by the CA of the
+    /// file NODE_EXTRA_CA_CERTS names.
+    const CHILD_PORT: &str = "OU_MIGRATE_POSTGRES_ROOTS_CHILD_PORT";
 
-    /// Without DATABASE_SSL_CA, PostgreSQL's TLS trusts the certificates of the
-    /// file NODE_EXTRA_CA_CERTS names beside the public CAs, as Node's does; with
-    /// it, that CA. A process reads the file once, so each case is a child's.
+    /// Without DATABASE_SSL_CA, PostgreSQL's TLS trusts the certificates of the file
+    /// NODE_EXTRA_CA_CERTS names beside the public CAs, as Node's did; with it, that CA alone. A
+    /// process reads the file once, so a child connects.
     #[tokio::test]
     async fn postgres_tls_without_a_ca_trusts_the_certificates_node_extra_ca_certs_names(
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let root = |ca_pem: Option<String>| {
-            let tls = PostgresTls {
-                ca_pem,
-                cert_pem: None,
-                key_pem: None,
-                verify: true,
-            };
-            postgres_options(&settings(Some(tls)))
-                .to_url_lossy()
-                .query_pairs()
-                .find(|(name, _)| name == "sslrootcert")
-                .map(|(_, pem)| pem.split_whitespace().collect::<String>())
-        };
-        if let Some(extra) = std::env::var_os(CHILD_EXTRA) {
-            let extra = extra.into_string().map_err(|_| "not text")?;
-            let expected =
-                Some(extra.split_whitespace().collect()).filter(|pem: &String| !pem.is_empty());
-            assert_eq!(root(None), expected);
-            assert_eq!(root(Some("OWN".into())), Some("OWN".to_string()));
+    ) -> Result<(), TestError> {
+        if let Some(port) = std::env::var_os(CHILD_PORT) {
+            let port = port.into_string().map_err(|_| "not text")?.parse()?;
+            let other = Certificate::self_signed(Wanted::authority("Other Root"))?;
+            for (ca_pem, outcome) in [
+                (None, NO_USER_IS_LET_IN),
+                (Some(other.pem()?), "unable to verify the first certificate"),
+            ] {
+                let tls = PostgresTls {
+                    ca_pem,
+                    cert_pem: None,
+                    key_pem: None,
+                    verify: true,
+                };
+                let settings = PostgresSettings {
+                    host: "127.0.0.1".into(),
+                    port,
+                    ..settings(Some(tls))
+                };
+                let came = outcome_over_tls(&postgres_options(&settings)).await?;
+                assert_eq!(came, outcome);
+            }
             return Ok(());
         }
-        let test =
-            "migrate::tests::postgres_tls_without_a_ca_trusts_the_certificates_node_extra_ca_certs_names";
-        let ca = TestCa::new("Internal PostgreSQL Root")?;
-        let file = ca.pem_file()?;
-        let extra = ("NODE_EXTRA_CA_CERTS", OsString::from(file.path()));
-        run_again(test, &[(CHILD_EXTRA, OsString::from(ca.pem())), extra], &[]).await?;
-        run_again(
-            test,
-            &[(CHILD_EXTRA, OsString::new())],
-            &["NODE_EXTRA_CA_CERTS"],
-        )
-        .await?;
+        let ca = Certificate::self_signed(Wanted::authority("Internal PostgreSQL Root"))?;
+        let server = postgres_over_tls(Speaks::Tls13, &ca.sign(Wanted::default())?, None).await?;
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(ca.pem()?.as_bytes())?;
+        file.flush()?;
+        let set = [
+            (CHILD_PORT, OsString::from(server.port().to_string())),
+            ("NODE_EXTRA_CA_CERTS", OsString::from(file.path())),
+        ];
+        run_again("migrate::tests::postgres_tls_without_a_ca_trusts_the_certificates_node_extra_ca_certs_names", &set, &[]).await?;
         Ok(())
     }
 
@@ -2087,8 +2220,22 @@ mod tests {
             "20.0.0",
             &[("ONEUPTIME_ALLOW_MAJOR_SKIP", "true")],
         )?;
+        // A column of another type does not stop the run, and the Migrations page lists it.
+        let clickhouse = ou_db_ch::testing::client_for(&ch)?;
+        let change = "ALTER TABLE ChangeEventV1Local MODIFY COLUMN description String";
+        clickhouse.execute(change).await?;
         let report: Value = serde_json::from_str(&run_migrate(&allowed, WET).await?)?;
         assert_eq!(report["version"], "20.0.0");
+        let syncs = rows(&pool, "ClickhouseSchemaSync").await?;
+        let last = syncs.last().ok_or("a sync")?;
+        assert_eq!(last["status"], "Done");
+        assert_eq!(last["issues"].as_array().map(Vec::len), Some(1));
+        let issue = &last["issues"][0];
+        assert_eq!(issue["kind"], "ColumnType");
+        assert_eq!(issue["table"], "ChangeEventV1");
+        assert_eq!(issue["column"], "description");
+        assert_eq!(issue["expectedType"], "Nullable(String)");
+        assert_eq!(issue["actualType"], "String");
         let recorded: Option<String> =
             sqlx::query_scalar("SELECT \"lastMigratedVersion\" FROM public.\"GlobalConfig\"")
                 .fetch_one(&pool)
@@ -2197,10 +2344,126 @@ mod tests {
         assert!(run_migrate(&unreachable, WET).await.is_err_and(
             |e| e.starts_with("could not connect to Valkey (REDIS_HOST, REDIS_PORT): ")
         ));
+        // A server that starts goes on without it.
+        let tables = ReleaseTables::default();
+        let started = migrate_at_start(&unreachable, &tables, Duration::from_secs(5)).await;
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(tables.why_missing(), None);
         let unusable = test_env(&pg, &ch, &[("REDIS_HOST", &host), ("REDIS_DB", "300")])?;
         assert!(run_migrate(&unusable, WET)
             .await
             .is_err_and(|e| e.contains("300")));
+        Ok(())
+    }
+
+    /// #17777: a server that starts brings PostgreSQL to its release while ClickHouse is away, or
+    /// has something wrong with it, and `oneuptime migrate` does not. ClickHouse's tables are said
+    /// to be missing until a run brings them there.
+    #[tokio::test]
+    async fn a_server_that_starts_does_not_need_clickhouse() -> TestResult {
+        ou_testkit::trace_everything();
+        let (pg, ch) = ou_testkit::or_skip!(services(false).await?);
+        const RELEASE: (&str, &str) = ("APP_VERSION", "18.8.0");
+        let away = test_env(&pg, &ch, &[RELEASE, ("CLICKHOUSE_PORT", "1")])?;
+        let broken = test_env(
+            &pg,
+            &ch,
+            &[RELEASE, ("CLICKHOUSE_CLUSTER_NAME", "no_such_cluster")],
+        )?;
+        let tables = ReleaseTables::default();
+
+        let report = migrate_at_start(&away, &tables, Duration::ZERO).await?;
+        let report: Value = serde_json::from_str(&report)?;
+        assert_eq!(report["postgres"]["baselineApplied"], true);
+        assert_eq!(report["clickhouse"], Value::Null);
+        assert_eq!(report["dataMigrations"]["migratedVersionRecorded"], false);
+        assert_eq!(startup_outcomes(&report).len(), 4);
+        let why = tables
+            .why_missing()
+            .ok_or("the tables are said to be there")?;
+        assert_eq!(report["clickhouseWaits"], json!(why));
+        assert!(why.starts_with("ClickHouse at http://"), "{why}");
+        // The server opens on PostgreSQL as it is now.
+        let shutdown = ou_runtime::ShutdownController::new();
+        let opens = wait_for_schema_readiness(&away, shutdown.subscribe()).await;
+        assert!(opens.is_ok(), "{opens:?}");
+
+        // It answers, and its tables cannot be made.
+        assert!(run_migrate(&broken, WET)
+            .await
+            .is_err_and(|error| error.contains("no_such_cluster")));
+        let others = ReleaseTables::default();
+        migrate_at_start(&broken, &others, Duration::from_secs(5)).await?;
+        let why = others.why_missing();
+        assert!(why.is_some_and(|why| why.contains("no_such_cluster")));
+        let again = migrations_at_start::runner(broken, tables.clone());
+        assert!(again.run().await.is_err());
+        assert!(tables.why_missing().is_some());
+
+        // It is there, and nothing is wrong with it.
+        let env = test_env(&pg, &ch, &[RELEASE])?;
+        let again = migrations_at_start::runner(env, tables.clone());
+        let report: Value = serde_json::from_str(&again.run().await?)?;
+        assert_eq!(report["clickhouse"]["databaseCreated"], true);
+        assert_eq!(report["clickhouseWaits"], Value::Null);
+        assert_eq!(report["dataMigrations"]["migratedVersionRecorded"], true);
+        assert_eq!(tables.why_missing(), None);
+        Ok(())
+    }
+
+    /// #17777: one of the data migrations that need ClickHouse fails as a server starts. Those of
+    /// PostgreSQL run all the same, and the rest once it no longer fails.
+    #[tokio::test]
+    async fn a_start_runs_the_data_migrations_that_do_not_need_clickhouse() -> TestResult {
+        ou_testkit::trace_everything();
+        let (pg, ch) = ou_testkit::or_skip!(services(true).await?);
+        let env = test_env(&pg, &ch, &[])?;
+        run_migrate(&env, WET).await?;
+        let pool = pg.connect().await?;
+        for statement in [
+            "CREATE FUNCTION ou_test_fail() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'its projections stay'; END $$",
+            r#"CREATE TRIGGER ou_test_fail BEFORE INSERT ON public."DataMigrations" FOR EACH ROW
+               WHEN (NEW.name = 'DropReplacedHistogramProjections') EXECUTE FUNCTION ou_test_fail()"#,
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&pool)
+                .await?;
+        }
+        sqlx::query(r#"DELETE FROM public."DataMigrations" WHERE "name" = ANY($1)"#)
+            .bind(DATA_MIGRATIONS_RUN_BY_THIS_RELEASE)
+            .execute(&pool)
+            .await?;
+        let all: BTreeSet<String> = DATA_MIGRATIONS_RUN_BY_THIS_RELEASE
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+
+        let tables = ReleaseTables::default();
+        let report = migrate_at_start(&env, &tables, Duration::from_secs(5)).await?;
+        let report: Value = serde_json::from_str(&report)?;
+        let why = tables.why_missing();
+        assert!(why.is_some_and(|why| why.contains("its projections stay")));
+        let left: BTreeSet<String> =
+            serde_json::from_value(report["dataMigrations"]["left"].clone())?;
+        assert!(left.contains("DropReplacedHistogramProjections"));
+        let mut ran = data_migrations(&pool).await?;
+        ran.retain(|name| all.contains(name));
+        assert_eq!(ran, &all - &left);
+        assert!(run_migrate(&env, WET)
+            .await
+            .is_err_and(|error| error.contains("its projections stay")));
+
+        sqlx::query(r#"DROP TRIGGER ou_test_fail ON public."DataMigrations""#)
+            .execute(&pool)
+            .await?;
+        migrations_at_start::runner(env, tables.clone())
+            .run()
+            .await?;
+        assert_eq!(tables.why_missing(), None);
+        let ran = data_migrations(&pool).await?;
+        assert!(all.is_subset(&ran));
+        pool.close().await;
         Ok(())
     }
 
@@ -2985,7 +3248,7 @@ mod tests {
             Err(SchemaPending::Other(ref msg)) if msg.contains("could not connect to PostgreSQL")
         ));
 
-        // 5. Migrated DB: zero-timeout ready + bad Valkey error in run_startup_migrations_at_boot + non-zero wait timeout
+        // 5. Migrated DB: zero-timeout ready + startup migrations without Valkey + non-zero wait timeout
         let (pg, ch) = ou_testkit::or_skip!(services(true).await?);
         let ready_pool = PgPoolOptions::new()
             .max_connections(2)
@@ -3062,8 +3325,8 @@ mod tests {
         }
         bridge_pool.close().await;
 
-        // run_startup_migrations_at_boot with unreachable Valkey returns connect_valkey error
-        // Use port 1 explicitly so this fails deterministically even when CI runs Valkey on 6379.
+        // The startup migrations of a server run while its Valkey is away (#17777). Port 1
+        // answers nowhere, also where CI runs a Valkey on 6379.
         let bad_valkey_env = test_env(
             &pg,
             &ch,
@@ -3073,9 +3336,8 @@ mod tests {
                 ("REDIS_CONNECT_TIMEOUT_MS", "500"),
             ],
         )?;
-        assert!(run_startup_migrations_at_boot(&bad_valkey_env)
-            .await
-            .is_err());
+        let started = run_startup_migrations_at_boot(&bad_valkey_env).await;
+        assert!(started.is_ok(), "{started:?}");
 
         // run_migrate with non-zero DATABASE_MIGRATION_WAIT_TIMEOUT_MS hits lock_policy.wait_timeout override
         let wait_mig_env = test_env(&pg, &ch, &[("DATABASE_MIGRATION_WAIT_TIMEOUT_MS", "5000")])?;

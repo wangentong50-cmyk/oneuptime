@@ -8,15 +8,17 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Timelike, Utc};
+use ou_config::js_json::{JsObject, JsValue};
 use ou_config::TextRoom;
 use ou_workers::cron::CronExpression;
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::engine::{
     enqueue_workflow_run, EnqueuedWorkflowRun, QueuedWorkflowJob, WorkflowQueue, WorkflowStore,
 };
 use crate::redaction::{get_secret_workflow_variable_values, redact_secrets_from_string};
+use crate::step_trace::WorkflowStepTrace;
 use crate::template::{StorageMap, TemplateEngine};
 use crate::types::{
     ExecuteWorkflowRequest, WorkflowDefinition, WorkflowError, WorkflowLogRecord, WorkflowRunAs,
@@ -204,7 +206,7 @@ fn scheduled_run(workflow_id: &str) -> ExecuteWorkflowRequest {
     ExecuteWorkflowRequest {
         workflow_id: workflow_id.to_string(),
         workflow_log_id: None,
-        data: json!({}),
+        data: JsObject::new().into(),
         is_test_run: false,
         is_dry_run: false,
         call_chain: Vec::new(),
@@ -248,8 +250,8 @@ pub(crate) async fn tell_if_not_scheduled(
                 "{}: Workflow could not be scheduled. {why}",
                 crate::run_queue::run_log_time(now)
             ),
-            step_trace: Vec::new(),
-            trigger_values: Value::Null,
+            step_trace: WorkflowStepTrace::default(),
+            trigger_values: JsValue::Null,
             resume_data: None,
             resume_at: None,
             created_at: now,
@@ -423,7 +425,7 @@ mod tests {
         WorkflowVariableType,
     };
     use chrono::TimeZone;
-    use serde_json::Map;
+    use serde_json::{json, Map};
 
     fn scheduled_wf(id: &str, schedule: &str, enabled: bool, archived: bool) -> WorkflowDefinition {
         let mut trigger_arguments = Map::new();

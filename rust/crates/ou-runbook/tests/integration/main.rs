@@ -1,8 +1,10 @@
 //! Consolidated integration tests for `ou-runbook` (#15509).
 
+mod ai_agent_place_pg_tests;
 mod ai_agent_settings_pg_tests;
 mod ai_output_redaction_pg_tests;
 mod audit_regressions_tests;
+mod cloud_account_agent_pg_tests;
 mod code_agent_backend_tests;
 mod code_agent_command_tests;
 mod code_agent_context_tests;
@@ -29,6 +31,7 @@ mod engine_http_step_tests;
 mod engine_jobs_tests;
 mod engine_operator_tests;
 mod engine_run_tests;
+mod engine_step_checks_tests;
 mod engine_step_timeout_tests;
 mod engine_step_type_tests;
 mod engine_sweeper_tests;
@@ -52,6 +55,7 @@ mod runner_bash_step_tests;
 mod runner_config_tests;
 mod runner_debug_output_tests;
 mod runner_environment_tests;
+mod runner_git_tests;
 mod runner_ingest_answers_tests;
 mod runner_ingest_client_tests;
 mod runner_job_lifecycle_tests;

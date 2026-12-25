@@ -17,7 +17,7 @@ use crate::metadata::{
     is_retired_column, is_server_owned_on_create, is_server_owned_on_update, join_table_columns,
     operational_wildcard_for, parent_access_rule, parent_list_rule, target_table_of,
     BillingPlanGateRegistry, LinkTableRelation, OwnerTableEntry, OwnerTableRegistry,
-    ParentAccessRule, ParentListRule,
+    ParentAccessRule, ParentListRule, SYSTEM_SERVER_OWNED_COLUMNS,
 };
 use crate::owned_scope::{narrows_records, owned_records_condition, owned_through};
 use crate::pending_invitee_profiles;
@@ -28,11 +28,13 @@ use crate::query::{
     extract_uuid, is_selected, sanitize_retired_query, validate_uuid, ScopePredicate,
     ScopedQueryBranch,
 };
+use crate::record_actor::is_decided_by_server;
 use crate::related_columns::{
     check_owner_only_filter, check_owner_only_names, is_held_to_caller, is_held_to_its_own_read,
     is_read_by_every_reader_of_relation, owner_only_refusal, owner_only_relation_refusal,
     owner_only_sort_refusal, related_reach,
 };
+use crate::relation_id;
 use crate::server_products::ServerProducts;
 use crate::table_permission::{
     block_refusal_clause, column_query_refusal, column_select_refusal, column_sort_refusal,
@@ -62,6 +64,11 @@ pub const NOT_A_PROJECT_MEMBER_MESSAGE: &str =
 /// (`CreatePermission.PROJECT_REQUIRED_MESSAGE`).
 pub const PROJECT_REQUIRED_MESSAGE: &str =
     "Project ID is required. Please pass the project ID in the 'tenantid' header.";
+
+/// Why such a create whose row names another project than the request is refused
+/// (`CreatePermission.PROJECT_MISMATCH_MESSAGE`).
+pub const PROJECT_MISMATCH_MESSAGE: &str =
+    "The project ID in the request body does not match the project in the 'tenantid' header.";
 
 /// Permissions every caller of a project holds without being given them (Node's
 /// `AUTO_GRANTED_TENANT_PERMISSIONS`): holding one says nothing about a role.
@@ -224,6 +231,47 @@ pub fn effective_relation_permissions(
         DatabaseRequestType::Update => rel.update_permissions().to_vec(),
         DatabaseRequestType::Delete => Vec::new(),
     }
+}
+
+/// Secrets a create answers once though nobody may read them, beside the columns that say so
+/// (`shownOnce`): the token an identity provider signs in to a SCIM connection with.
+const ANSWERED_ONCE_BY_A_CREATE: &[(&str, &str)] = &[
+    ("ProjectSCIM", "bearerToken"),
+    ("StatusPageSCIM", "bearerToken"),
+];
+
+/// A created record as whoever created it is answered it: with its empty columns as `null`, as a
+/// read of it answers them, and without the columns nobody may read, which no read gives them
+/// later either - the tokens in a subscriber's links, the password of a mail server. A secret
+/// OneUptime makes and answers once, to the create, stays.
+pub fn answer_of_create(
+    table: &PgTableDescriptor,
+    mut record: Map<String, Value>,
+) -> Map<String, Value> {
+    let read = DatabaseRequestType::Read;
+    record.retain(|name, _| {
+        let readers = match (find_column(table, name), find_relation(table, name)) {
+            (Some(column), _) => {
+                let answered_once = column.shown_once
+                    || ANSWERED_ONCE_BY_A_CREATE.contains(&(table.table_name, column.name));
+                if name == "_id" || answered_once {
+                    return true;
+                }
+                effective_column_permissions(table, column, read)
+            }
+            (None, Some(relation)) => effective_relation_permissions(table, relation, read),
+            (None, None) => return true,
+        };
+        !readers.is_empty()
+    });
+    for column in table.columns() {
+        if !record.contains_key(column.name)
+            && !effective_column_permissions(table, column, read).is_empty()
+        {
+            record.insert(column.name.to_string(), Value::Null);
+        }
+    }
+    record
 }
 
 /// Node's `HeldPermissionsUtil.getColumnWildcard`: an operational resource column accepts its
@@ -970,6 +1018,25 @@ impl ProjectsKept {
             Self::Only(ids) => ids.contains(&tenant),
             Self::AllBut(ids) => !ids.contains(&tenant),
         }
+    }
+}
+
+/// The column of `table` that names the project a record belongs to. A project has none: what
+/// stands for it is its own id.
+fn project_column(table: &PgTableDescriptor) -> Option<&'static str> {
+    table.tenant_column.filter(|&column| column != "_id")
+}
+
+/// Node's `stampTenantOnCreate`: a record made in a project is saved in that project, whatever
+/// project the request, or a hook, put on it. The project of a new project is not the request's.
+pub(crate) fn stamp_tenant_on_create(
+    table: &PgTableDescriptor,
+    data: &mut Map<String, Value>,
+    props: &InteractionProps,
+) {
+    if let Some((column, project)) = project_column(table).zip(props.normalized_tenant_id()) {
+        let project = Uuid::parse_str(&project).map_or(project, |id| id.to_string());
+        data.insert(column.to_string(), Value::String(project));
     }
 }
 

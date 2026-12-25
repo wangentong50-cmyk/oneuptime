@@ -32,7 +32,7 @@ async fn eval_ok(code: &str) -> Value {
         "unexpected JS error: {:?}",
         res.script_error
     );
-    res.return_value
+    res.return_value.into()
 }
 
 #[tokio::test]
@@ -66,7 +66,7 @@ async fn regexp_translation_backtracking_and_replacement_templates() {
             /[^]/.test("\n"),
             /{not-quant}/.test("{not-quant}"),
             /[a[b]/.test("["),
-            /[a--b]/.test("-"),
+            /[\w--b]/.test("-"),
             /[a&&b]/.test("&"),
             /[a~~b]/.test("~"),
             /[a-c]|d/i.test("B"),

@@ -1105,10 +1105,7 @@ pub(crate) fn runbook_http_ssrf_policy(env: &EnvSource) -> SsrfPolicy {
     for warning in &warnings {
         tracing::warn!(key = %warning.key, "{}", warning.message);
     }
-    SsrfPolicy {
-        allow_private_networks: !billing_enabled && !block_private,
-        ..SsrfPolicy::default()
-    }
+    SsrfPolicy::egress(billing_enabled || block_private)
 }
 
 /// What sends a Runbook's HTTP Request steps: where [`runbook_http_ssrf_policy`] lets it, saying
@@ -1676,6 +1673,7 @@ mod tests {
                 .to_string(),
                 row_count: Some(1),
                 error_message: None,
+                details: None,
             })
         }
     }

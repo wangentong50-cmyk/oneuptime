@@ -16,23 +16,20 @@
 //! A confirmation is kept for its session, never for the account, for
 //! `REAUTHENTICATION_WINDOW_IN_MINUTES`, where Node keeps it: in the
 //! [`ReauthenticationStore`] (Valkey). It fails closed: with the store
-//! unreachable nothing is confirmed.
-//!
-//! Where this differs from Node: the server keeps no sign-in record per
-//! session here (Node's `UserSession.additionalInfo`), so an account that
-//! confirms by signing in again (no password, no passkey) is confirmed by no
-//! sign-in, and its prompt offers the sign-in page; and the emails Node sends
-//! when a session is signed out or a backup code is spent are not sent.
+//! unreachable nothing is confirmed. An account with neither a password nor a
+//! passkey confirms by signing in again, which its session's own record says.
 
+use crate::account_emails::{tell_owner_of_backup_code_used, tell_owner_of_signed_out_session};
 use crate::state::{CoreDomainState, PasswordRehash, UserRecord};
 use crate::users::{iso_millis, require_user};
 use crate::{DomainError, REFUSAL_CODE_FIELD};
 use async_trait::async_trait;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use ou_auth::authenticator_codes::{use_authenticator_code, EnteredCode, USED_CODE_MESSAGE};
 use ou_auth::crypto_tokens::{
-    hash_backup_code, normalize_backup_code, verify_totp_code, MasterAdminTwoFactorRequirement,
-    PasswordHash, TwoFactorRequirementAccount,
+    hash_backup_code, normalize_backup_code, MasterAdminTwoFactorRequirement, PasswordHash,
+    TwoFactorRequirementAccount,
 };
 use ou_auth::passkeys::{RelyingPartyConfig, StoredWebAuthnCredential};
 use ou_auth::reauthentication::{
@@ -40,7 +37,7 @@ use ou_auth::reauthentication::{
     KIND_REQUIRED_MESSAGE, NO_PASSKEY_MESSAGE,
 };
 use ou_auth::request_origin::{
-    read_session_sign_in, SessionSignIn, SessionSignInAgain, SignInMethod,
+    read_session_sign_in, RequestOrigin, SessionSignIn, SessionSignInAgain, SignInMethod,
 };
 use ou_auth::AuthError;
 use ou_cache::{AtomicCacheBackend, CacheBackend, CacheError};
@@ -804,12 +801,15 @@ enum ProofKind<'a> {
 /// session past its allowance ends); the proof. Right: the session is
 /// confirmed for the window and its attempts are forgotten. Wrong: what was
 /// wrong is said, and the attempt that reaches the allowance ends the
-/// session. Returns until when it is confirmed (epoch ms).
+/// session. Returns until when it is confirmed (epoch ms). `origin` is where
+/// the request came from, for the email about a backup code it spends or a
+/// session it ends.
 pub(crate) async fn confirm(
-    state: &CoreDomainState,
+    state: &Arc<CoreDomainState>,
     session: &Session,
     proof: &Proof,
     client_ip: &str,
+    origin: &RequestOrigin,
 ) -> Result<i64, DomainError> {
     assert_within_rate_limit(state, session, client_ip).await?;
     let user = require_user(state, &session.user_id).await?;
@@ -822,11 +822,12 @@ pub(crate) async fn confirm(
         .await
         .map_err(unavailable)?;
     if attempt > REAUTHENTICATION_FAILURES_BEFORE_SIGN_OUT {
-        return Err(end_session(state, session).await?);
+        return Err(end_session(state, session, &user, origin).await?);
     }
-    if let Some(wrong) = check_proof(state, session, &user, &methods, kind, proof).await? {
+    let checked = check_proof(state, session, &user, &methods, kind, proof, origin);
+    if let Some(wrong) = checked.await? {
         if attempt >= REAUTHENTICATION_FAILURES_BEFORE_SIGN_OUT {
-            return Err(end_session(state, session).await?);
+            return Err(end_session(state, session, &user, origin).await?);
         }
         return Err(DomainError::BadData(wrong));
     }
@@ -954,12 +955,13 @@ fn proof_kind<'a>(methods: &Methods, proof: &'a Proof) -> Result<ProofKind<'a>, 
 /// password is right, so no backup code is spent on a wrong one - the second
 /// step.
 async fn check_proof(
-    state: &CoreDomainState,
+    state: &Arc<CoreDomainState>,
     session: &Session,
     user: &UserRecord,
     methods: &Methods,
     kind: ProofKind<'_>,
     proof: &Proof,
+    origin: &RequestOrigin,
 ) -> Result<Option<String>, DomainError> {
     if let ProofKind::Passkey(answer) = kind {
         let passkey = ReauthenticationWebAuthnKind::Passkey;
@@ -977,12 +979,19 @@ async fn check_proof(
         return check_key(state, session, user, security_key, answer).await;
     }
     if let Some(code) = proof.backup_code.as_deref().filter(|code| !code.is_empty()) {
-        let spent = spend_backup_code(state, user, code).await?;
-        return Ok((!spent).then(|| WRONG_BACKUP_CODE_MESSAGE.to_string()));
+        if !spend_backup_code(state, user, code).await? {
+            return Ok(Some(WRONG_BACKUP_CODE_MESSAGE.to_string()));
+        }
+        // The code is gone for good, as a sign-in's is, and its owner hears of it.
+        tell_owner_of_backup_code_used(state, user, origin);
+        return Ok(None);
     }
     let code = proof.code.as_deref().unwrap_or_default();
-    let right = authenticator_code_is_right(state, user, code);
-    Ok((!right).then(|| WRONG_CODE_MESSAGE.to_string()))
+    Ok(match use_code_of_any_app(state, user, code).await? {
+        EnteredCode::Right => None,
+        EnteredCode::Wrong => Some(WRONG_CODE_MESSAGE.to_string()),
+        EnteredCode::Used => Some(USED_CODE_MESSAGE.to_string()),
+    })
 }
 
 /// A key's answer (Node's `checkKey`): `None` when it confirms, with its new
@@ -1024,7 +1033,7 @@ async fn check_key(
 fn key_failure(err: AuthError) -> DomainError {
     match err {
         AuthError::BadData(message) => DomainError::BadData(message),
-        _ => DomainError::Internal(CHALLENGE_STORE_UNAVAILABLE_MESSAGE.to_string()),
+        _ => DomainError::Failed(CHALLENGE_STORE_UNAVAILABLE_MESSAGE.to_string()),
     }
 }
 
@@ -1089,13 +1098,30 @@ async fn hash_password_again(
     state.store.rehash_password(&user.id, rehash).await
 }
 
-/// A code any of the account's verified authenticator apps shows now.
-fn authenticator_code_is_right(state: &CoreDomainState, user: &UserRecord, code: &str) -> bool {
+/// What `code` is to the account's verified authenticator apps: used up by
+/// this when one of them shows it now.
+async fn use_code_of_any_app(
+    state: &CoreDomainState,
+    user: &UserRecord,
+    code: &str,
+) -> Result<EnteredCode, DomainError> {
+    let used = state.challenges.as_ref();
     let now_seconds = state.clock.now_ms() / 1_000;
-    user.totp_authenticators
+    let mut entered = EnteredCode::Wrong;
+    for app in user
+        .totp_authenticators
         .iter()
         .filter(|app| app.is_verified)
-        .any(|app| verify_totp_code(&app.secret, code, now_seconds))
+    {
+        let of_this_app =
+            use_authenticator_code(used, &app.id, &app.secret, code, now_seconds).await;
+        match of_this_app.map_err(unavailable)? {
+            EnteredCode::Right => return Ok(EnteredCode::Right),
+            EnteredCode::Used => entered = EnteredCode::Used,
+            EnteredCode::Wrong => {}
+        }
+    }
+    Ok(entered)
 }
 
 /// Spends one of the account's unused backup codes, if `code` is one.
@@ -1113,16 +1139,22 @@ async fn spend_backup_code(
 
 /// The session that used its allowance up ends, and the browser is signed
 /// out (Node's `endSession`): the refusal to answer with, or why the session
-/// could not be ended.
+/// could not be ended. `user`, whose session it is, is told so by the attempt
+/// that ended it, not by one that finds it over.
 async fn end_session(
-    state: &CoreDomainState,
+    state: &Arc<CoreDomainState>,
     session: &Session,
+    user: &UserRecord,
+    origin: &RequestOrigin,
 ) -> Result<DomainError, DomainError> {
     let store = &state.store;
-    store
+    let is_ended_now = store
         .revoke_live_session(&session.user_id, &session.session_id)
         .await?;
     forget_attempts(state, session).await;
+    if is_ended_now {
+        tell_owner_of_signed_out_session(state, user, origin);
+    }
     tracing::info!(user_id = %session.user_id, "A session was signed out after {REAUTHENTICATION_FAILURES_BEFORE_SIGN_OUT} wrong attempts to confirm it was theirs.");
     Ok(DomainError::NotAuthenticated(
         SIGNED_OUT_MESSAGE.to_string(),
@@ -1136,7 +1168,8 @@ async fn forget_attempts(state: &CoreDomainState, session: &Session) {
     }
 }
 
-fn unavailable(_: DomainError) -> DomainError {
+/// What cannot be read or kept in the cache is told in one sentence.
+pub(crate) fn unavailable<E>(_: E) -> DomainError {
     DomainError::ServiceUnavailable(UNAVAILABLE_MESSAGE.to_string())
 }
 

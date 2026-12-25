@@ -2,17 +2,14 @@
 
 use super::*;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use fred::prelude::Client as ValkeyClient;
-use ou_cache::{
-    valkey_hash_entries, valkey_hash_get, valkey_hash_set_with_expiry_and_len, CacheBackend,
-};
+use ou_cache::{CacheBackend, LocalCacheBackend};
 use ou_monitor::monitor_keys::KeySecrets;
 use ou_monitor::probe_extras::ProbePendingWork;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
@@ -390,36 +387,42 @@ pub(super) fn merge_recent_problems(
     }
 }
 
-/// Ephemeral Valkey/local store for per-replica recent probe problems (`ProbeRecentProblemsStore`).
-#[derive(Clone, Default)]
+/// What each copy of a probe last had trouble with (`ProbeRecentProblemsStore`): the hash
+/// `probe-recent-problems:<probeId>` of the server's cache.
+#[derive(Clone)]
 pub struct ProbeRecentProblemsStore {
-    valkey: Option<ValkeyClient>,
-    local: Arc<Mutex<HashMap<String, HashMap<String, Value>>>>,
+    reports: ReplicaReports,
+}
+
+impl Default for ProbeRecentProblemsStore {
+    fn default() -> Self {
+        Self::new(Arc::new(LocalCacheBackend::new(PROBES_KEPT_WITHOUT_CACHE)))
+    }
 }
 
 impl std::fmt::Debug for ProbeRecentProblemsStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProbeRecentProblemsStore")
-            .field("has_valkey", &self.valkey.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl ProbeRecentProblemsStore {
-    /// Creates a recent-problems store backed by an optional Valkey client.
-    pub fn new(valkey: Option<ValkeyClient>) -> Self {
+    /// Creates a recent-problems store in `cache`, the server's.
+    pub fn new(cache: Arc<dyn CacheBackend>) -> Self {
         Self {
-            valkey,
-            local: Arc::new(Mutex::new(HashMap::new())),
+            reports: ReplicaReports {
+                cache,
+                key_prefix: PROBE_RECENT_PROBLEMS_KEY_PREFIX,
+                ttl_secs: PROBE_RECENT_PROBLEMS_TTL_SECS,
+                max_replicas: MAX_PROBE_RECENT_PROBLEMS_REPLICAS,
+            },
         }
     }
 
-    /// Valkey hash key for `probe_id` (`probe-recent-problems:<lowercaseProbeId>`).
+    /// The key of the hash of `probe_id` (`probe-recent-problems:<lowercaseProbeId>`).
     pub fn key_for(probe_id: &str) -> String {
-        format!(
-            "{PROBE_RECENT_PROBLEMS_KEY_PREFIX}{}",
-            probe_id.trim().to_ascii_lowercase()
-        )
+        key_of(PROBE_RECENT_PROBLEMS_KEY_PREFIX, probe_id)
     }
 
     /// Parses, redacts, merges, and persists a `recentProblems` report (best-effort).
@@ -427,118 +430,15 @@ impl ProbeRecentProblemsStore {
         let Some(report) = parse_recent_problems_report(raw_report, now) else {
             return false;
         };
-        let norm_id = probe_id.trim().to_ascii_lowercase();
         let instance_id = report.instance_id.clone();
-        let now_ms = now.timestamp_millis();
-
-        // Read existing kept entry from Valkey (if connected) or local fallback to merge.
-        let existing_valkey: Option<ProbeReplicaRecentProblems> = if let Some(client) = &self.valkey
-        {
-            let redis_key = Self::key_for(&norm_id);
-            tokio::time::timeout(
-                VALKEY_FAST_TIMEOUT,
-                valkey_hash_get(client, &redis_key, &instance_id),
-            )
+        let kept = self.reports.of(probe_id, &instance_id, now).await;
+        let kept = kept.and_then(|kept| serde_json::from_value(kept).ok());
+        let Ok(merged) = serde_json::to_value(merge_recent_problems(kept, report)) else {
+            return false;
+        };
+        self.reports
+            .keep(probe_id, &instance_id, &merged, now)
             .await
-            .ok()
-            .and_then(Result::ok)
-            .flatten()
-            .and_then(|s| serde_json::from_str::<ProbeReplicaRecentProblems>(&s).ok())
-            .filter(|k| {
-                DateTime::parse_from_rfc3339(&k.received_at)
-                    .map(|dt| {
-                        now_ms.saturating_sub(dt.timestamp_millis())
-                            <= PROBE_RECENT_PROBLEMS_TTL_SECS * 1000
-                    })
-                    .unwrap_or(false)
-            })
-        } else {
-            None
-        };
-
-        let existing = existing_valkey.or_else(|| {
-            let guard = self.local.lock();
-            guard
-                .get(&norm_id)
-                .and_then(|m| m.get(&instance_id))
-                .and_then(|v| serde_json::from_value::<ProbeReplicaRecentProblems>(v.clone()).ok())
-                .filter(|k| {
-                    DateTime::parse_from_rfc3339(&k.received_at)
-                        .map(|dt| {
-                            now_ms.saturating_sub(dt.timestamp_millis())
-                                <= PROBE_RECENT_PROBLEMS_TTL_SECS * 1000
-                        })
-                        .unwrap_or(false)
-                })
-        });
-
-        let merged = merge_recent_problems(existing, report);
-        let Ok(merged_val) = serde_json::to_value(&merged) else {
-            return false;
-        };
-
-        // Keep local copy for single-node & unit tests.
-        {
-            let mut guard = self.local.lock();
-            let entry = guard.entry(norm_id.clone()).or_default();
-            entry.insert(instance_id.clone(), merged_val.clone());
-            if entry.len() > MAX_PROBE_RECENT_PROBLEMS_REPLICAS {
-                prune_local_map(
-                    entry,
-                    now_ms,
-                    PROBE_RECENT_PROBLEMS_TTL_SECS,
-                    MAX_PROBE_RECENT_PROBLEMS_REPLICAS,
-                    &instance_id,
-                );
-            }
-        }
-
-        let Some(client) = &self.valkey else {
-            return true;
-        };
-        let redis_key = Self::key_for(&norm_id);
-        let Ok(serialized) = serde_json::to_string(&merged) else {
-            return false;
-        };
-
-        let write_res = tokio::time::timeout(
-            VALKEY_FAST_TIMEOUT,
-            valkey_hash_set_with_expiry_and_len(
-                client,
-                &redis_key,
-                &instance_id,
-                &serialized,
-                std::time::Duration::from_secs(
-                    u64::try_from(PROBE_RECENT_PROBLEMS_TTL_SECS).unwrap_or(1),
-                ),
-            ),
-        )
-        .await;
-
-        match write_res {
-            Ok(Ok(len)) => {
-                if len > MAX_PROBE_RECENT_PROBLEMS_REPLICAS {
-                    let _ = prune_valkey_hash(
-                        client,
-                        &redis_key,
-                        now_ms,
-                        PROBE_RECENT_PROBLEMS_TTL_SECS,
-                        MAX_PROBE_RECENT_PROBLEMS_REPLICAS,
-                        &instance_id,
-                    )
-                    .await;
-                }
-                true
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(probe_id = %norm_id, error = %err, "ProbeRecentProblemsStore Valkey write failed");
-                false
-            }
-            Err(_) => {
-                tracing::debug!(probe_id = %norm_id, "ProbeRecentProblemsStore Valkey write timed out");
-                false
-            }
-        }
     }
 
     /// Reads fresh recent problems for `probe_id` (most recently heard replica first).
@@ -547,37 +447,10 @@ impl ProbeRecentProblemsStore {
         probe_id: &str,
         now: DateTime<Utc>,
     ) -> Vec<ProbeReplicaRecentProblems> {
-        let norm_id = probe_id.trim().to_ascii_lowercase();
-        let now_ms = now.timestamp_millis();
-
-        let raw_values: Vec<Value> = if let Some(client) = &self.valkey {
-            let redis_key = Self::key_for(&norm_id);
-            if let Ok(Ok(map)) =
-                tokio::time::timeout(VALKEY_FAST_TIMEOUT, valkey_hash_entries(client, &redis_key))
-                    .await
-            {
-                map.into_values()
-                    .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .collect()
-            } else {
-                self.local
-                    .lock()
-                    .get(&norm_id)
-                    .map(|m| m.values().cloned().collect())
-                    .unwrap_or_default()
-            }
-        } else {
-            self.local
-                .lock()
-                .get(&norm_id)
-                .map(|m| m.values().cloned().collect())
-                .unwrap_or_default()
-        };
-
-        let mut replicas: Vec<ProbeReplicaRecentProblems> = raw_values
+        let reports = self.reports.all(probe_id, now).await;
+        let mut replicas: Vec<ProbeReplicaRecentProblems> = reports
             .into_iter()
-            .filter(|v| is_replica_fresh(v, now_ms, PROBE_RECENT_PROBLEMS_TTL_SECS))
-            .filter_map(|v| serde_json::from_value(v).ok())
+            .filter_map(|report| serde_json::from_value(report).ok())
             .collect();
         replicas.sort_by(|a, b| {
             let ta = DateTime::parse_from_rfc3339(&a.received_at)
@@ -594,21 +467,8 @@ impl ProbeRecentProblemsStore {
 }
 
 // ============================================================================
-// 4. Global Probe Fleet Logs & Running Processes (`ProbeCheckInLogLines`, `ProbeCheckInProcess`)
+// 4. Running Global Probe Processes (`ProbeCheckInProcess`)
 // ============================================================================
-
-/// A fleet log line written by a global probe (`FleetLogRecord` without stream `id`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FleetProbeLogLine {
-    pub time: String,
-    pub level: String,
-    pub role: String,
-    pub replica: String,
-    pub reference: Option<String>,
-    pub message: String,
-    pub stack: Option<String>,
-}
 
 /// Running global probe process record kept in `fleet-processes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -619,91 +479,6 @@ pub struct FleetProbeProcess {
     pub version: Option<String>,
     pub started_at: Option<String>,
     pub last_seen_at: String,
-}
-
-fn truncate_fleet_text(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let prefix: String = text.chars().take(max_chars).collect();
-    format!("{prefix}\u{2026} (truncated)")
-}
-
-/// Parses `recentLogLines` from a global probe's `/alive` check-in (`parseCheckInLogLines`).
-pub fn parse_check_in_log_lines(
-    raw: &Value,
-    now: DateTime<Utc>,
-) -> Option<(String, Vec<FleetProbeLogLine>)> {
-    let obj = raw.as_object()?;
-    let hostname = obj
-        .get("hostname")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate_fleet_text(s, FLEET_LOG_MAX_REPLICA_LENGTH))?;
-    let arr = obj.get("lines")?.as_array()?;
-    let now_ms = now.timestamp_millis();
-    let allowed_ahead_ms = 5 * 60 * 1000;
-    let start = arr.len().saturating_sub(CHECK_IN_LOG_LINES_MAX);
-    let mut kept = Vec::new();
-
-    for item in &arr[start..] {
-        let Some(lo) = item.as_object() else {
-            continue;
-        };
-        let Some(time_dt) = lo
-            .get("time")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.with_timezone(&Utc))
-        else {
-            continue;
-        };
-        let t_ms = time_dt.timestamp_millis();
-        if t_ms < now_ms - FLEET_LOG_KEPT_FOR_MS || t_ms > now_ms + allowed_ahead_ms {
-            continue;
-        }
-        let level = match lo
-            .get("level")
-            .and_then(Value::as_str)
-            .map(|s| s.trim().to_ascii_uppercase())
-            .as_deref()
-        {
-            Some("FATAL") => "FATAL",
-            Some("ERROR") => "ERROR",
-            Some("WARN" | "WARNING") => "WARN",
-            Some("INFO") => "INFO",
-            Some("DEBUG") => "DEBUG",
-            _ => continue,
-        };
-        let Some(msg) = lo.get("message").and_then(Value::as_str) else {
-            continue;
-        };
-        let message = truncate_fleet_text(&redact_problem_text(msg), FLEET_LOG_MAX_MESSAGE_LENGTH);
-        let stack = lo
-            .get("stack")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(|s| truncate_fleet_text(&redact_problem_text(s), FLEET_LOG_MAX_STACK_LENGTH));
-        let reference = lo
-            .get("reference")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-            .map(ToString::to_string);
-
-        kept.push(FleetProbeLogLine {
-            time: time_dt.to_rfc3339_opts(SecondsFormat::Millis, true),
-            level: level.to_string(),
-            role: "probe".to_string(),
-            replica: hostname.clone(),
-            reference,
-            message,
-            stack,
-        });
-    }
-
-    (!kept.is_empty()).then_some((hostname, kept))
 }
 
 /// Computes `startedAt` from `diagnostics.reportedAt` and `diagnostics.uptimeSeconds`

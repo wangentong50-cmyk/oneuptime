@@ -4,21 +4,34 @@
 //! `WorkspaceOAuthState.ts` and `ConnectCallback.ts`.
 
 use crate::connect_callback::{save_person_link, started_by_is_member};
-use crate::dashboards_integrations::dashboard_pg_service;
+use crate::dashboards_integrations::{dashboard_pg_service, platform_origin};
 use crate::request_transport::is_https_request;
 use crate::state::{PlatformConfig, PlatformDomainState};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use ou_base_api::extract_cookie_value;
-use ou_cache::{AtomicCacheBackend, CacheBackend};
+use ou_cache::AtomicCacheBackend;
 use ou_crypto::timing_safe_equal;
+use ou_db_pg::workspace_messaging::WorkspaceType;
+use ou_notifications::chat_answers::{connected, ChatAnswer};
 use ou_notifications::chat_members::{
-    create_as_member, member_props, read_as_member, ChatMember, ChatRecordKind, ChatRefusal,
+    member_props, ChatMember, ChatRecordKind, ChatRefusal, TRY_AGAIN_MESSAGE,
 };
-use rand::RngCore;
+use ou_notifications::chat_record_moves::{RecordMove, RecordMoved, RecordMoves};
+pub use ou_notifications::connect_requests::{
+    create_connect_request, generate_oauth_token, is_well_formed_token, peek_connect_request,
+    take_connect_request, WorkspaceConnectRequestAgain, WorkspaceConnectRequestAgainKind,
+    WorkspaceConnectRequestData, WorkspaceConnectRequestRecord, WorkspaceConnectRequestSlackPlace,
+    WorkspaceConnectRequestTeamsPlace, WorkspacePendingAction, WorkspacePendingActionKind,
+    CONNECT_REQUEST_QUERY_PARAM,
+};
+use ou_notifications::email_templates::ONEUPTIME_PRODUCT_NAME;
+use ou_notifications::public_note_approval::{
+    press_in_chat, read_public_note_approval_value, PublicNotePress, PublicNotePressed,
+    UNVERIFIED_PUBLIC_NOTE_APPROVAL_MESSAGE,
+};
+use ou_notifications::PressedAt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -54,15 +67,6 @@ pub const CONNECT_CONNECTED_QUERY_PARAM: &str = "connected";
 
 /// Query parameter carrying the originating page (`CONNECT_START_PAGE_QUERY_PARAM`).
 pub const CONNECT_START_PAGE_QUERY_PARAM: &str = "from";
-
-/// Cache key prefix matching Node's `GlobalCache("workspace-connect-request", sha256(token))`.
-pub const WORKSPACE_CONNECT_REQUEST_PREFIX: &str = "workspace-connect-request-";
-
-/// Connect-button request lifetime in seconds (30 minutes, matching `WorkspaceConnectRequest.EXPIRES_IN_SECONDS`).
-pub const WORKSPACE_CONNECT_REQUEST_TTL_SECS: u64 = 30 * 60;
-
-/// Query parameter carrying the one-use Connect-button request token (`CONNECT_REQUEST_QUERY_PARAM`).
-pub const CONNECT_REQUEST_QUERY_PARAM: &str = "connect";
 
 /// Query parameter carrying what became of the Connect-button press (`CONNECT_REQUEST_OUTCOME_QUERY_PARAM`).
 pub const CONNECT_REQUEST_OUTCOME_QUERY_PARAM: &str = "pressed";
@@ -262,235 +266,12 @@ impl ConnectRequestOutcome {
     }
 }
 
-/// What a pending Connect-button press does once the account is connected (`WorkspacePendingActionKind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WorkspacePendingActionKind {
-    Acknowledge,
-    Resolve,
-    MarkAsOngoing,
-    MarkAsComplete,
-    SavePrivateNote,
-    SavePublicNote,
-    ApprovePublicNote,
-}
-
-/// What to press/run/ask again when OneUptime cannot automatically complete the press (`WorkspaceConnectRequestAgainKind`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum WorkspaceConnectRequestAgainKind {
-    Button,
-    MenuItem,
-    Command,
-    Question,
-}
-
-/// Follow-up prompt for a Connect-button press OneUptime cannot execute automatically.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceConnectRequestAgain {
-    pub kind: WorkspaceConnectRequestAgainKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-
-/// Message reference for pending note-save presses (`WorkspacePendingMessage`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspacePendingMessage {
-    pub channel_id: String,
-    pub message_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-}
-
-/// Action queued behind an in-chat Connect button (`WorkspacePendingAction`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspacePendingAction {
-    pub kind: WorkspacePendingActionKind,
-    pub event_type: String,
-    pub event_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<WorkspacePendingMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_note_approval: Option<String>,
-}
-
-/// Slack conversation location where the Connect button was pressed (`WorkspaceConnectRequestSlackPlace`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceConnectRequestSlackPlace {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub team_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread_ts: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub direct_message_channel_id: Option<String>,
-}
-
-/// Microsoft Teams conversation location where the Connect button was pressed (`WorkspaceConnectRequestTeamsPlace`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceConnectRequestTeamsPlace {
-    pub service_url: String,
-    pub conversation_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_teams_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_name: Option<String>,
-}
-
-/// Input for recording a new Connect-button press (`WorkspaceConnectRequest.create`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceConnectRequestData {
-    pub workspace_type: String,
-    pub project_id: String,
-    pub workspace_user_id: String,
-    pub purpose: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_action: Option<WorkspacePendingAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub again: Option<WorkspaceConnectRequestAgain>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<WorkspaceConnectRequestSlackPlace>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub teams: Option<WorkspaceConnectRequestTeamsPlace>,
-}
-
-/// Stored Connect-button press record (`WorkspaceConnectRequestRecord`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceConnectRequestRecord {
-    pub workspace_type: String,
-    pub project_id: String,
-    pub workspace_user_id: String,
-    pub purpose: String,
-    pub expires_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_action: Option<WorkspacePendingAction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub again: Option<WorkspaceConnectRequestAgain>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slack: Option<WorkspaceConnectRequestSlackPlace>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub teams: Option<WorkspaceConnectRequestTeamsPlace>,
-}
-
 /// Returns `true` iff `value` matches Node's `SLACK_ID_PATTERN` (`/^[A-Z0-9]{2,32}$/`).
 pub fn is_valid_slack_id(value: &str) -> bool {
     (2..=32).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-/// Cache key matching Node's `GlobalCache("workspace-connect-request", sha256(token))`.
-pub fn cache_key_for_connect_request(token: &str) -> String {
-    format!("{WORKSPACE_CONNECT_REQUEST_PREFIX}{}", sha256_hex(token))
-}
-
-/// Records an in-chat Connect button press (`WorkspaceConnectRequest.create`) and returns its
-/// 43-character opaque base64url token.
-pub async fn create_connect_request(
-    cache: &dyn CacheBackend,
-    now: DateTime<Utc>,
-    data: WorkspaceConnectRequestData,
-) -> Result<String, String> {
-    let token = generate_oauth_token();
-    let expires_at = now + chrono::Duration::seconds(WORKSPACE_CONNECT_REQUEST_TTL_SECS as i64);
-    let record = WorkspaceConnectRequestRecord {
-        workspace_type: data.workspace_type,
-        project_id: data.project_id,
-        workspace_user_id: data.workspace_user_id,
-        purpose: data.purpose,
-        expires_at: expires_at.to_rfc3339(),
-        pending_action: data.pending_action,
-        again: data.again,
-        slack: data.slack,
-        teams: data.teams,
-    };
-    let raw = serde_json::to_string(&record)
-        .map_err(|err| format!("Failed to serialize connect request: {err}"))?;
-    cache
-        .set(
-            &cache_key_for_connect_request(&token),
-            raw,
-            Duration::from_secs(WORKSPACE_CONNECT_REQUEST_TTL_SECS),
-        )
-        .await
-        .map_err(|err| format!("Failed to persist connect request: {err}"))?;
-    Ok(token)
-}
-
-fn parse_connect_request(
-    raw: &str,
-    now: DateTime<Utc>,
-    expected_workspace_type: &str,
-    expected_project_id: &str,
-) -> Option<WorkspaceConnectRequestRecord> {
-    let record: WorkspaceConnectRequestRecord = serde_json::from_str(raw).ok()?;
-    if record.workspace_type != expected_workspace_type
-        || !record.project_id.eq_ignore_ascii_case(expected_project_id)
-        || record.workspace_user_id.trim().is_empty()
-        || record.purpose.trim().is_empty()
-    {
-        return None;
-    }
-    let exp = DateTime::parse_from_rfc3339(&record.expires_at)
-        .ok()?
-        .with_timezone(&Utc);
-    if now >= exp {
-        return None;
-    }
-    Some(record)
-}
-
-/// Reads a `WorkspaceConnectRequest` without spending it (`WorkspaceConnectRequest.peek`),
-/// returning `None` if malformed, unknown, expired, or belonging to another workspace/project.
-pub async fn peek_connect_request(
-    cache: &dyn CacheBackend,
-    now: DateTime<Utc>,
-    raw_token: &str,
-    expected_workspace_type: &str,
-    expected_project_id: &str,
-) -> Option<WorkspaceConnectRequestRecord> {
-    let token = raw_token.trim();
-    if !is_well_formed_token(token) {
-        return None;
-    }
-    let raw = cache
-        .get(&cache_key_for_connect_request(token))
-        .await
-        .ok()??;
-    parse_connect_request(&raw, now, expected_workspace_type, expected_project_id)
-}
-
-/// Atomically consumes a `WorkspaceConnectRequest` (`WorkspaceConnectRequest.take`, single-use
-/// `GETDEL`), returning `None` if malformed, unknown, expired, already spent, or wrong project.
-pub async fn take_connect_request(
-    cache: &dyn AtomicCacheBackend,
-    now: DateTime<Utc>,
-    raw_token: &str,
-    expected_workspace_type: &str,
-    expected_project_id: &str,
-) -> Option<WorkspaceConnectRequestRecord> {
-    let token = raw_token.trim();
-    if !is_well_formed_token(token) {
-        return None;
-    }
-    let raw = cache
-        .take(&cache_key_for_connect_request(token))
-        .await
-        .ok()??;
-    parse_connect_request(&raw, now, expected_workspace_type, expected_project_id)
 }
 
 fn again_outcome(again: Option<&WorkspaceConnectRequestAgain>) -> ConnectRequestOutcome {
@@ -504,199 +285,24 @@ fn again_outcome(again: Option<&WorkspaceConnectRequestAgain>) -> ConnectRequest
     }
 }
 
-struct PendingStateMove {
-    kind: ChatRecordKind,
-    record_table: &'static str,
-    current_state_col: &'static str,
-    state_table: &'static str,
-    target_flag_col: &'static str,
-    timeline_table: &'static str,
-    timeline_state_col: &'static str,
-    noun: &'static str,
-    missing_state: &'static str,
-}
-
-fn pending_state_move(
-    event_type: &str,
-    kind: WorkspacePendingActionKind,
-) -> Option<PendingStateMove> {
-    match (event_type, kind) {
-        ("Incident", WorkspacePendingActionKind::Acknowledge) => Some(PendingStateMove {
-            kind: ChatRecordKind::Incident,
-            record_table: "Incident",
-            current_state_col: "currentIncidentStateId",
-            state_table: "IncidentState",
-            target_flag_col: "isAcknowledgedState",
-            timeline_table: "IncidentStateTimeline",
-            timeline_state_col: "incidentStateId",
-            noun: "Incident",
-            missing_state: "No acknowledged incident state is configured in this project.",
-        }),
-        ("Incident", WorkspacePendingActionKind::Resolve) => Some(PendingStateMove {
-            kind: ChatRecordKind::Incident,
-            record_table: "Incident",
-            current_state_col: "currentIncidentStateId",
-            state_table: "IncidentState",
-            target_flag_col: "isResolvedState",
-            timeline_table: "IncidentStateTimeline",
-            timeline_state_col: "incidentStateId",
-            noun: "Incident",
-            missing_state: "No resolved incident state is configured in this project.",
-        }),
-        ("Alert", WorkspacePendingActionKind::Acknowledge) => Some(PendingStateMove {
-            kind: ChatRecordKind::Alert,
-            record_table: "Alert",
-            current_state_col: "currentAlertStateId",
-            state_table: "AlertState",
-            target_flag_col: "isAcknowledgedState",
-            timeline_table: "AlertStateTimeline",
-            timeline_state_col: "alertStateId",
-            noun: "Alert",
-            missing_state: "No acknowledged alert state is configured in this project.",
-        }),
-        ("Alert", WorkspacePendingActionKind::Resolve) => Some(PendingStateMove {
-            kind: ChatRecordKind::Alert,
-            record_table: "Alert",
-            current_state_col: "currentAlertStateId",
-            state_table: "AlertState",
-            target_flag_col: "isResolvedState",
-            timeline_table: "AlertStateTimeline",
-            timeline_state_col: "alertStateId",
-            noun: "Alert",
-            missing_state: "No resolved alert state is configured in this project.",
-        }),
-        ("IncidentEpisode", WorkspacePendingActionKind::Acknowledge) => Some(PendingStateMove {
-            kind: ChatRecordKind::IncidentEpisode,
-            record_table: "IncidentEpisode",
-            current_state_col: "currentIncidentStateId",
-            state_table: "IncidentState",
-            target_flag_col: "isAcknowledgedState",
-            timeline_table: "IncidentEpisodeStateTimeline",
-            timeline_state_col: "incidentStateId",
-            noun: "Incident episode",
-            missing_state: "No acknowledged incident state is configured in this project.",
-        }),
-        ("IncidentEpisode", WorkspacePendingActionKind::Resolve) => Some(PendingStateMove {
-            kind: ChatRecordKind::IncidentEpisode,
-            record_table: "IncidentEpisode",
-            current_state_col: "currentIncidentStateId",
-            state_table: "IncidentState",
-            target_flag_col: "isResolvedState",
-            timeline_table: "IncidentEpisodeStateTimeline",
-            timeline_state_col: "incidentStateId",
-            noun: "Incident episode",
-            missing_state: "No resolved incident state is configured in this project.",
-        }),
-        ("AlertEpisode", WorkspacePendingActionKind::Acknowledge) => Some(PendingStateMove {
-            kind: ChatRecordKind::AlertEpisode,
-            record_table: "AlertEpisode",
-            current_state_col: "currentAlertStateId",
-            state_table: "AlertState",
-            target_flag_col: "isAcknowledgedState",
-            timeline_table: "AlertEpisodeStateTimeline",
-            timeline_state_col: "alertStateId",
-            noun: "Alert episode",
-            missing_state: "No acknowledged alert state is configured in this project.",
-        }),
-        ("AlertEpisode", WorkspacePendingActionKind::Resolve) => Some(PendingStateMove {
-            kind: ChatRecordKind::AlertEpisode,
-            record_table: "AlertEpisode",
-            current_state_col: "currentAlertStateId",
-            state_table: "AlertState",
-            target_flag_col: "isResolvedState",
-            timeline_table: "AlertEpisodeStateTimeline",
-            timeline_state_col: "alertStateId",
-            noun: "Alert episode",
-            missing_state: "No resolved alert state is configured in this project.",
-        }),
-        ("ScheduledMaintenance", WorkspacePendingActionKind::MarkAsOngoing) => {
-            Some(PendingStateMove {
-                kind: ChatRecordKind::ScheduledMaintenance,
-                record_table: "ScheduledMaintenance",
-                current_state_col: "currentScheduledMaintenanceStateId",
-                state_table: "ScheduledMaintenanceState",
-                target_flag_col: "isOngoingState",
-                timeline_table: "ScheduledMaintenanceStateTimeline",
-                timeline_state_col: "scheduledMaintenanceStateId",
-                noun: "Scheduled maintenance",
-                missing_state:
-                    "No ongoing scheduled maintenance state is configured in this project.",
-            })
-        }
-        ("ScheduledMaintenance", WorkspacePendingActionKind::MarkAsComplete) => {
-            Some(PendingStateMove {
-                kind: ChatRecordKind::ScheduledMaintenance,
-                record_table: "ScheduledMaintenance",
-                current_state_col: "currentScheduledMaintenanceStateId",
-                state_table: "ScheduledMaintenanceState",
-                target_flag_col: "isEndedState",
-                timeline_table: "ScheduledMaintenanceStateTimeline",
-                timeline_state_col: "scheduledMaintenanceStateId",
-                noun: "Scheduled maintenance",
-                missing_state:
-                    "No ended scheduled maintenance state is configured in this project.",
-            })
-        }
-        _ => None,
-    }
-}
-
-/// Executes a spent `WorkspaceConnectRequest` as the newly linked project member (`user_id`),
-/// matching `WorkspaceConnectCompletion.complete`. Never fails the account link itself.
-pub(crate) async fn complete_connect_request(
+/// Does what somebody pressed before their account was connected, as the member it is connected
+/// to now, exactly as the button would have.
+async fn finish_press(
     state: &PlatformDomainState,
     pool: &PgPool,
-    project_id: Uuid,
-    user_id: Uuid,
+    (project_id, user_id): (Uuid, Uuid),
     request: &WorkspaceConnectRequestRecord,
-) -> (ConnectRequestOutcome, String) {
-    let workspace_label = if request.workspace_type == "MicrosoftTeams" {
-        "Microsoft Teams"
-    } else {
-        "Slack"
-    };
-    let Some(action) = request.pending_action.as_ref() else {
-        let outcome = again_outcome(request.again.as_ref());
-        let text = format!(
-            "Your {workspace_label} account is now connected to OneUptime. You can now {} in {workspace_label}.",
+    action: &WorkspacePendingAction,
+) -> Result<RecordMoved, ChatRefusal> {
+    let not_understood = || {
+        ChatRefusal::Said(format!(
+            "{ONEUPTIME_PRODUCT_NAME} could not {} just now. Please press the button again.",
             request.purpose
-        );
-        return (outcome, text);
+        ))
     };
-
-    let Some(mv) = pending_state_move(&action.event_type, action.kind) else {
-        return (
-            ConnectRequestOutcome::Answered,
-            format!(
-                "Your {workspace_label} account is now connected to OneUptime. Please retry your action in {workspace_label}."
-            ),
-        );
-    };
-    let Ok(record_id) = Uuid::parse_str(action.event_id.trim()) else {
-        return (
-            ConnectRequestOutcome::Answered,
-            format!(
-                "Your {workspace_label} account is now connected to OneUptime, but the original record ID was invalid."
-            ),
-        );
-    };
-
-    let props = match member_props(pool, state.auth_resolver.as_deref(), project_id, user_id).await
-    {
-        Ok(props) => props,
-        Err(ChatRefusal::Said(msg) | ChatRefusal::Unavailable(msg)) => {
-            return (
-                ConnectRequestOutcome::Answered,
-                format!("Your {workspace_label} account is now connected to OneUptime. {msg}"),
-            );
-        }
-        Err(ChatRefusal::NotConnected) => {
-            return (
-                ConnectRequestOutcome::Answered,
-                format!("Your {workspace_label} account is now connected to OneUptime."),
-            );
-        }
-    };
+    let workspace = WorkspaceType::from_value(&request.workspace_type);
+    let workspace = workspace.ok_or_else(not_understood)?;
+    let props = member_props(pool, state.auth_resolver.as_deref(), project_id, user_id).await?;
     let member = ChatMember {
         project_id,
         user_id,
@@ -706,127 +312,82 @@ pub(crate) async fn complete_connect_request(
         .hooked_service
         .clone()
         .unwrap_or_else(|| Arc::new(dashboard_pg_service(pool, state)));
-
-    if let Err(refusal) = read_as_member(
-        &service,
+    let in_slack = request.slack.as_ref();
+    let in_teams = request.teams.as_ref();
+    let pressed_at = PressedAt {
+        workspace,
+        channel_id: in_slack
+            .and_then(|at| at.channel_id.as_deref())
+            .or(in_teams.map(|at| at.conversation_id.as_str())),
+    };
+    if action.kind == WorkspacePendingActionKind::ApprovePublicNote {
+        let value = action.public_note_approval.as_deref().unwrap_or_default();
+        let value = read_public_note_approval_value(value, &state.config.token_signing_key)
+            .filter(|value| value.project_id == project_id)
+            .ok_or_else(|| ChatRefusal::Said(UNVERIFIED_PUBLIC_NOTE_APPROVAL_MESSAGE.to_owned()))?;
+        let presses = state.public_note_approvals.as_deref();
+        let presses =
+            presses.ok_or_else(|| ChatRefusal::Unavailable(TRY_AGAIN_MESSAGE.to_owned()))?;
+        let approve = PublicNotePress::Approve;
+        let (is_done, answer) =
+            match press_in_chat(pool, presses, &member, &value, approve, pressed_at).await? {
+                PublicNotePressed::Decided(answer) => (true, answer),
+                PublicNotePressed::Answer(answer) => (false, answer),
+                // Only Reject asks for a reason.
+                PublicNotePressed::AskForReason => return Err(not_understood()),
+            };
+        return Ok(RecordMoved {
+            is_done,
+            answer: ChatAnswer::of(answer),
+        });
+    }
+    let kind = ChatRecordKind::of_table(&action.event_type);
+    let mv = kind.and_then(|kind| RecordMove::new(kind, action.kind));
+    let mv = mv.ok_or_else(not_understood)?;
+    let record_id = Uuid::try_parse(action.event_id.trim()).map_err(|_| not_understood())?;
+    let base_url = platform_origin(state);
+    let moves = RecordMoves {
         pool,
-        &member,
-        mv.kind,
-        record_id,
-        &[mv.current_state_col],
-        &request.purpose,
-    )
-    .await
-    {
-        let msg = match refusal {
-            ChatRefusal::Said(m) | ChatRefusal::Unavailable(m) => m,
-            ChatRefusal::NotConnected => "Your account is not connected.".to_owned(),
-        };
-        return (
-            ConnectRequestOutcome::Answered,
-            format!("Your {workspace_label} account is now connected to OneUptime. {msg}"),
-        );
-    }
-
-    let target_sql = format!(
-        r#"SELECT "_id", "name", COALESCE("order", 0) FROM "{}"
-           WHERE "projectId" = $1 AND "{}" = true AND "deletedAt" IS NULL
-           ORDER BY "order" ASC LIMIT 1"#,
-        mv.state_table, mv.target_flag_col
-    );
-    let target_state: Option<(Uuid, Option<String>, i32)> = match sqlx::query_as(
-        sqlx::AssertSqlSafe(target_sql.as_str()),
-    )
-    .bind(project_id)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(row) => row,
-        Err(err) => {
-            tracing::warn!(error = %err, "Failed loading target state for connect request completion");
-            return (
-                    ConnectRequestOutcome::Answered,
-                    format!(
-                        "Your {workspace_label} account is now connected to OneUptime. Could not {} right now. Please press the button again.",
-                        request.purpose
-                    ),
-                );
-        }
+        service: &service,
+        answers: &state.on_call_answers,
+        base_url: Some(&base_url),
     };
-    let Some((target_state_id, target_state_name, target_order)) = target_state else {
-        return (
-            ConnectRequestOutcome::Answered,
-            format!(
-                "Your {workspace_label} account is now connected to OneUptime. {}",
-                mv.missing_state
-            ),
-        );
+    moves.run(&member, &mv, record_id, Some(pressed_at)).await
+}
+
+/// Finishes what somebody pressed before they connected their account, as the project member
+/// (`user_id`) it is connected to now, and says what they are told where they pressed
+/// (`WorkspaceConnectCompletion.complete`). Never fails the account link itself.
+pub(crate) async fn complete_connect_request(
+    state: &PlatformDomainState,
+    pool: &PgPool,
+    project_id: Uuid,
+    user_id: Uuid,
+    request: &WorkspaceConnectRequestRecord,
+) -> (ConnectRequestOutcome, ChatAnswer) {
+    let workspace =
+        WorkspaceType::from_value(&request.workspace_type).unwrap_or(WorkspaceType::Slack);
+    let Some(action) = request.pending_action.as_ref() else {
+        let again = request.again.as_ref();
+        let answer = connected(workspace, ONEUPTIME_PRODUCT_NAME, None, again);
+        return (again_outcome(again), answer);
     };
-
-    // Check current standing: if record is already at or past target state order, answer without duplicating.
-    let current_order_sql = format!(
-        r#"SELECT COALESCE(s."order", 0)
-           FROM "{}" r
-           JOIN "{}" s ON s."_id" = r."{}" AND s."deletedAt" IS NULL
-           WHERE r."_id" = $1 AND r."projectId" = $2 AND r."deletedAt" IS NULL"#,
-        mv.record_table, mv.state_table, mv.current_state_col
-    );
-    if let Ok(Some(cur_order)) =
-        sqlx::query_scalar::<_, i32>(sqlx::AssertSqlSafe(current_order_sql.as_str()))
-            .bind(record_id)
-            .bind(project_id)
-            .fetch_optional(pool)
-            .await
-    {
-        if cur_order >= target_order {
-            let label = target_state_name.as_deref().unwrap_or("updated");
-            return (
-                ConnectRequestOutcome::Answered,
-                format!(
-                    "Your {workspace_label} account is now connected to OneUptime. {} is already {}.",
-                    mv.noun, label
-                ),
-            );
-        }
-    }
-
-    let mut data = Map::new();
-    data.insert(mv.kind.key().to_owned(), json!(record_id.to_string()));
-    data.insert(
-        mv.timeline_state_col.to_owned(),
-        json!(target_state_id.to_string()),
-    );
-    match create_as_member(
-        &service,
-        &member,
-        mv.timeline_table,
-        data,
-        Map::new(),
-        &request.purpose,
-    )
-    .await
-    {
-        Ok(_) => {
-            let label = target_state_name.as_deref().unwrap_or("updated");
-            (
-                ConnectRequestOutcome::Done,
-                format!(
-                    "Your {workspace_label} account is now connected to OneUptime. {} marked as {}.",
-                    mv.noun, label
-                ),
-            )
-        }
+    let finished = finish_press(state, pool, (project_id, user_id), request, action).await;
+    // The settings page says "done" only of what was: one somebody got to first, or a refusal,
+    // is answered in the chat, which says why.
+    let (outcome, answer) = match finished {
+        Ok(moved) if moved.is_done => (ConnectRequestOutcome::Done, moved.answer),
+        Ok(moved) => (ConnectRequestOutcome::Answered, moved.answer),
         Err(refusal) => {
-            let msg = match refusal {
-                ChatRefusal::Said(m) | ChatRefusal::Unavailable(m) => m,
+            let why = match refusal {
+                ChatRefusal::Said(why) | ChatRefusal::Unavailable(why) => why,
                 ChatRefusal::NotConnected => "Your account is not connected.".to_owned(),
             };
-            (
-                ConnectRequestOutcome::Answered,
-                format!("Your {workspace_label} account is now connected to OneUptime. {msg}"),
-            )
+            (ConnectRequestOutcome::Answered, ChatAnswer::plain(&why))
         }
-    }
+    };
+    let answer = connected(workspace, ONEUPTIME_PRODUCT_NAME, Some(&answer), None);
+    (outcome, answer)
 }
 
 /// Provider-originated notice (`ConnectProviderNotice`).
@@ -886,21 +447,6 @@ pub struct CreatedOAuthState {
     pub oidc_nonce: Option<String>,
     /// `Set-Cookie` header value binding the starting browser.
     pub set_cookie: String,
-}
-
-/// Generates a 32-byte cryptographically random base64url (43-char) token.
-pub fn generate_oauth_token() -> String {
-    let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-/// Checks `/^[A-Za-z0-9_-]{43}$/` matching `WorkspaceOAuthState.isWellFormedToken`.
-pub fn is_well_formed_token(value: &str) -> bool {
-    value.len() == 43
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// SHA-256 lowercase hex digest of a token.
@@ -1381,7 +927,7 @@ pub async fn handle_mattermost_auth_user(
         // member of a non-blocked project (`WorkspaceOAuthCallbackAccess.assertStartedByIsMember`).
         if let Err(refusal) = started_by_is_member(state, &record).await {
             tracing::info!(
-                code = refusal.code.as_str(),
+                error_code = refusal.code.as_str(),
                 reason = %refusal.reason,
                 "Refused Mattermost callback membership check"
             );
@@ -1434,7 +980,7 @@ pub async fn handle_mattermost_auth_user(
 
         // Persist or refresh the user's sign-in-created Mattermost link (`createdByUserId IS NULL`),
         // never overwriting API-created rows (`onlyLinksMadeBySignIn`).
-        let misc_data = serde_json::json!({
+        let misc_data = json!({
             "userId": mattermost_user_id,
             "username": mattermost_username,
         });
@@ -1497,11 +1043,15 @@ pub async fn handle_mattermost_auth_user(
 
 #[cfg(test)]
 mod tests {
+    use ou_notifications::public_note_approval::{
+        encode_public_note_approval_value, public_note_text_digest, PublicNoteApprovalValue,
+        PublicNoteKind,
+    };
+
     use super::*;
-    use ou_cache::LocalCacheBackend;
 
     #[test]
-    fn provider_error_outcome_and_pending_state_move_mappings() {
+    fn provider_error_and_outcome_mappings() {
         for (provider, slug, is_video) in [
             (ConnectProvider::Slack, "slack", false),
             (ConnectProvider::MicrosoftTeams, "microsoft-teams", false),
@@ -1610,91 +1160,12 @@ mod tests {
             })),
             ConnectRequestOutcome::PressAgain
         );
-
-        for (event_type, kind, expected_table) in [
-            (
-                "Incident",
-                WorkspacePendingActionKind::Acknowledge,
-                "Incident",
-            ),
-            ("Incident", WorkspacePendingActionKind::Resolve, "Incident"),
-            ("Alert", WorkspacePendingActionKind::Acknowledge, "Alert"),
-            ("Alert", WorkspacePendingActionKind::Resolve, "Alert"),
-            (
-                "IncidentEpisode",
-                WorkspacePendingActionKind::Acknowledge,
-                "IncidentEpisode",
-            ),
-            (
-                "IncidentEpisode",
-                WorkspacePendingActionKind::Resolve,
-                "IncidentEpisode",
-            ),
-            (
-                "AlertEpisode",
-                WorkspacePendingActionKind::Acknowledge,
-                "AlertEpisode",
-            ),
-            (
-                "AlertEpisode",
-                WorkspacePendingActionKind::Resolve,
-                "AlertEpisode",
-            ),
-            (
-                "ScheduledMaintenance",
-                WorkspacePendingActionKind::MarkAsOngoing,
-                "ScheduledMaintenance",
-            ),
-            (
-                "ScheduledMaintenance",
-                WorkspacePendingActionKind::MarkAsComplete,
-                "ScheduledMaintenance",
-            ),
-        ] {
-            let mv = pending_state_move(event_type, kind);
-            assert_eq!(mv.map(|m| m.record_table), Some(expected_table));
-        }
-        assert!(
-            pending_state_move("Incident", WorkspacePendingActionKind::SavePrivateNote).is_none()
-        );
-        assert!(pending_state_move("Unknown", WorkspacePendingActionKind::Acknowledge).is_none());
     }
 
     #[tokio::test]
-    async fn connect_request_and_mattermost_callback_edge_paths(
+    async fn a_mattermost_callback_goes_back_to_the_page_with_what_came_of_it(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let cache = LocalCacheBackend::new(64);
-        let now = Utc::now();
-
-        // Malformed token fails fast on peek and take.
-        assert!(peek_connect_request(&cache, now, "short", "Slack", "p1")
-            .await
-            .is_none());
-        assert!(take_connect_request(&cache, now, "short", "Slack", "p1")
-            .await
-            .is_none());
-
-        // Stored record with unparseable expires_at returns None.
-        let bad_tok = generate_oauth_token();
-        cache
-            .set(
-                &cache_key_for_connect_request(&bad_tok),
-                json!({
-                    "workspaceType": "Slack",
-                    "projectId": "p1",
-                    "workspaceUserId": "U1",
-                    "purpose": "act",
-                    "expiresAt": "not-rfc3339",
-                })
-                .to_string(),
-                Duration::from_secs(60),
-            )
-            .await?;
-        assert!(peek_connect_request(&cache, now, &bad_tok, "Slack", "p1")
-            .await
-            .is_none());
-
-        // Mattermost callback without PG store: provider error, invalid mm id, empty team, valid redirect.
+        // Refused there, an account that is none, no team, and connected.
         let state = PlatformDomainState::in_memory();
         let valid_mm = "abcdefghijklmnopqrstuvwxyz";
         for (payload_val, extra_q, expected_sub) in [
@@ -1758,6 +1229,9 @@ mod tests {
         }
         Ok(())
     }
+
+    /// A press in Notification Logs: what it says, the chat, its channel, who pressed and on what.
+    type LoggedPress = (String, String, Option<String>, Option<Uuid>, Option<Uuid>);
 
     #[tokio::test]
     async fn complete_connect_request_handles_no_action_invalid_id_already_resolved_and_missing_state(
@@ -1853,12 +1327,18 @@ mod tests {
             expires_at: (Utc::now() + chrono::Duration::minutes(10)).to_rfc3339(),
             pending_action,
             again,
-            slack: None,
+            slack: Some(WorkspaceConnectRequestSlackPlace {
+                team_id: None,
+                channel_id: Some("C1".to_string()),
+                thread_ts: None,
+                response_url: None,
+                direct_message_channel_id: None,
+            }),
             teams: None,
         };
 
         // 1. No pending action with again=Question -> AskAgain.
-        let (o1, _) = complete_connect_request(
+        let (o1, told1) = complete_connect_request(
             &state,
             &pool,
             project_id,
@@ -1873,6 +1353,10 @@ mod tests {
         )
         .await;
         assert_eq!(o1, ConnectRequestOutcome::AskAgain);
+        assert_eq!(
+            told1.text,
+            "Your Slack account is connected to OneUptime. Now ask your question again."
+        );
 
         // 2. Unsupported action kind -> Answered.
         let (o2, _) = complete_connect_request(
@@ -1913,7 +1397,10 @@ mod tests {
         )
         .await;
         assert_eq!(o3, ConnectRequestOutcome::Answered);
-        assert!(msg3.contains("invalid"));
+        assert_eq!(
+            msg3.text,
+            "Your Slack account is connected to OneUptime. OneUptime could not resolve this incident just now. Please press the button again."
+        );
 
         // 4. Non-member user -> Answered with refusal.
         let (o4, _) = complete_connect_request(
@@ -1935,7 +1422,7 @@ mod tests {
         .await;
         assert_eq!(o4, ConnectRequestOutcome::Answered);
 
-        // 5. Missing target state (no isAcknowledgedState configured) -> Answered with missing_state message.
+        // 5. The project has no acknowledged state -> Answered with what it needs.
         let (o5, msg5) = complete_connect_request(
             &state,
             &pool,
@@ -1954,9 +1441,12 @@ mod tests {
         )
         .await;
         assert_eq!(o5, ConnectRequestOutcome::Answered);
-        assert!(msg5.contains("No acknowledged incident state"));
+        assert_eq!(
+            msg5.text,
+            "Your Slack account is connected to OneUptime. Could not acknowledge this incident: this project has no acknowledged state for it. Add one in the project's settings, then try again."
+        );
 
-        // 6. Incident already resolved -> Answered ("is already Resolved").
+        // 6. Somebody resolved it before -> Answered with that.
         let (o6, msg6) = complete_connect_request(
             &state,
             &pool,
@@ -1975,7 +1465,10 @@ mod tests {
         )
         .await;
         assert_eq!(o6, ConnectRequestOutcome::Answered);
-        assert!(msg6.contains("already Resolved"), "{msg6}");
+        assert_eq!(
+            msg6.text,
+            "Your Slack account is connected to OneUptime. Incident #1 is already resolved"
+        );
 
         // 7. Nonexistent incident -> read_as_member refusal -> Answered.
         let (o7, _) = complete_connect_request(
@@ -2027,8 +1520,97 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(o8, ConnectRequestOutcome::Done, "{msg8}");
-        assert!(msg8.contains("marked as Resolved"), "{msg8}");
+        assert_eq!(o8, ConnectRequestOutcome::Done, "{msg8:?}");
+        assert_eq!(
+            msg8.text,
+            "Your Slack account is connected to OneUptime. You resolved Incident #2"
+        );
+        // Notification Logs say who pressed it, and nothing of what was not done (#17478).
+        let pressed: Vec<LoggedPress> = sqlx::query_as(
+            r#"SELECT "message", "workspaceType", "channelId", "userId", "incidentId"
+                   FROM "WorkspaceNotificationLog" WHERE "actionType" = 'ButtonPressed'"#,
+        )
+        .fetch_all(&pool)
+        .await?;
+        let expected = (
+            "User pressed button: resolve_incident".to_string(),
+            "Slack".to_string(),
+            Some("C1".to_string()),
+            Some(user_id),
+            Some(open_inc),
+        );
+        assert_eq!(pressed, [expected]);
+
+        // A public note is approved for its approver as soon as they are connected.
+        let (step_id, note_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let (submitted_at, note) = ("2026-12-23T02:00:00.000Z", "Checkout works again.");
+        sqlx::query(
+            r#"INSERT INTO "PublicNoteApprovalStep" ("_id", "version", "projectId", "eventType", "name", "order")
+               VALUES ($1, 1, $2, 'Incident', 'Comms', 1)"#,
+        )
+        .bind(step_id)
+        .bind(project_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            r#"INSERT INTO "PublicNoteApprovalStepUser" ("publicNoteApprovalStepId", "userId") VALUES ($1, $2)"#,
+        )
+        .bind(step_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            r#"INSERT INTO "IncidentPublicNote" ("_id", "version", "projectId", "incidentId", "note", "postedAt", "isPublished", "approvalStatus", "approval")
+               VALUES ($1, 1, $2, $3, $4, NOW(), FALSE, 'WaitingForApproval', $5)"#,
+        )
+        .bind(note_id)
+        .bind(project_id)
+        .bind(open_inc)
+        .bind(note)
+        .bind(json!({
+            "submittedAt": submitted_at, "submittedByUserId": non_member,
+            "isEdit": false, "approvals": [],
+        }))
+        .execute(&pool)
+        .await?;
+        let signed = encode_public_note_approval_value(
+            &PublicNoteApprovalValue {
+                kind: PublicNoteKind::Incident,
+                project_id,
+                record_id: open_inc,
+                note_id,
+                submitted_at: submitted_at.to_string(),
+                step_id: step_id.to_string(),
+                is_final: true,
+                is_edit: false,
+                text_digest: public_note_text_digest(note),
+            },
+            &state.config.token_signing_key,
+        );
+        for (value, expected) in [
+            // One this installation did not sign approves nothing.
+            (format!("{signed}x"), ConnectRequestOutcome::Answered),
+            (signed, ConnectRequestOutcome::Done),
+        ] {
+            let approve = WorkspacePendingAction {
+                kind: WorkspacePendingActionKind::ApprovePublicNote,
+                event_type: "Incident".to_string(),
+                event_id: open_inc.to_string(),
+                message: None,
+                public_note_approval: Some(value),
+            };
+            let request = mk_req(Some(approve), None);
+            let (outcome, told) =
+                complete_connect_request(&state, &pool, project_id, user_id, &request).await;
+            assert_eq!(outcome, expected, "{told:?}");
+            let is_published: bool = sqlx::query_scalar(
+                r#"SELECT "isPublished" FROM "IncidentPublicNote" WHERE "_id" = $1"#,
+            )
+            .bind(note_id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(is_published, expected == ConnectRequestOutcome::Done);
+        }
 
         // 9. Mattermost callback WITH live PG: missing state, invalid project/user UUIDs,
         // non-member refusal, invalid mm user id, project not connected, and valid connected save.

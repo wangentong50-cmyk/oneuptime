@@ -2,7 +2,7 @@
 //! - `toolbox/pg_tools.rs` & `toolbox/pg_viewer_reads.rs` (all PG read tools unscoped & viewer-scoped)
 //! - `toolbox/executor.rs` (every read/write/run-only dispatch arm, `ProjectScopedToolExecutor`,
 //!   timeout, read-only guard, `ChSelectQuery` scoping & company AI chat privacy)
-//! - `toolbox/action_tools.rs`, `data_security_writes.rs`, `data_obs_and_rules.rs`,
+//! - `toolbox/action_tools.rs`, `data_obs_and_rules.rs`,
 //!   `rollback_and_code_writes.rs`, `clickhouse_tools.rs`, `clickhouse_analytics.rs`, `backends.rs`
 //! - `resource_telemetry.rs` (all 16 `RESOURCE_KINDS`, viewer-scoped lookups, grouped trend
 //!   truncation, `DatabaseServerEndpoint`, cloud environments, and every validation refusal)
@@ -24,12 +24,14 @@ use ou_ai::toolbox::{
 };
 use ou_db_ch::{compute_entity_key, key_for_host};
 use ou_db_pg::{
-    InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor, UserPermission,
+    InteractionProps, PgHookRegistry, PgService, PgServiceConfig, SqlxPgExecutor, UserPermission,
     UserTenantAccessPermission,
 };
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::record_defaults::{self, told};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -204,6 +206,7 @@ fn base_ch_row(project: Uuid, entity: Uuid, extra: Value) -> Value {
 #[tokio::test]
 async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
     let (_pg, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    crate::shared_reads::install();
     let (ch_db, ch) = ou_testkit::or_skip!(
         ou_db_ch::testing::fresh_clickhouse_tables(&[
             "LogItemV3",
@@ -555,41 +558,39 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
     let unscoped =
         PgClickHouseToolExecutor::new(pool.clone(), Some(Arc::clone(&ch_client)), shared_caller);
 
-    // Private incident & alert timelines refused for shared report on a different subject!
-    assert!(unscoped
-        .execute_observability_tool(
-            &pstr,
-            "get_incident_timeline",
-            &args(json!({ "incidentId": inc_priv.to_string() })),
-        )
-        .await
-        .is_err());
-    assert!(unscoped
-        .execute_observability_tool(
-            &pstr,
-            "get_alert_timeline",
-            &args(json!({ "alertId": alert_priv.to_string() })),
-        )
-        .await
-        .is_err());
-    assert!(unscoped
-        .execute_observability_tool(&pstr, "get_incident_timeline", &args(json!({})))
-        .await
-        .is_err());
-    assert!(unscoped
-        .execute_observability_tool(&pstr, "get_alert_timeline", &args(json!({})))
-        .await
-        .is_err());
+    // A report on another incident is told of no private one.
+    for (tool, id_key, id, told) in [
+        ("get_incident_timeline", "incidentId", inc_priv, "Incident"),
+        ("get_alert_timeline", "alertId", alert_priv, "Alert"),
+    ] {
+        let hidden = unscoped
+            .execute_observability_tool(&pstr, tool, &args(json!({ id_key: id.to_string() })))
+            .await?;
+        assert_eq!(
+            hidden.text,
+            format!("{told} {id} was not found in this project.")
+        );
+        let unnamed = unscoped
+            .execute_observability_tool(&pstr, tool, &args(json!({})))
+            .await?;
+        assert!(
+            unnamed
+                .text
+                .starts_with(&format!("Error: {id_key} is required.")),
+            "{}",
+            unnamed.text
+        );
+    }
 
     let pg_read_calls: Vec<(&str, Value)> = vec![
         ("lookup_context", json!({ "type": "services" })),
         (
             "query_incidents",
-            json!({ "searchText": "Checkout", "state": "Investigating" }),
+            json!({ "state": "active", "createdWithinHours": 24 }),
         ),
         (
             "search_incidents",
-            json!({ "incidentId": inc_pub.to_string() }),
+            json!({ "searchText": "checkout is failing" }),
         ),
         (
             "get_incident_timeline",
@@ -597,9 +598,9 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
         ),
         (
             "query_alerts",
-            json!({ "searchText": "Latency", "state": "Triggered" }),
+            json!({ "state": "active", "createdWithinHours": 24 }),
         ),
-        ("search_alerts", json!({ "alertId": alert_pub.to_string() })),
+        ("search_alerts", json!({ "searchText": "latency spike" })),
         (
             "get_alert_timeline",
             json!({ "alertId": alert_pub.to_string() }),
@@ -623,7 +624,7 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
         ),
         (
             "get_ai_investigation",
-            json!({ "investigationId": Uuid::new_v4().to_string() }),
+            json!({ "alertId": alert_pub.to_string() }),
         ),
         ("query_rum_applications", json!({})),
         ("query_cloud_accounts", json!({})),
@@ -646,15 +647,11 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
         ("query_data_stores", json!({})),
         ("query_data_security_issues", json!({})),
         ("query_data_store_access", json!({})),
-        ("query_data_security_proposals", json!({})),
         ("list_code_repositories", json!({})),
         ("find_workflow_components", json!({ "query": "webhook" })),
         ("check_workflow_draft", json!({ "nodes": [], "edges": [] })),
         ("recent_changes", json!({ "timeRangeMinutes": 60 })),
-        (
-            "search_logs",
-            json!({ "searchText": "deadlock", "timeRangeMinutes": 60 }),
-        ),
+        ("search_logs", json!({ "bodySearchText": "deadlock" })),
     ];
 
     for (tool, a) in &pg_read_calls {
@@ -682,8 +679,15 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
         }
         if *tool == "top_exceptions" {
             assert!(
-                out.text.contains("\"occurrenceCount\":42"),
+                out.text.contains(" | occurrences=42 | "),
                 "expected decoded occuranceCount: {}",
+                out.text
+            );
+        }
+        if *tool == "search_logs" {
+            assert!(
+                out.text.contains("database deadlock on checkout"),
+                "{}",
                 out.text
             );
         }
@@ -873,6 +877,13 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
         .await?;
     assert_eq!(hidden_timeline.row_count, Some(0));
     assert!(hidden_timeline.text.contains("was not found"));
+    let hidden_logs = empty_viewer
+        .execute_observability_tool(&pstr, "search_logs", &args(json!({})))
+        .await?;
+    assert!(
+        !hidden_logs.success && !hidden_logs.text.contains("deadlock"),
+        "{hidden_logs:?}"
+    );
 
     // 3. ProjectScopedToolExecutor + timeout + telemetry_scopes error path
     let scoped_exec = ProjectScopedToolExecutor::new(pool.clone(), Some(Arc::clone(&ch_client)));
@@ -902,8 +913,9 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
         caller(project_id, None, false),
     )
     .with_timeout(Duration::from_millis(15));
+    let indicators = args(json!({ "values": ["198.51.100.1"] }));
     let timeout_err = timeout_exec
-        .execute_observability_tool(&pstr, "search_logs", &args(json!({})))
+        .execute_observability_tool(&pstr, "lookup_threat_intel", &indicators)
         .await
         .err()
         .ok_or("expected timeout")?;
@@ -918,7 +930,7 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
     )
     .with_telemetry_scopes(empty_scopes);
     assert!(denied_scope_exec
-        .execute_observability_tool(&pstr, "search_logs", &args(json!({})))
+        .execute_observability_tool(&pstr, "lookup_threat_intel", &indicators)
         .await
         .is_err());
 
@@ -932,6 +944,7 @@ async fn toolbox_read_and_viewer_scoped_matrix_live_pg_ch() -> TestResult {
 #[tokio::test]
 async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResult {
     let (_pg, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    crate::shared_reads::install();
     let (ch_db, ch) = ou_testkit::or_skip!(
         ou_db_ch::testing::fresh_clickhouse_tables(&[
             "LogItemV3",
@@ -958,9 +971,14 @@ async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResu
     let (project_id, user_id) = seed_project_and_user(&pool, "writes").await?;
     let pstr = project_id.to_string();
 
+    let mut hooks = PgHookRegistry::new();
+    record_defaults::register(&mut hooks, &pool)?;
     let pg_service = Arc::new(PgService::new(
         Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
-        PgServiceConfig::default(),
+        PgServiceConfig {
+            hooks,
+            ..PgServiceConfig::default()
+        },
     ));
     let owner = owner_props(project_id, user_id);
 
@@ -1113,7 +1131,7 @@ async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResu
     for (ch_tool, tool_args) in [
         ("search_logs", json!({})),
         ("log_histogram", json!({})),
-        ("query_metrics", json!({})),
+        ("query_metrics", json!({ "metricName": "cpu" })),
         ("baseline_anomaly", json!({ "metricName": "cpu" })),
         ("query_traces", json!({})),
         ("get_trace", json!({ "traceId": "abc" })),
@@ -1207,295 +1225,232 @@ async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResu
     .with_record_writer(Arc::clone(&pg_service), owner.clone())
     .with_code_writer(Arc::new(StubCodeWriter));
 
-    // Invalid initialState & unknown severityName refusals
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "create_incident",
-            &args(json!({ "title": "Bad", "initialState": "bogus" })),
-        )
-        .await
-        .is_err());
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "create_incident",
-            &args(json!({ "title": "Bad", "severityName": "NO_SUCH_SEV" })),
-        )
-        .await
-        .is_err());
+    let run = async |tool: &str, args: Value| told(&exec, project_id, tool, args).await;
 
-    let inc_out = exec
-        .execute_observability_tool(
-            &pstr,
-            "create_incident",
-            &args(json!({ "title": "Payments Down", "description": "502", "severityName": "SEV1", "initialState": "created" })),
-        )
-        .await?;
-    let inc_id = serde_json::from_str::<Value>(&inc_out.text)?["incidentId"]
-        .as_str()
-        .ok_or("incidentId")?
-        .to_string();
-    let _ = exec
-        .execute_observability_tool(
-            &pstr,
-            "create_incident",
-            &args(json!({ "title": "Pre-ack", "initialState": "acknowledged" })),
-        )
-        .await?;
-    let _ = exec
-        .execute_observability_tool(
-            &pstr,
-            "create_incident",
-            &args(json!({ "title": "Pre-res", "initialState": "resolved" })),
-        )
-        .await?;
-
-    // Transition incident ack & resolve (updates parent Incident row when no hooks registered)
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "acknowledge_incident",
-            &args(json!({ "incidentId": inc_id }))
-        )
-        .await?
-        .success
+    // A start that is neither of the two is refused. A severity the project does not have is no
+    // reason to declare nothing: the first is taken, and the model is told which.
+    let refused = run(
+        "create_incident",
+        json!({ "title": "Bad", "initialState": "bogus" }),
+    )
+    .await;
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("initialState must be \"acknowledged\" or \"resolved\". Leave it out for a new incident that pages its on-call policies.")
     );
+    let took_the_first = run(
+        "create_incident",
+        json!({ "title": "Odd severity", "severityName": "NO_SUCH_SEV" }),
+    )
+    .await?;
     assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "resolve_incident",
-            &args(json!({ "incidentId": inc_id }))
-        )
-        .await?
-        .success
+        took_the_first.contains("(\"Odd severity\", severity SEV1)"),
+        "{took_the_first}"
     );
+    for (title, asked) in [
+        (
+            "Payments Down",
+            json!({ "description": "502", "severityName": "SEV1" }),
+        ),
+        ("Pre-ack", json!({ "initialState": "acknowledged" })),
+        ("Pre-res", json!({ "initialState": "resolved" })),
+    ] {
+        let mut asked = args(asked);
+        asked.insert("title".to_string(), json!(title));
+        run("create_incident", Value::Object(asked)).await?;
+    }
+    let starts: Vec<(String, String)> = sqlx::query_as(
+        r#"SELECT i.title, s.name FROM "Incident" i
+             JOIN "IncidentState" s ON s."_id" = i."currentIncidentStateId" ORDER BY i.title"#,
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        starts,
+        [
+            ("Odd severity", "Created"),
+            ("Payments Down", "Created"),
+            ("Pre-ack", "Acknowledged"),
+            ("Pre-res", "Resolved"),
+        ]
+        .map(|(title, state)| (title.to_string(), state.to_string()))
+    );
+    let inc_id: Uuid =
+        sqlx::query_scalar(r#"SELECT "_id" FROM "Incident" WHERE title = 'Payments Down'"#)
+            .fetch_one(&pool)
+            .await?;
 
-    // Notes (internal + public + private-incident public-note refusal) + severity change
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
+    for (tool, asked) in [
+        ("acknowledge_incident", json!({ "incidentId": inc_id })),
+        ("resolve_incident", json!({ "incidentId": inc_id })),
+        (
             "create_incident_note",
-            &args(json!({ "incidentId": inc_id, "note": "Investigating root cause" })),
-        )
-        .await?
-        .success
-    );
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
+            json!({ "incidentId": inc_id, "note": "Investigating root cause" }),
+        ),
+        (
             "post_incident_status_update",
-            &args(json!({ "incidentId": inc_id, "note": "Mitigated", "notifySubscribers": false })),
-        )
-        .await?
-        .success
-    );
-    sqlx::query(r#"UPDATE "Incident" SET "isPrivate" = TRUE WHERE "_id" = $1"#)
-        .bind(Uuid::parse_str(&inc_id)?)
-        .execute(&pool)
-        .await?;
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "post_incident_status_update",
-            &args(json!({ "incidentId": inc_id, "note": "Should refuse" })),
-        )
-        .await
-        .is_err());
-    sqlx::query(r#"UPDATE "Incident" SET "isPrivate" = FALSE WHERE "_id" = $1"#)
-        .bind(Uuid::parse_str(&inc_id)?)
-        .execute(&pool)
-        .await?;
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
+            json!({ "incidentId": inc_id, "note": "Mitigated", "notifySubscribers": false }),
+        ),
+        (
             "change_incident_severity",
-            &args(json!({ "incidentId": inc_id, "severityName": "SEV2" })),
-        )
-        .await?
-        .success
-    );
-
-    // Create + transition + note on Alert
-    let alt_out = exec
-        .execute_observability_tool(
-            &pstr,
+            json!({ "incidentId": inc_id, "severityName": "SEV2" }),
+        ),
+        (
             "create_alert",
-            &args(json!({ "title": "CPU Spike", "severityName": "Critical", "initialState": "created" })),
-        )
-        .await?;
-    let alert_id = serde_json::from_str::<Value>(&alt_out.text)?["alertId"]
-        .as_str()
-        .ok_or("alertId")?
-        .to_string();
+            json!({ "title": "CPU Spike", "severityName": "Critical" }),
+        ),
+    ] {
+        run(tool, asked)
+            .await
+            .map_err(|why| format!("{tool}: {why}"))?;
+    }
+    let turn_private = |is_private: bool| {
+        sqlx::query(r#"UPDATE "Incident" SET "isPrivate" = $2 WHERE "_id" = $1"#)
+            .bind(inc_id)
+            .bind(is_private)
+            .execute(&pool)
+    };
+    turn_private(true).await?;
+    let refused = run(
+        "post_incident_status_update",
+        json!({ "incidentId": inc_id, "note": "Should refuse" }),
+    )
+    .await;
     assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "acknowledge_alert",
-            &args(json!({ "alertId": alert_id }))
-        )
-        .await?
-        .success
+        refused
+            .as_ref()
+            .is_err_and(|why| why.starts_with("This incident is private")),
+        "{refused:?}"
     );
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "resolve_alert",
-            &args(json!({ "alertId": alert_id }))
-        )
-        .await?
-        .success
-    );
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "create_alert_note",
-            &args(json!({ "alertId": alert_id, "note": "Checked CPU graph" })),
-        )
-        .await?
-        .success
-    );
+    turn_private(false).await?;
 
-    // start_investigation: bad args -> fresh Queued -> AlreadyRunning -> completed RecentInvestigationExists
-    assert!(exec
-        .execute_observability_tool(&pstr, "start_investigation", &args(json!({})))
-        .await
-        .is_err());
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "start_investigation",
-            &args(json!({ "incidentId": inc_id, "alertId": alert_id })),
-        )
-        .await
-        .is_err());
-    let inv1 = exec
-        .execute_observability_tool(
-            &pstr,
-            "start_investigation",
-            &args(json!({ "incidentId": inc_id })),
-        )
-        .await?;
-    assert!(inv1.text.contains("Queued"));
-    let inv2 = exec
-        .execute_observability_tool(
-            &pstr,
-            "start_investigation",
-            &args(json!({ "incidentId": inc_id })),
-        )
-        .await?;
-    assert!(inv2.text.contains("AlreadyRunning"));
+    let alert_id: Uuid =
+        sqlx::query_scalar(r#"SELECT "_id" FROM "Alert" WHERE title = 'CPU Spike'"#)
+            .fetch_one(&pool)
+            .await?;
+    for (tool, asked) in [
+        ("acknowledge_alert", json!({ "alertId": alert_id })),
+        ("resolve_alert", json!({ "alertId": alert_id })),
+        (
+            "create_alert_note",
+            json!({ "alertId": alert_id, "note": "Checked CPU graph" }),
+        ),
+    ] {
+        run(tool, asked)
+            .await
+            .map_err(|why| format!("{tool}: {why}"))?;
+    }
+
+    // An investigation is about one record. The first is queued; while it runs, and for half an
+    // hour after it is over, no other one is started.
+    for asked in [
+        json!({}),
+        json!({ "incidentId": inc_id, "alertId": alert_id }),
+    ] {
+        let refused = run("start_investigation", asked).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|why| why.starts_with("Pass exactly one of incidentId or alertId")),
+            "{refused:?}"
+        );
+    }
+    let investigate = async || run("start_investigation", json!({ "incidentId": inc_id })).await;
+    let queued = investigate().await?;
+    assert!(
+        queued.starts_with("Queued AI investigation run"),
+        "{queued}"
+    );
+    let running = investigate().await?;
+    assert!(running.contains("already queued or running"), "{running}");
     sqlx::query(r#"UPDATE "AIRun" SET status = 'Completed' WHERE "projectId" = $1"#)
         .bind(project_id)
         .execute(&pool)
         .await?;
-    let inv3 = exec
-        .execute_observability_tool(
-            &pstr,
-            "start_investigation",
-            &args(json!({ "incidentId": inc_id })),
-        )
-        .await?;
-    assert!(inv3.text.contains("RecentInvestigationExists"));
-
-    // run_runbook + page_on_call_policy (archived refused, incident + alert ok) + add_security_case_note
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "run_runbook",
-            &args(json!({ "runbookId": runbook_id.to_string(), "incidentId": inc_id, "alertId": alert_id })),
-        )
-        .await?
-        .success);
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "page_on_call_policy",
-            &args(json!({ "onCallDutyPolicyId": oc_archived.to_string() })),
-        )
-        .await
-        .is_err());
+    let recent = investigate().await?;
     assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "page_on_call_policy",
-            &args(json!({ "onCallDutyPolicyId": oc_active.to_string(), "alertId": alert_id })),
-        )
-        .await?
-        .success
-    );
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "page_on_call_policy",
-            &args(json!({ "onCallDutyPolicyId": oc_active.to_string(), "incidentId": inc_id })),
-        )
-        .await?
-        .success
-    );
-    assert!(
-        exec.execute_observability_tool(
-            &pstr,
-            "add_security_case_note",
-            &args(json!({ "securityCaseId": sec_case_id.to_string(), "note": "Reviewed logs" })),
-        )
-        .await?
-        .success
+        recent.starts_with("A recent AI investigation already exists for Incident"),
+        "{recent}"
     );
 
-    // 3. add_incident_affected_resources & add_alert_affected_resources across ALL 17 AffectedKindSpec kinds (#16475)
-    let all_kinds = [
-        "Host",
-        "Service",
-        "Monitor",
-        "KubernetesCluster",
-        "DockerHost",
-        "PodmanHost",
-        "DockerSwarmCluster",
-        "ProxmoxCluster",
-        "OpenStackCloud",
-        "VMwareVCenter",
-        "XcpNgPool",
-        "CephCluster",
-        "StorageArray",
-        "IoTFleet",
-        "DatabaseServer",
-        "CloudResource",
-        "NetworkDevice",
-    ];
-    for kind in all_kinds {
-        // Exercises every AffectedKindSpec lookup arm: non-existent UUID must produce a clean
-        // "Nothing was linked" refusal naming the missing ID (never silently linking or SQL-erroring).
-        let missing_id = Uuid::new_v4().to_string();
-        let res = exec
-            .execute_observability_tool(
-                &pstr,
-                "add_incident_affected_resources",
-                &args(json!({
-                    "incidentId": inc_id,
-                    "affectedResources": [{ "resourceType": kind, "resourceId": missing_id }]
-                })),
-            )
-            .await;
-        let err = match res {
-            Err(err) => err,
-            Ok(outcome) => {
-                return Err(format!(
-                    "expected non-existent {kind} ({missing_id}) to refuse linking, got Ok({outcome:?})"
-                )
-                .into());
-            }
-        };
-        assert!(
-            err.contains("Nothing was linked.")
-                && err.contains(&missing_id)
-                && err.contains("not found"),
-            "unexpected refusal for kind={kind}: {err}"
-        );
+    // A runbook for the incident, on-call for an incident only and never through an archived
+    // policy, and a note on a security case.
+    let started = run(
+        "run_runbook",
+        json!({ "runbookId": runbook_id, "incidentId": inc_id }),
+    )
+    .await?;
+    assert!(
+        started.starts_with("Started runbook \"Clear Cache\"."),
+        "{started}"
+    );
+    for (asked, why) in [
+        (
+            json!({ "onCallDutyPolicyId": oc_archived, "incidentId": inc_id }),
+            "On-call policy \"Old Policy\" is archived, so it pages no one. Unarchive it first, or page a different policy.",
+        ),
+        (
+            json!({ "onCallDutyPolicyId": oc_active, "alertId": alert_id }),
+            "incidentId is required. Use query_incidents to find it first.",
+        ),
+    ] {
+        let refused = run("page_on_call_policy", asked).await;
+        assert_eq!(refused.err().as_deref(), Some(why));
+    }
+    let paged = run(
+        "page_on_call_policy",
+        json!({ "onCallDutyPolicyId": oc_active, "incidentId": inc_id }),
+    )
+    .await?;
+    assert!(
+        paged.starts_with("Paged on-call policy \"SRE Primary\""),
+        "{paged}"
+    );
+    let noted = run(
+        "add_security_case_note",
+        json!({ "securityCaseId": sec_case_id, "note": "Reviewed logs" }),
+    )
+    .await?;
+    assert!(
+        noted.starts_with("Added a note to SEC-1 Suspicious login (note "),
+        "{noted}"
+    );
+
+    // 3. What an incident or an alert is linked to: a resource of each kind that is not there is
+    // named with its ID, and never linked without a word.
+    for (kind, noun) in [
+        ("Host", "host"),
+        ("Service", "service"),
+        ("KubernetesCluster", "Kubernetes cluster"),
+        ("DockerHost", "Docker host"),
+        ("PodmanHost", "Podman host"),
+        ("DockerSwarmCluster", "Docker Swarm cluster"),
+        ("ProxmoxCluster", "Proxmox cluster"),
+        ("OpenStackCloud", "OpenStack cloud"),
+        ("VMwareVCenter", "VMware vCenter"),
+        ("XcpNgPool", "XCP-ng pool"),
+        ("CephCluster", "Ceph cluster"),
+        ("StorageArray", "storage array"),
+        ("IoTFleet", "IoT fleet"),
+        ("DatabaseServer", "database server"),
+        ("CloudResource", "cloud resource"),
+        ("NetworkDevice", "network device"),
+    ] {
+        let missing = Uuid::new_v4();
+        let named = json!([{ "resourceType": kind, "resourceId": missing }]);
+        for (tool, argument, id) in [
+            ("add_incident_affected_resources", "incidentId", inc_id),
+            ("add_alert_affected_resources", "alertId", alert_id),
+        ] {
+            let refused = run(tool, json!({ (argument): id, "affectedResources": named })).await;
+            assert_eq!(
+                refused,
+                Err(format!("Nothing was linked. No {noun} with ID {missing} that the current user may view exists in this project, so it was not linked."))
+            );
+        }
     }
 
-    // Seed real Service & Host and verify partial-success linking persists DB join rows and
-    // reports both `linked` and `notLinked` concretely.
+    // Those that are there are linked, and what was left out is said.
     let seeded_svc: Uuid = sqlx::query_scalar(
         r#"INSERT INTO "Service" (version, "projectId", name, slug)
            VALUES (1, $1, 'Checkout API', $2) RETURNING "_id""#,
@@ -1512,93 +1467,59 @@ async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResu
     .bind(format!("web-01-{}", Uuid::new_v4().simple()))
     .fetch_one(&pool)
     .await?;
-    let missing_extra = Uuid::new_v4().to_string();
-    let link_outcome = exec
-        .execute_observability_tool(
-            &pstr,
-            "add_incident_affected_resources",
-            &args(json!({
-                "incidentId": inc_id,
-                "affectedResources": [
-                    { "resourceType": "Service", "resourceId": seeded_svc.to_string() },
-                    { "resourceType": "Host", "resourceId": seeded_host.to_string() },
-                    { "resourceType": "Host", "resourceId": missing_extra }
-                ]
-            })),
-        )
-        .await?;
-    assert!(link_outcome.success, "{link_outcome:?}");
-    let link_json: Value = serde_json::from_str(&link_outcome.text)?;
-    let linked_arr = link_json["linked"]
-        .as_array()
-        .ok_or("expected linked array")?;
-    assert_eq!(linked_arr.len(), 2, "{link_json}");
-    let not_linked_arr = link_json["notLinked"]
-        .as_array()
-        .ok_or("expected notLinked array")?;
+    let missing = Uuid::new_v4();
+    let link = json!({
+        "incidentId": inc_id,
+        "affectedResources": [
+            { "resourceType": "Service", "resourceId": seeded_svc },
+            { "resourceType": "Host", "resourceId": seeded_host },
+            { "resourceType": "Host", "resourceId": missing }
+        ]
+    });
+    let linked = run("add_incident_affected_resources", link.clone()).await?;
     assert!(
-        not_linked_arr
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|msg| msg.contains(&missing_extra)),
-        "expected notLinked to name missing host {missing_extra}: {link_json}"
+        linked.contains("(\"Payments Down\") to host \"web-01\", service \"Checkout API\"."),
+        "{linked}"
     );
-    let inc_uuid = Uuid::parse_str(&inc_id)?;
-    let svc_join_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "IncidentService" WHERE "incidentId" = $1 AND "serviceId" = $2"#,
+    assert!(
+        linked.contains(&format!("Not linked: No host with ID {missing} ")),
+        "{linked}"
+    );
+    // Once more changes nothing.
+    let again = run("add_incident_affected_resources", link).await?;
+    assert!(
+        again.contains("was linked to all of these already; nothing changed."),
+        "{again}"
+    );
+    let links: (Vec<Uuid>, Vec<Uuid>) = sqlx::query_as(
+        r#"SELECT ARRAY(SELECT "serviceId" FROM "IncidentService" WHERE "incidentId" = $1),
+                  ARRAY(SELECT "hostId" FROM "IncidentHost" WHERE "incidentId" = $1)"#,
     )
-    .bind(inc_uuid)
-    .bind(seeded_svc)
+    .bind(inc_id)
     .fetch_one(&pool)
     .await?;
-    assert_eq!(
-        svc_join_count, 1,
-        "IncidentService join row must be persisted"
-    );
-    let host_join_count: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "IncidentHost" WHERE "incidentId" = $1 AND "hostId" = $2"#,
-    )
-    .bind(inc_uuid)
-    .bind(seeded_host)
-    .fetch_one(&pool)
-    .await?;
-    assert_eq!(
-        host_join_count, 1,
-        "IncidentHost join row must be persisted"
-    );
+    assert_eq!(links, (vec![seeded_svc], vec![seeded_host]));
 
-    let unknown_err = exec
-        .execute_observability_tool(
-            &pstr,
+    // A linked monitor stops its own checks: a person links one, no conversation does.
+    for (tool, asked) in [
+        (
             "add_incident_affected_resources",
-            &args(json!({
-                "incidentId": inc_id,
-                "affectedResources": [{ "resourceType": "UnknownThing", "resourceId": Uuid::new_v4().to_string() }]
-            })),
-        )
-        .await
-        .err()
-        .ok_or("expected unsupported resourceType error")?;
-    assert!(
-        unknown_err.contains("Unsupported resourceType 'UnknownThing'"),
-        "{unknown_err}"
-    );
-    let alert_mon_err = exec
-        .execute_observability_tool(
-            &pstr,
+            json!({ "incidentId": inc_id, "affectedResources": [{ "resourceType": "UnknownThing", "resourceId": missing }] }),
+        ),
+        (
             "add_alert_affected_resources",
-            &args(json!({
-                "alertId": alert_id,
-                "affectedResources": [{ "resourceType": "Monitor", "resourceId": Uuid::new_v4().to_string() }]
-            })),
-        )
-        .await
-        .err()
-        .ok_or("expected Monitor-on-Alert refusal")?;
-    assert!(
-        alert_mon_err.contains("cannot be linked on Alert"),
-        "{alert_mon_err}"
-    );
+            json!({ "alertId": alert_id, "affectedResources": [{ "resourceType": "Monitor", "resourceId": missing }] }),
+        ),
+    ] {
+        let refused = run(tool, asked).await;
+        assert!(
+            refused.as_ref().is_err_and(|why| {
+                why.starts_with("Nothing was linked. resourceType ")
+                    && why.contains(" cannot be linked. Use one of: Host, NetworkDevice, ")
+            }),
+            "{refused:?}"
+        );
+    }
 
     // 4. All 12 setup actions dispatched through run_setup_action with empty args must refuse
     //    cleanly (`!outcome.success`) with non-empty messaging and create zero unexpected rows.
@@ -1720,27 +1641,7 @@ async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResu
         .await?;
     assert!(commit_ok.success);
 
-    // 6. draft_data_security_rule plain-English extraction & invalid regex + analytics window validation
-    for rule_args in [
-        json!({ "kind": "owner", "description": "Buckets starting with billing- owned by Data Platform" }),
-        json!({ "kind": "label", "description": "Stores matching ^pii_.* with PCI" }),
-        json!({ "kind": "residency", "description": "EU customer data must stay in Europe" }),
-    ] {
-        let out = exec
-            .execute_observability_tool(&pstr, "draft_data_security_rule", &args(rule_args))
-            .await?;
-        assert!(out.success);
-    }
-    assert!(exec
-        .execute_observability_tool(
-            &pstr,
-            "draft_data_security_rule",
-            &args(json!({ "kind": "owner", "nameRegexPattern": "[invalid(" })),
-        )
-        .await
-        .is_err());
-
-    // Analytics & feature-flag time range / comparison window validation branches
+    // 6. Analytics & feature-flag time range / comparison window validation branches
     assert!(exec
         .execute_observability_tool(
             &pstr,
@@ -1796,13 +1697,10 @@ async fn toolbox_write_action_setup_and_analytics_edges_live_pg_ch() -> TestResu
 
     // Execute remaining CH read tools against live CH (even with empty/seeded tables)
     for (tool, a) in [
-        ("log_histogram", json!({ "timeRangeMinutes": 60 })),
-        (
-            "query_metrics",
-            json!({ "metricName": "http.duration", "timeRangeMinutes": 60 }),
-        ),
+        ("log_histogram", json!({})),
+        ("query_metrics", json!({ "metricName": "http.duration" })),
         ("baseline_anomaly", json!({ "metricName": "http.duration" })),
-        ("query_traces", json!({ "timeRangeMinutes": 60 })),
+        ("query_traces", json!({})),
         (
             "get_trace",
             json!({ "traceId": "0123456789abcdef0123456789abcdef" }),

@@ -1,9 +1,9 @@
 //! Stored files, custom fields, a project's own domains, ACME challenges and
 //! what GitHub tells the server, in the tables Node keeps them in: `File`;
 //! the custom field definition tables and the `customFields` of the records
-//! holding their values; `Domain`; `AcmeChallenge`; and the GitHub App
-//! installation a `Project` and a `CodeRepository` hold. (A custom domain's
-//! row is [`crate::custom_domain_certificates::domains`]'.)
+//! holding their values; `Domain`; and `AcmeChallenge`. (What the GitHub App
+//! does to a project's repositories is in [`super::github_app`], a custom
+//! domain's row in [`crate::custom_domain_certificates::domains`].)
 //!
 //! What Node decides per request, as the person asking, no row says, so the
 //! store says the least it can: whether a record that person may read shows
@@ -28,53 +28,13 @@ use crate::state::{
 use crate::DomainError;
 use async_trait::async_trait;
 use chrono::Utc;
-use ou_db_pg::{list_order_spec, InteractionProps};
+use ou_config::each_once;
+use ou_db_pg::{list_order_spec, InteractionProps, CUSTOM_FIELD_RECORD_KINDS};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::Row;
-use std::collections::HashSet;
 use std::time::Duration;
 use uuid::Uuid;
-
-/// Each kind of record a custom field file's address names (Node's
-/// `CUSTOM_FIELD_RECORD_KINDS`): its route name, the table its records are
-/// kept in, and the table its fields are defined in.
-const RECORD_KINDS: [(&str, &str, &str); 14] = [
-    ("incident", "Incident", "IncidentCustomField"),
-    (
-        "incident-template",
-        "IncidentTemplate",
-        "IncidentCustomField",
-    ),
-    ("alert", "Alert", "AlertCustomField"),
-    ("monitor", "Monitor", "MonitorCustomField"),
-    ("monitor-template", "MonitorTemplate", "MonitorCustomField"),
-    (
-        "scheduled-maintenance",
-        "ScheduledMaintenance",
-        "ScheduledMaintenanceCustomField",
-    ),
-    (
-        "scheduled-maintenance-template",
-        "ScheduledMaintenanceTemplate",
-        "ScheduledMaintenanceCustomField",
-    ),
-    ("status-page", "StatusPage", "StatusPageCustomField"),
-    (
-        "on-call-duty-policy",
-        "OnCallDutyPolicy",
-        "OnCallDutyPolicyCustomField",
-    ),
-    ("team", "Team", "TeamCustomField"),
-    ("team-member", "ProjectUserProfile", "TeamMemberCustomField"),
-    (
-        "inventory-item",
-        "InventoryItem",
-        "InventoryItemCustomField",
-    ),
-    ("security-case", "SecurityCase", "SecurityCaseCustomField"),
-    ("service", "Service", "ServiceCustomField"),
-];
 
 /// Each custom field definition table by the path of its API, with the
 /// table of the records whose values its option editor counts (Node's
@@ -227,12 +187,10 @@ fn held_files(custom_fields: &Value, file_fields: &[String]) -> Vec<String> {
             else {
                 continue;
             };
-            if !held.contains(&file) {
-                held.push(file);
-            }
+            held.push(file);
         }
     }
-    held
+    each_once(held)
 }
 
 /// A stored file as its row holds it; whether a record shows it to anyone
@@ -421,7 +379,7 @@ impl SettingsStore for PgCoreStore {
         record_kind: &str,
         record_id: &str,
     ) -> Result<Option<CustomFieldRecordEntry>, DomainError> {
-        let kind = RECORD_KINDS
+        let kind = CUSTOM_FIELD_RECORD_KINDS
             .into_iter()
             .find(|(route_name, ..)| route_name.eq_ignore_ascii_case(record_kind));
         let (Some(kind), Some(project), Some(record)) = (kind, id_of(project_id), id_of(record_id))
@@ -616,21 +574,10 @@ impl SettingsStore for PgCoreStore {
         event_name: &str,
         payload: Value,
     ) -> Result<(), DomainError> {
-        let Some(installation) = uninstalled_installation(event_name, &payload) else {
-            return Ok(());
-        };
-        for table in ["Project", "CodeRepository"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                r#"UPDATE "{table}" SET "gitHubAppInstallationId" = NULL,
-                   "version" = "version" + 1, "updatedAt" = now()
-                   WHERE "gitHubAppInstallationId" = $1 AND "deletedAt" IS NULL"#
-            )))
-            .bind(&installation)
-            .execute(self.pool())
-            .await
-            .map_err(failed)?;
+        match uninstalled_installation(event_name, &payload) {
+            Some(installation) => self.forget_installation(&installation).await,
+            None => Ok(()),
         }
-        Ok(())
     }
 
     async fn save_github_connect_state(
@@ -704,17 +651,7 @@ impl SettingsStore for PgCoreStore {
         let Some(pid) = id_of(project_id) else {
             return Err(DomainError::BadData("Invalid project ID.".to_string()));
         };
-        sqlx::query(
-            r#"UPDATE "Project"
-               SET "gitHubAppInstallationId" = $2, "version" = "version" + 1, "updatedAt" = now()
-               WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(pid)
-        .bind(installation_id)
-        .execute(self.pool())
-        .await
-        .map_err(failed)?;
-        Ok(())
+        self.connect_to_installation(pid, installation_id).await
     }
 
     async fn list_project_ids_for_github_installation(
@@ -738,115 +675,11 @@ impl SettingsStore for PgCoreStore {
         installation_id: &str,
         repos: &[GitHubInstallationRepository],
     ) -> Result<(u64, u64, u64), DomainError> {
-        let Some(pid) = id_of(project_id) else {
+        let Some(project) = id_of(project_id) else {
             return Ok((0, 0, 0));
         };
-        let names: Vec<Option<String>> = sqlx::query_scalar(
-            r#"SELECT "name" FROM "CodeRepository"
-               WHERE "projectId" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(pid)
-        .fetch_all(self.pool())
-        .await
-        .map_err(failed)?;
-        let mut taken: HashSet<String> = names
-            .into_iter()
-            .flatten()
-            .map(|name| name.to_lowercase())
-            .collect();
-        let (mut imported, mut reconnected, mut skipped) = (0u64, 0u64, 0u64);
-        for repo in repos {
-            let existing = sqlx::query(
-                r#"SELECT "_id", "repositoryHostedAt", "gitHubAppInstallationId"
-                   FROM "CodeRepository"
-                   WHERE "projectId" = $1
-                     AND LOWER("organizationName") = LOWER($2)
-                     AND LOWER("repositoryName") = LOWER($3)
-                     AND "deletedAt" IS NULL"#,
-            )
-            .bind(pid)
-            .bind(&repo.organization_name)
-            .bind(&repo.repository_name)
-            .fetch_all(self.pool())
+        self.import_repositories(project, installation_id, repos)
             .await
-            .map_err(failed)?;
-
-            if !existing.is_empty() {
-                for row in existing {
-                    let row_id: Uuid = row.try_get("_id").map_err(failed)?;
-                    let hosted_at: Option<String> =
-                        row.try_get("repositoryHostedAt").map_err(failed)?;
-                    let cur_inst: Option<String> =
-                        row.try_get("gitHubAppInstallationId").map_err(failed)?;
-                    if hosted_at.as_deref() != Some("GitHub")
-                        || cur_inst.as_deref() == Some(installation_id)
-                    {
-                        skipped += 1;
-                        continue;
-                    }
-                    sqlx::query(
-                        r#"UPDATE "CodeRepository"
-                           SET "gitHubAppInstallationId" = $2, "version" = "version" + 1, "updatedAt" = now()
-                           WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-                    )
-                    .bind(row_id)
-                    .bind(installation_id)
-                    .execute(self.pool())
-                    .await
-                    .map_err(failed)?;
-                    reconnected += 1;
-                }
-                continue;
-            }
-
-            let slug = ou_db_pg::Slug::get_slug(&repo.repository_name, Some(100));
-            let branch = if repo.default_branch.trim().is_empty() {
-                "main"
-            } else {
-                repo.default_branch.trim()
-            };
-            let repository_url = if repo.html_url.trim().is_empty() {
-                format!(
-                    "https://github.com/{}/{}",
-                    repo.organization_name, repo.repository_name
-                )
-            } else {
-                repo.html_url.trim().to_string()
-            };
-            let name = repo.name_beside(&taken);
-            let written = sqlx::query(
-                r#"INSERT INTO "CodeRepository"
-                   ("_id", "projectId", "name", "description", "slug", "organizationName",
-                    "repositoryName", "repositoryHostedAt", "mainBranchName", "repositoryUrl",
-                    "gitHubAppInstallationId", "isGitHubCommandsEnabled",
-                    "isProductionReviewEnabled", "createdByActorType", "version",
-                    "createdAt", "updatedAt")
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, 'GitHub', $8, $9, $10, true, true, $11, 1,
-                    now(), now())"#,
-            )
-            .bind(Uuid::new_v4())
-            .bind(pid)
-            .bind(&name)
-            .bind(&repo.description)
-            .bind(&slug)
-            .bind(&repo.organization_name)
-            .bind(&repo.repository_name)
-            .bind(branch)
-            .bind(&repository_url)
-            .bind(installation_id)
-            .bind(SYSTEM_ACTOR)
-            .execute(self.pool())
-            .await;
-            // One repository that cannot be written does not keep the others out.
-            if let Err(error) = written {
-                tracing::error!(repository = %repo.full_name, %error, "Failed to import a repository from GitHub");
-                skipped += 1;
-                continue;
-            }
-            taken.insert(name.to_lowercase());
-            imported += 1;
-        }
-        Ok((imported, reconnected, skipped))
     }
 
     async fn remove_github_repositories_for_installation(
@@ -854,30 +687,7 @@ impl SettingsStore for PgCoreStore {
         installation_id: &str,
         full_names: &[String],
     ) -> Result<u64, DomainError> {
-        let mut deleted = 0u64;
-        for full_name in full_names {
-            let Some((org, repo)) = full_name.split_once('/') else {
-                continue;
-            };
-            if org.is_empty() || repo.is_empty() {
-                continue;
-            }
-            let res = sqlx::query(
-                r#"DELETE FROM "CodeRepository"
-                   WHERE "gitHubAppInstallationId" = $1
-                     AND LOWER("organizationName") = LOWER($2)
-                     AND LOWER("repositoryName") = LOWER($3)
-                     AND "deletedAt" IS NULL"#,
-            )
-            .bind(installation_id)
-            .bind(org)
-            .bind(repo)
-            .execute(self.pool())
-            .await
-            .map_err(failed)?;
-            deleted += res.rows_affected();
-        }
-        Ok(deleted)
+        self.remove_repositories(installation_id, full_names).await
     }
 
     async fn find_connected_github_repository(
@@ -1044,5 +854,14 @@ mod tests {
             .await?
             .is_some());
         Ok(())
+    }
+
+    #[test]
+    fn many_files_of_a_custom_field_are_read_in_a_time_in_line_with_their_number() {
+        let ids = ou_testkit::very_many_ids();
+        let file = |id: &String| json!({ "fileId": id, "name": "report.pdf" });
+        let files: Vec<Value> = ids.iter().chain(&ids[..1]).map(file).collect();
+        let held = held_files(&json!({ "documents": files }), &["documents".to_string()]);
+        assert_eq!(held.len(), ids.len());
     }
 }

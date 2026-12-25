@@ -486,7 +486,7 @@ pub fn slack_channel_label(channel_name: &str) -> String {
 }
 
 /// "A", "A and B", "A, B and C" (`joinNames`).
-pub(super) fn join_names(names: &[MarkdownText]) -> MarkdownText {
+pub(crate) fn join_names(names: &[MarkdownText]) -> MarkdownText {
     match names {
         [] => MarkdownText::default(),
         [only] => only.clone(),
@@ -581,7 +581,10 @@ pub(super) fn invite_step(
         "user_is_restricted" | "ura_max_channels" => InviteStep::Outcome(AddOutcome::Guest),
         _ if refusal.is_unavailable() => InviteStep::Outcome(AddOutcome::TryAgain),
         code => {
-            tracing::debug!(code, "Slack refused to add somebody to a channel.");
+            tracing::debug!(
+                error_code = code,
+                "Slack refused to add somebody to a channel."
+            );
             InviteStep::Outcome(AddOutcome::Refused)
         }
     }

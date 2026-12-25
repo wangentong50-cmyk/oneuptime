@@ -1,4 +1,4 @@
-//! `NotificationAccountMailer`: renders all 11 `AccountMailKind` variants with
+//! `NotificationAccountMailer`: renders all 10 `AccountMailKind` variants with
 //! Node's Handlebars templates and delivers them through `MailService`, logging
 //! failures without leaking credential links.
 use crate::email_support::{accept_all, smtp_server};
@@ -6,8 +6,8 @@ use crate::logs_support::Logs;
 use async_trait::async_trait;
 use ou_auth::account_mail::{
     AccountMail, AccountMailError, AccountMailKind, AccountMailer, AccountSecurityEvent,
-    AccountSecurityMail, EmailAddressChanger, ExtendedAccountMail, ExtendedAccountMailKind,
-    SsoSignInProjectLink, StatusPageEmailDelivery,
+    AccountSecurityMail, BackupCodeUse, EmailAddressChanger, ExtendedAccountMail,
+    ExtendedAccountMailKind, SsoSignInProjectLink, StatusPageEmailDelivery,
 };
 use ou_auth::message_limits::MessageLimits;
 use ou_auth::passkeys::InMemoryChallengeStore;
@@ -20,6 +20,7 @@ use ou_cache::LocalCacheBackend;
 use ou_db_pg::private_user_invitations::{
     InvitationDecision, PrivateUserInvitation, PrivateUserInvitations, PrivateUserResource,
 };
+use ou_db_pg::private_user_invitations::{PrivateUserAddressChange, PrivateUserAddressChanger};
 use ou_db_pg::{DbError, PgRow};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_log::EmailLogRow;
@@ -174,12 +175,6 @@ async fn every_account_mail_kind_renders_and_sends_through_mail_service() -> Tes
 
     let cases = [
         (
-            AccountMailKind::ConfirmProjectSsoSignIn,
-            "Confirm single sign-on for your OneUptime account",
-            Some("https://oneuptime.test/identity/sso-confirm/tok-sso"),
-            "tok-sso",
-        ),
-        (
             AccountMailKind::ForgotPassword,
             "Password Reset Request for OneUptime",
             Some("https://oneuptime.test/accounts/reset-password/tok-reset"),
@@ -273,7 +268,49 @@ async fn every_account_mail_kind_renders_and_sends_through_mail_service() -> Tes
         );
     }
 
-    assert_eq!(sent.lock().len(), 13);
+    assert_eq!(sent.lock().len(), 12);
+    Ok(())
+}
+
+/// An account that is ready the moment it signs up is not thanked for verifying anything: its
+/// welcome opens the Dashboard, tells the server's admin where the settings are, and sends
+/// everybody else to that admin for help.
+#[tokio::test]
+async fn an_account_that_is_ready_at_once_is_welcomed_with_what_is_true_for_it() -> TestResult {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let service = MailService::new(
+        Arc::new(StubEmailStore {
+            settings: Some(sendgrid_settings()),
+            ..StubEmailStore::default()
+        }),
+        Arc::new(StubTransports {
+            sent: Arc::clone(&sent),
+            fail_with: None,
+        }),
+        ServerEmailEnvironmentReading::default(),
+        EmailRenderSettings::default(),
+        "https://oneuptime.test/admin".to_string(),
+    );
+    let mailer = NotificationAccountMailer::new(service, "https://oneuptime.test/");
+    let ready = "Your account is ready, and there is nothing to verify.";
+    let settings = r#"href="https://oneuptime.test/admin""#;
+    let ask = "Ask your server";
+    for (is_master_admin, said, not_said) in [(true, settings, ask), (false, ask, settings)] {
+        mailer
+            .send(AccountMail {
+                kind: AccountMailKind::AccountReady { is_master_admin },
+                to: "ada@example.com".to_string(),
+                subject: "Welcome to OneUptime. Your account is ready.".to_string(),
+                link: Some("https://oneuptime.test/dashboard".to_string()),
+            })
+            .await;
+        let html = sent.lock().pop().ok_or("no email")?.html;
+        for shown in [ready, r#"href="https://oneuptime.test/dashboard""#, said] {
+            assert!(html.contains(shown), "{shown} is not in {html}");
+        }
+        assert!(!html.contains(not_said), "{html}");
+        assert!(!html.contains("verifying your email"), "{html}");
+    }
     Ok(())
 }
 
@@ -672,7 +709,14 @@ async fn owners_are_told_what_was_done_with_their_account() -> TestResult {
         in_a_row: 5,
         is_link_sign_in,
     };
-    let used = |remaining| AccountSecurityEvent::BackupCodeUsed { remaining };
+    let used = |remaining| AccountSecurityEvent::BackupCodeUsed {
+        remaining,
+        used_for: BackupCodeUse::SignIn,
+    };
+    let confirmed = AccountSecurityEvent::BackupCodeUsed {
+        remaining: 4,
+        used_for: BackupCodeUse::ConfirmItsYou,
+    };
     let wrong_subject = "Wrong two factor codes were entered for your OneUptime account";
     let used_subject = "A backup code was used to sign in to your OneUptime account";
     let cases = [
@@ -704,6 +748,12 @@ async fn owners_are_told_what_was_done_with_their_account() -> TestResult {
             used(0),
             used_subject,
             "That was your last backup code",
+            two_factor,
+        ),
+        (
+            confirmed.clone(),
+            "A backup code was used to confirm it's you in your OneUptime account",
+            "was used to confirm it was you",
             two_factor,
         ),
         (
@@ -749,6 +799,25 @@ async fn owners_are_told_what_was_done_with_their_account() -> TestResult {
     }
     assert_eq!(sent.lock().len(), emails);
 
+    // A backup code that is gone is told in the language its reader chose.
+    mailer
+        .send_security(AccountSecurityMail {
+            to: "ada@example.com".to_string(),
+            event: confirmed,
+            origin: origin.clone(),
+            language: Some("de".to_string()),
+        })
+        .await;
+    {
+        let messages = sent.lock();
+        let last = messages.last().ok_or("no email")?;
+        let subject =
+            "Mit einem Backup-Code Ihres OneUptime-Kontos wurde bestätigt, dass Sie es sind";
+        assert_eq!(last.subject, subject);
+        let title = "Mit einem Backup-Code wurde bestätigt, dass Sie es sind.";
+        assert!(last.html.contains(title), "{}", last.html);
+    }
+
     // A link somebody asked for says where they asked from.
     let link = "https://oneuptime.test/accounts/reset-password/tok-reset";
     let mail = AccountMail {
@@ -762,6 +831,79 @@ async fn owners_are_told_what_was_done_with_their_account() -> TestResult {
     let last = messages.last().ok_or("no email")?;
     for words in [link, "203.0.113.42", "Chrome 130 on macOS"] {
         assert!(last.html.contains(words), "{words}: {}", last.html);
+    }
+    Ok(())
+}
+
+/// Whoever administers a project chooses its name: the email that asks to confirm the project's
+/// single sign-on prints it as text, never as HTML, and says when and from where the address was
+/// signed in. An address with no account yet is told that confirming sets one up.
+#[tokio::test]
+async fn the_email_about_a_projects_single_sign_on_names_the_project_as_text() -> TestResult {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(StubEmailStore {
+        settings: Some(sendgrid_settings()),
+        ..StubEmailStore::default()
+    });
+    let service = MailService::new(
+        store,
+        Arc::new(StubTransports {
+            sent: Arc::clone(&sent),
+            fail_with: None,
+        }),
+        ServerEmailEnvironmentReading::default(),
+        EmailRenderSettings::default(),
+        "https://oneuptime.test/admin".to_string(),
+    );
+    let mailer = NotificationAccountMailer::new(service, "https://oneuptime.test/");
+    for (kind, asks, expires) in [
+        (
+            ExtendedAccountMailKind::ConfirmProjectSsoSignIn,
+            "Before that sign-in can reach your OneUptime account, we need to know it was you.",
+            "This link expires in 24 hours and can only be used once.",
+        ),
+        (
+            ExtendedAccountMailKind::ConfirmProjectSsoNewAccount,
+            "No OneUptime account uses this address yet: if it was you, confirm, and one is set up for you and signed in through it.",
+            "This link expires in 24 hours.",
+        ),
+    ] {
+        let mail = ExtendedAccountMail {
+            kind,
+            to: "ada@example.com".to_string(),
+            subject: "Confirm single sign-on for your OneUptime account".to_string(),
+            link: Some("https://oneuptime.test/identity/confirm/tok-sso".to_string()),
+            home_url: None,
+            resource_name: Some("<b>Acme</b>".to_string()),
+            project_id: None,
+            origin: Some(RequestOriginEmailVars {
+                requested_at: "Dec 15, 2026, 1:00 AM UTC".to_string(),
+                request_ip_address: "203.0.113.42".to_string(),
+                request_location: "Austin, Texas, US".to_string(),
+                request_device: "Chrome 130 on macOS".to_string(),
+            }),
+            status_page_delivery: None,
+            sso_projects: Vec::new(),
+            has_more_sso_projects: false,
+        };
+        mailer.send_extended(mail).await;
+        let messages = sent.lock();
+        let html = &messages.last().ok_or("no email")?.html;
+        assert!(!html.contains("<b>Acme</b>"), "{html}");
+        for words in [
+            "Someone just signed in through the single sign-on of the OneUptime project",
+            "&lt;b&gt;Acme&lt;/b&gt;",
+            asks,
+            expires,
+            "https://oneuptime.test/identity/confirm/tok-sso",
+            "Details of the sign-in:",
+            "Dec 15, 2026, 1:00 AM UTC",
+            "203.0.113.42",
+            "Austin, Texas, US",
+            "Chrome 130 on macOS",
+        ] {
+            assert!(html.contains(words), "{kind:?} {words}: {html}");
+        }
     }
     Ok(())
 }
@@ -938,6 +1080,129 @@ async fn a_private_users_invitation_reaches_the_mail_server_for_each_kind_of_res
     Ok(())
 }
 
+/// The address a status page's private user had is told that it was changed, by the page's own mail
+/// server, in the page's name, with its logo and in its language: who changed it, by role, and of
+/// the new address no more than its owner knows it by.
+#[tokio::test]
+async fn the_address_a_private_user_had_is_told_by_the_page_that_it_was_changed() -> TestResult {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(StubEmailStore {
+        settings: Some(sendgrid_settings()),
+        ..StubEmailStore::default()
+    });
+    let own_server = PgRow::from_iter([
+        ("_id".to_string(), json!("smtp-1")),
+        ("projectId".to_string(), json!("project-1")),
+        ("transportType".to_string(), json!("SendGrid")),
+        ("sendgridApiKey".to_string(), json!("SG.the-page-key")),
+        ("fromEmail".to_string(), json!("status@acme.test")),
+        ("fromName".to_string(), json!("Acme Status")),
+    ]);
+    store
+        .project_smtp_configs
+        .lock()
+        .insert("smtp-1".to_string(), own_server);
+    let service = MailService::new(
+        store,
+        Arc::new(StubTransports {
+            sent: Arc::clone(&sent),
+            fail_with: None,
+        }),
+        ServerEmailEnvironmentReading::default(),
+        EmailRenderSettings::default(),
+        "https://oneuptime.test/admin".to_string(),
+    );
+    let page = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    let logo = format!("https://oneuptime.test/status-page-api/logo/{page}");
+    let identity = InMemoryIdentityStore::new();
+    identity.seed_private_resource_details(PrivateResourceDetails {
+        config: PrivateResourceConfig {
+            kind: PrivateResourceKind::StatusPage,
+            resource_id: page.to_string(),
+            project_id: "project-1".to_string(),
+            require_sign_in: true,
+            allow_password_sign_in: true,
+            allow_magic_link_sign_in: false,
+            public_url: "https://status.acme.test".to_string(),
+            name: "Acme Status".to_string(),
+        },
+        is_archived: false,
+        has_master_password: false,
+        ip_allowlist: Vec::new(),
+        logo_url: Some(logo.clone()),
+        smtp_config_id: Some("smtp-1".to_string()),
+    });
+    let invitations = IdentityPrivateUserInvitations::new(
+        Arc::new(identity),
+        Arc::new(InMemoryChallengeStore::new()),
+        Arc::new(NotificationAccountMailer::new(
+            service,
+            "https://oneuptime.test",
+        )),
+        Arc::new(MessageLimits::default()),
+    );
+
+    let english = "Your email address for Acme Status was changed";
+    let german = "Ihre E-Mail-Adresse für Acme Status wurde geändert";
+    for (changed_by, language, subject, words) in [
+        (
+            PrivateUserAddressChanger::StatusPageTeam,
+            None,
+            english,
+            [
+                "The team that runs Acme Status changed the email address you sign in to it with",
+                "contact the team that runs Acme Status",
+            ],
+        ),
+        (
+            PrivateUserAddressChanger::IdentityProvider,
+            Some("de"),
+            german,
+            [
+                "Der Identitätsanbieter Ihrer Organisation hat die E-Mail-Adresse",
+                "wenden Sie sich an den Administrator Ihrer Organisation",
+            ],
+        ),
+        // A language that OneUptime does not write in.
+        (
+            PrivateUserAddressChanger::OneUptime,
+            Some("xx"),
+            english,
+            [
+                "The email address you sign in to Acme Status with was changed",
+                "contact the team that runs Acme Status",
+            ],
+        ),
+    ] {
+        invitations
+            .tell_previous_address(PrivateUserAddressChange {
+                private_user_id: "private-user-1".to_string(),
+                status_page_id: page.to_string(),
+                language: language.map(str::to_string),
+                previous_email: "ada@old.example".to_string(),
+                new_email: "ada.new@mail.example".to_string(),
+                changed_by,
+            })
+            .await;
+        let email = sent.lock().pop().ok_or("the old address was not told")?;
+        assert_eq!(
+            (email.to.as_str(), email.from_email.as_str()),
+            ("ada@old.example", "status@acme.test")
+        );
+        assert_eq!(email.subject, subject);
+        let html = &email.html;
+        for shown in ["a•••@m•••.example", &logo, "https://status.acme.test"] {
+            assert!(html.contains(shown), "{shown} is not in {html}");
+        }
+        for shown in words {
+            assert!(html.contains(shown), "{shown} is not in {html}");
+        }
+        assert!(!html.contains("ada.new"), "{html}");
+        assert!(sent.lock().is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn password_changed_security_event_renders_password_changed_template() -> TestResult {
     let store = Arc::new(StubEmailStore::default());
@@ -1056,6 +1321,91 @@ fn the_address_an_account_left_is_told_who_moved_it_and_from_where_when_it_was_t
         let expected = if says_from_where { expected } else { [None; 2] };
         assert_eq!(from_where, expected, "{changed_by:?}");
         assert_eq!(text("requestLocation"), None);
+    }
+    Ok(())
+}
+
+/// Whoever had a session that was signed out after too many wrong attempts to confirm it was them
+/// is told what to do if it was not: a new password signs every device out, and without one their
+/// organization's admin has to hear of it.
+#[tokio::test]
+async fn the_owner_of_a_signed_out_session_is_told_what_to_do_about_it() -> TestResult {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let service = MailService::new(
+        Arc::new(StubEmailStore {
+            settings: Some(sendgrid_settings()),
+            ..StubEmailStore::default()
+        }),
+        Arc::new(StubTransports {
+            sent: Arc::clone(&sent),
+            fail_with: None,
+        }),
+        ServerEmailEnvironmentReading::default(),
+        EmailRenderSettings::default(),
+        "https://oneuptime.test/admin".to_string(),
+    );
+    let mailer = NotificationAccountMailer::new(service, "https://oneuptime.test/");
+    let reset = "https://oneuptime.test/accounts/forgot-password";
+    let english = "A session of your OneUptime account was signed out";
+    let german = "Eine Sitzung Ihres OneUptime-Kontos wurde abgemeldet";
+    for (has_password, language, subject, words) in [
+        (
+            true,
+            None,
+            english,
+            [
+                "Your account is not locked: you can sign in as usual.",
+                "a new password signs every device out of your account.",
+            ],
+        ),
+        (
+            false,
+            None,
+            english,
+            [
+                "Your account is not locked: you can sign in as usual.",
+                "may still be able to sign in to your account. Tell your organization",
+            ],
+        ),
+        (
+            true,
+            Some("de"),
+            german,
+            [
+                "Ihr Konto ist nicht gesperrt",
+                "Ein neues Passwort meldet alle Geräte von Ihrem Konto ab.",
+            ],
+        ),
+    ] {
+        mailer
+            .send_security(AccountSecurityMail {
+                to: "ada@example.com".to_string(),
+                event: AccountSecurityEvent::SessionSignedOut { has_password },
+                origin: RequestOriginEmailVars {
+                    requested_at: "Dec 15, 2026, 1:00 AM UTC".to_string(),
+                    request_ip_address: "203.0.113.42".to_string(),
+                    request_location: "Austin, Texas, US".to_string(),
+                    request_device: "Chrome 130 on macOS".to_string(),
+                },
+                language: language.map(str::to_string),
+            })
+            .await;
+        let email = sent.lock().pop().ok_or("no email")?;
+        assert_eq!(
+            (email.to.as_str(), email.subject.as_str()),
+            ("ada@example.com", subject)
+        );
+        let html = &email.html;
+        let asked = [
+            "Dec 15, 2026, 1:00 AM UTC",
+            "203.0.113.42",
+            "Austin, Texas, US",
+            "Chrome 130 on macOS",
+        ];
+        for shown in asked.iter().chain(&words) {
+            assert!(html.contains(shown), "{shown} is not in {html}");
+        }
+        assert_eq!(html.contains(reset), has_password, "{html}");
     }
     Ok(())
 }

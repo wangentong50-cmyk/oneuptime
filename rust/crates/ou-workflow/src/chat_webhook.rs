@@ -15,6 +15,8 @@ use ou_http_kit::{
     not_sent, BoundedResponse, CertificateCheck, NameMismatch, PinnedRequest, PinnedRequestError,
     RetryConfig, SsrfPolicy, TlsOptions, Unanswered,
 };
+use ou_notifications::tries::{asked_wait, Failure, Tries};
+use ou_runtime::job_places::WaitsOutside;
 use serde_json::Value;
 use url::Url;
 
@@ -26,24 +28,30 @@ const NOT_IN_TIME: &str = "ECONNABORTED";
 /// What stands here for an answer larger than is read: axios gives it no code of its own.
 pub(crate) const ANSWER_TOO_LARGE: &str = "ANSWER_TOO_LARGE";
 
+/// Kept back from a run's time, so that it can still record what came of a step and go on.
+pub(crate) const WORKFLOW_TIME_MARGIN: Duration = Duration::from_secs(2);
+
 /// How much of a server's own reason is quoted.
 const MAX_REASON_LENGTH: usize = 300;
 /// A part of a webhook's URL this long is its secret; a shorter one (`services`) is a word a
 /// server may well use.
 const SHORTEST_SECRET: usize = 16;
 
+/// The codes of a message that never left, because no connection to the server came about.
+const NEVER_CONNECTED: [&str; 4] = [
+    "ECONNREFUSED",
+    "ENETUNREACH",
+    "EHOSTUNREACH",
+    "EADDRNOTAVAIL",
+];
+
 /// Node's code for a failure the HTTP client only tells in words.
-const CODES_BY_WORDS: [(&str, &str); 10] = [
+const CODES_BY_WORDS: [(&str, &str); 5] = [
     ("Network is unreachable", "ENETUNREACH"),
     ("No route to host", "EHOSTUNREACH"),
     ("assign requested address", "EADDRNOTAVAIL"),
     ("timed out", "ETIMEDOUT"),
-    ("handshake eof", "ECONNRESET"),
     ("Broken pipe", "EPIPE"),
-    ("invalid peer certificate", "CERT_REJECTED"),
-    ("corrupt message", "EPROTO"),
-    ("fatal alert", "EPROTO"),
-    ("peer is incompatible", "EPROTO"),
 ];
 
 /// A message to one incoming webhook.
@@ -82,6 +90,18 @@ impl NoAnswer {
         }
     }
 
+    /// How sure it is that nobody took the message. `None` when the next one would fail as well.
+    fn failure(&self) -> Option<Failure> {
+        match self {
+            Self::NotSent(_) => None,
+            Self::Failed(code) if code == ANSWER_TOO_LARGE => None,
+            Self::Failed(code) if NEVER_CONNECTED.contains(&code.as_str()) => {
+                Some(Failure::NotTaken)
+            }
+            Self::Failed(_) => Some(Failure::Unanswered),
+        }
+    }
+
     /// Why `system` gave no answer to a message sent to it within `time`.
     pub(crate) fn words(&self, system: &str, time: Duration) -> String {
         match self {
@@ -94,7 +114,7 @@ impl NoAnswer {
 impl WebhookPost<'_> {
     /// Posts the message once, as JSON: the answer, or why there is none. It goes only to the
     /// approved addresses, or through the outbound proxy: no redirect is followed.
-    pub(crate) async fn send(self) -> Result<BoundedResponse, NoAnswer> {
+    pub(crate) async fn send(&self) -> Result<BoundedResponse, NoAnswer> {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -111,10 +131,10 @@ impl WebhookPost<'_> {
         let request = PinnedRequest {
             method: Method::POST,
             url: self.url.as_str(),
-            resolved_ips: self.addresses,
+            resolved_ips: self.addresses.clone(),
             headers,
             body: Some(Bytes::from(self.payload.to_string())),
-            certificate_check: CertificateCheck::Required,
+            certificate_check: CertificateCheck::of_process(),
             tls_options: TlsOptions::default(),
         };
         let asked_at = Instant::now();
@@ -130,6 +150,37 @@ impl WebhookPost<'_> {
                 NoAnswer::of(&error, self.url)
             }
         })
+    }
+
+    /// The same, and again as `tries` says while the server cannot take the message for the
+    /// moment, as long as the run has the time for one more: `time_left` is what it has. Answers
+    /// what came of the last.
+    pub(crate) async fn send_in_tries(
+        &self,
+        tries: Tries,
+        time_left: Duration,
+    ) -> Result<BoundedResponse, NoAnswer> {
+        let began = Instant::now();
+        let mut sent = 0;
+        loop {
+            let answer = self.send().await;
+            sent += 1;
+            let (failure, asked) = match &answer {
+                Ok(answer) => (
+                    Failure::of_status(answer.status.as_u16()),
+                    asked_wait(&answer.headers),
+                ),
+                Err(no_answer) => (no_answer.failure(), None),
+            };
+            let wait = failure.and_then(|failure| tries.next_wait(failure, asked, sent, began));
+            let is_in_time = |wait: &Duration| {
+                began.elapsed() + *wait + self.time + WORKFLOW_TIME_MARGIN <= time_left
+            };
+            let Some(wait) = wait.filter(is_in_time) else {
+                return answer;
+            };
+            tokio::time::sleep(wait).outside().await;
+        }
     }
 }
 
@@ -150,6 +201,7 @@ pub(crate) fn failure_code(error: &PinnedRequestError) -> &str {
         Unanswered::HttpParseError => "HPE_INVALID_CONSTANT",
         Unanswered::Certificate(problem) => problem.code(),
         Unanswered::NameMismatch(_) => NameMismatch::CODE,
+        Unanswered::Tls { code, .. } => code.as_deref().unwrap_or("EPROTO"),
         Unanswered::Aggregate(attempts) => attempts
             .first()
             .map_or("", |attempt| code_of_attempt(attempt)),
@@ -373,6 +425,12 @@ mod tests {
         let other = |words: &str| PinnedRequestError::Unanswered {
             reason: Unanswered::Other(words.to_string()),
         };
+        let of_tls = |code: Option<&str>| PinnedRequestError::Unanswered {
+            reason: Unanswered::Tls {
+                code: code.map(str::to_string),
+                words: "the server does not speak TLS on this port".to_string(),
+            },
+        };
         let asked = "error sending request: client error (Connect): ";
         let cases = [
             (
@@ -388,16 +446,11 @@ mod tests {
                 "EHOSTUNREACH",
             ),
             (
-                other(&format!(
-                    "{asked}received corrupt message of type InvalidContentType"
-                )),
-                "EPROTO",
+                of_tls(Some("ERR_SSL_WRONG_VERSION_NUMBER")),
+                "ERR_SSL_WRONG_VERSION_NUMBER",
             ),
-            (
-                other(&format!("{asked}received fatal alert: HandshakeFailure")),
-                "EPROTO",
-            ),
-            (other(&format!("{asked}tls handshake eof")), "ECONNRESET"),
+            (of_tls(Some("ECONNRESET")), "ECONNRESET"),
+            (of_tls(None), "EPROTO"),
             (other(&format!("{asked}operation timed out")), "ETIMEDOUT"),
             (
                 other("error sending request: operation timed out"),

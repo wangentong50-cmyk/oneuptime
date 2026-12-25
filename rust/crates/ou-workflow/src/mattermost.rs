@@ -23,6 +23,7 @@ use url::Url;
 
 use crate::chat_webhook::{
     clean_reason, is_not_in_time, seconds, NoAnswer, WebhookPost, ANSWER_TOO_LARGE,
+    WORKFLOW_TIME_MARGIN,
 };
 use crate::components::{ComponentRunContext, ComponentRunOutcome};
 use crate::js;
@@ -47,8 +48,6 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_STEP_TIME: Duration = Duration::from_secs(30);
 /// With less than this for it, the step does not start.
 const MIN_STEP_TIME: Duration = Duration::from_secs(2);
-/// Kept back from the workflow's time, so the run can still record the result.
-const WORKFLOW_TIME_MARGIN: Duration = Duration::from_secs(2);
 /// What is kept of the step's time for the request, once the server is looked up.
 const MIN_REQUEST_TIME: Duration = Duration::from_secs(1);
 
@@ -428,7 +427,7 @@ fn describe_failure(code: &str, time: Duration) -> String {
             format!("The Mattermost server's TLS certificate is not valid now ({code}).")
         }
         code if UNTRUSTED_CERTIFICATE_CODES.contains(&code) => format!("The Mattermost server's TLS certificate is not trusted ({code}). A self-hosted install can trust its own certificate authority: TRUSTED_CA_CERTIFICATES_FILE on Docker Compose, ssl.trustedCaBundle on Kubernetes."),
-        "EPROTO" => format!("Could not make a TLS connection to the Mattermost server. If it does not use TLS, {URL_LABEL} starts with http://."),
+        "EPROTO" | "ERR_SSL_WRONG_VERSION_NUMBER" => format!("Could not make a TLS connection to the Mattermost server. If it does not use TLS, {URL_LABEL} starts with http://."),
         "" => "Could not reach the Mattermost server.".to_string(),
         code => format!("Could not reach the Mattermost server ({code})."),
     }

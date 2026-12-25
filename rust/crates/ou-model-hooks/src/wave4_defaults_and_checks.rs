@@ -1,10 +1,10 @@
-//! Create defaults, custom field option rename propagation, and create/update
-//! validation hooks (`#14404` & `#14405`).
+//! Create defaults and create/update validation hooks (`#14404` & `#14405`).
 //!
 //! All hooks in this module are registered via [`PgHookRegistry::register_additional`]
 //! so they layer cleanly alongside table-specific hooks owned by other crates.
 
 use crate::cache_generations::{bump_cache_generations, DEFAULT_GENERATION_TTL};
+use crate::custom_fields;
 use crate::deps::HookCache;
 use crate::js;
 use crate::project_default_row::ProjectDefaultRow;
@@ -12,9 +12,8 @@ use crate::ModelHookDeps;
 use async_trait::async_trait;
 use ou_db_pg::metadata::find_table;
 use ou_db_pg::{
-    quote_table_ident, relation_id, CarryForward, CreateBy, DbError, HookContext,
-    HookRegistryError, InteractionProps, ModelHooks, OnCreate, OnDelete, OnUpdate, PgHookRegistry,
-    PgRow, UpdateBy,
+    relation_id, CreateBy, DbError, HookContext, HookRegistryError, InteractionProps, ModelHooks,
+    OnCreate, OnDelete, OnUpdate, PgHookRegistry, PgRow, UpdateBy,
 };
 #[cfg(test)]
 use ou_security::disposable_email::DISPOSABLE_EMAIL_SIGN_UP_MESSAGE;
@@ -23,7 +22,7 @@ use ou_security::email_domain_blocklist::BLOCKED_EMAIL_DOMAIN_SIGN_UP_MESSAGE;
 use rand::Rng;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -47,6 +46,8 @@ use custom_field_mapping::{
     validate_custom_field_mapping_on_update, CustomFieldMappingTargetHooks,
     MonitorCustomFieldPropagationHooks, MAPPING_TARGETS,
 };
+pub(crate) use custom_field_mapping::{fields_that_copy, rename_copied_monitor_field};
+pub(crate) use custom_field_value_validator::quote_str;
 use incoming_request_secret::IncomingRequestSecretHooks;
 pub use incoming_request_secret::{
     incoming_request_secret_policy_cache_key, INCOMING_REQUEST_SECRET_POLICY_NAMESPACE,
@@ -57,20 +58,12 @@ use network_device_role::NetworkDeviceRoleHooks;
 pub use network_device_role::NETWORK_DEVICE_ROLE_ICONS;
 use on_call_rule::{OnCallRuleHooks, OnCallRuleKind};
 use user_notification_rule::UserNotificationRuleHooks;
-#[cfg(test)]
-use validations_and_guards::validate_totp_secret_value;
 use validations_and_guards::{
     BlockedEmailDomains, CodeRepositoryHooks, MonitorSecretTotpHooks, MonitorStepLimitHooks,
     MonitorTestHooks, ReminderRuleChecks, TeamBuiltInProtectionHooks, TeamOwnerBuiltInGuardHooks,
     UserEmailChangeHooks, UserNotificationSettingHooks,
 };
 pub(crate) use validations_and_guards::{PENDING_EMAIL, PENDING_EMAIL_EXPIRES};
-
-/// `miscDataProps` key carrying renamed dropdown custom-field options (`CustomFieldOptionEdit.ts`).
-pub const RENAMED_DROPDOWN_OPTIONS_KEY: &str = "renamedDropdownOptions";
-
-/// Maximum dropdown option renames allowed in a single update (`MAX_DROPDOWN_OPTION_RENAMES`).
-pub const MAX_DROPDOWN_OPTION_RENAMES: usize = 500;
 
 /// Maximum steps allowed on a `Monitor` or `MonitorTest` (`MAX_MONITOR_STEPS`).
 pub const MAX_MONITOR_STEPS: usize = 100;
@@ -80,26 +73,6 @@ pub const MAX_MONITOR_TESTS_PER_PROJECT_IN_WINDOW: i64 = 30;
 
 /// Rolling window in minutes for `MonitorTest` rate limiting.
 pub const MONITOR_TEST_WINDOW_IN_MINUTES: i64 = 10;
-
-/// Reminder interval bounds in minutes: 1 minute to 1 year.
-pub const MIN_REMINDER_INTERVAL_MINUTES: i64 = 1;
-pub const MAX_REMINDER_INTERVAL_MINUTES: i64 = 365 * 24 * 60;
-
-/// All custom field definition tables paired with the target table whose
-/// `customFields` JSON column stores their values (`#14405` Finding 3).
-pub const CUSTOM_FIELD_TARGET_TABLES: &[(&str, &str)] = &[
-    ("IncidentCustomField", "Incident"),
-    ("AlertCustomField", "Alert"),
-    ("MonitorCustomField", "Monitor"),
-    ("ScheduledMaintenanceCustomField", "ScheduledMaintenance"),
-    ("StatusPageCustomField", "StatusPage"),
-    ("SecurityCaseCustomField", "SecurityCase"),
-    ("InventoryItemCustomField", "InventoryItem"),
-    ("ServiceCustomField", "Service"),
-    ("OnCallDutyPolicyCustomField", "OnCallDutyPolicy"),
-    ("TeamCustomField", "Team"),
-    ("TeamMemberCustomField", "TeamMember"),
-];
 
 /// Notification contact tables requiring a `verificationCode` on create.
 pub const VERIFICATION_CODE_TABLES: &[&str] = &[
@@ -139,7 +112,6 @@ pub const REMINDER_RULE_TABLES: &[&str] = &[
 pub const WAVE4_HOOK_TABLES: &[&str] = &[
     "IoTDeviceCredential",
     "NetworkDeviceRole",
-    "MessageQueue",
     "InventoryItem",
     "IncomingRequestSecret",
     "AIAgent",
@@ -208,7 +180,6 @@ pub fn register_wave4_hooks(
         }),
     )?;
     registry.register_additional("NetworkDeviceRole", Arc::new(NetworkDeviceRoleHooks))?;
-    registry.register_additional("MessageQueue", Arc::new(MessageQueueHooks))?;
     registry.register_additional("InventoryItem", Arc::new(InventoryItemHooks))?;
     registry.register_additional(
         "IncomingRequestSecret",
@@ -248,11 +219,10 @@ pub fn register_wave4_hooks(
         registry.register_additional(table, Arc::new(RecordingRuleHooks))?;
     }
 
-    for &(field_table, target_table) in CUSTOM_FIELD_TARGET_TABLES {
+    for kind in custom_fields::KINDS {
         registry.register_additional(
-            field_table,
-            Arc::new(CustomFieldOptionRenameHooks {
-                target_table,
+            kind.fields,
+            Arc::new(CustomFieldMappingHooks {
                 postgres: deps.postgres.clone(),
             }),
         )?;
@@ -597,45 +567,6 @@ impl ModelHooks for IoTDeviceCredentialHooks {
     ) -> Result<(), DbError> {
         self.forget_credentials(deleted_ids).await;
         Ok(())
-    }
-}
-
-#[derive(Debug, Default)]
-struct MessageQueueHooks;
-
-#[async_trait]
-impl ModelHooks for MessageQueueHooks {
-    async fn on_before_create(
-        &self,
-        _ctx: HookContext<'_>,
-        mut create_by: CreateBy,
-    ) -> Result<OnCreate, DbError> {
-        let system = extract_str(create_by.data.get("messagingSystem"))
-            .unwrap_or_else(|| "custom".to_string());
-        let destination = extract_str(create_by.data.get("destinationName")).unwrap_or_default();
-        if is_missing_str(create_by.data.get("queueIdentifier")) {
-            let identifier = if !destination.trim().is_empty() {
-                format!("{}:{}", system.trim(), destination.trim())
-            } else {
-                format!("{}:{}", system.trim(), Uuid::new_v4())
-            };
-            create_by.data.insert(
-                "queueIdentifier".to_string(),
-                Value::String(identifier.chars().take(500).collect()),
-            );
-        }
-        if is_missing_str(create_by.data.get("name")) {
-            let fallback = if !destination.trim().is_empty() {
-                destination.trim().to_string()
-            } else {
-                extract_str(create_by.data.get("queueIdentifier")).unwrap_or_default()
-            };
-            create_by.data.insert(
-                "name".to_string(),
-                Value::String(fallback.chars().take(100).collect()),
-            );
-        }
-        Ok(OnCreate::new(create_by))
     }
 }
 
@@ -1007,93 +938,17 @@ async fn recording_rule_output_names(
 }
 
 // ============================================================================
-// Part B: Generic Custom Field Option Rename Hooks (#14405 Finding 3)
+// Part B: Custom fields that copy a monitor's field
 // ============================================================================
 
+/// Refuses a field that copies one it cannot, and fills its records in once it is saved.
 #[derive(Debug, Clone)]
-struct CustomFieldRenameCarry {
-    fields: Vec<(String, String)>, // (project_id, field_name)
-    renames: HashMap<String, String>,
-}
-
-#[derive(Debug, Clone)]
-struct CustomFieldOptionRenameHooks {
-    target_table: &'static str,
+struct CustomFieldMappingHooks {
     postgres: Option<PgPool>,
 }
 
-fn parse_renamed_dropdown_options(
-    misc: &Map<String, Value>,
-) -> Result<Option<HashMap<String, String>>, DbError> {
-    let Some(raw) = misc.get(RENAMED_DROPDOWN_OPTIONS_KEY) else {
-        return Ok(None);
-    };
-    if raw.is_null() {
-        return Ok(None);
-    }
-    let Some(arr) = raw.as_array() else {
-        return Err(DbError::BadData(format!(
-            "{RENAMED_DROPDOWN_OPTIONS_KEY} must be a list of {{ \"from\", \"to\" }} pairs."
-        )));
-    };
-    if arr.len() > MAX_DROPDOWN_OPTION_RENAMES {
-        return Err(DbError::BadData(format!(
-            "At most {MAX_DROPDOWN_OPTION_RENAMES} dropdown option renames may be applied in one update."
-        )));
-    }
-    let mut map = HashMap::new();
-    for entry in arr {
-        let Some(obj) = entry.as_object() else {
-            return Err(DbError::BadData(format!(
-                "Each entry of {RENAMED_DROPDOWN_OPTIONS_KEY} must be {{ \"from\": <the value records hold>, \"to\": <the option it becomes> }}, both text."
-            )));
-        };
-        let (Some(from), Some(to)) = (
-            obj.get("from").and_then(Value::as_str).map(str::trim),
-            obj.get("to").and_then(Value::as_str).map(str::trim),
-        ) else {
-            return Err(DbError::BadData(format!(
-                "Each entry of {RENAMED_DROPDOWN_OPTIONS_KEY} must be {{ \"from\": <the value records hold>, \"to\": <the option it becomes> }}, both text."
-            )));
-        };
-        if !from.is_empty() && !to.is_empty() && from != to {
-            map.insert(from.to_string(), to.to_string());
-        }
-    }
-    Ok((!map.is_empty()).then_some(map))
-}
-
-fn rewrite_custom_field_value(val: &Value, renames: &HashMap<String, String>) -> Option<Value> {
-    match val {
-        Value::String(s) => renames.get(s.as_str()).map(|to| Value::String(to.clone())),
-        Value::Array(items) => {
-            let mut changed = false;
-            let mut seen = HashSet::new();
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    let mapped = match renames.get(s) {
-                        Some(to) => {
-                            changed = true;
-                            to.as_str()
-                        }
-                        None => s,
-                    };
-                    if seen.insert(mapped.to_string()) {
-                        out.push(Value::String(mapped.to_string()));
-                    }
-                } else {
-                    out.push(item.clone());
-                }
-            }
-            changed.then_some(Value::Array(out))
-        }
-        _ => None,
-    }
-}
-
 #[async_trait]
-impl ModelHooks for CustomFieldOptionRenameHooks {
+impl ModelHooks for CustomFieldMappingHooks {
     async fn on_before_create(
         &self,
         ctx: HookContext<'_>,
@@ -1121,34 +976,7 @@ impl ModelHooks for CustomFieldOptionRenameHooks {
         mut update_by: UpdateBy,
     ) -> Result<OnUpdate, DbError> {
         validate_custom_field_mapping_on_update(ctx, &mut update_by).await?;
-
-        let Some(renames) = parse_renamed_dropdown_options(&update_by.misc_data_props)? else {
-            return Ok(OnUpdate::new(update_by));
-        };
-        let mut select = Map::new();
-        select.insert("_id".to_string(), Value::Bool(true));
-        select.insert("projectId".to_string(), Value::Bool(true));
-        select.insert("name".to_string(), Value::Bool(true));
-        let rows = ctx
-            .service
-            .find_rows_and_hold_update_to_them(ctx.table, &mut update_by, &select)
-            .await?;
-        let new_name = extract_str(update_by.data.get("name"));
-        let fields: Vec<(String, String)> = rows
-            .into_iter()
-            .filter_map(|row| {
-                let pid = row.get("projectId").and_then(relation_id::read)?;
-                let name = new_name.clone().or_else(|| extract_str(row.get("name")))?;
-                (!name.trim().is_empty()).then_some((pid, name))
-            })
-            .collect();
-        if fields.is_empty() {
-            return Ok(OnUpdate::new(update_by));
-        }
-        Ok(OnUpdate::with_carry_forward(
-            update_by,
-            CarryForward::new(CustomFieldRenameCarry { fields, renames }),
-        ))
+        Ok(OnUpdate::new(update_by))
     }
 
     async fn on_update_success(
@@ -1157,10 +985,6 @@ impl ModelHooks for CustomFieldOptionRenameHooks {
         on_update: &mut OnUpdate,
         updated_ids: &[Uuid],
     ) -> Result<(), DbError> {
-        if let Some(carry) = on_update.carry_forward.take::<CustomFieldRenameCarry>() {
-            self.apply_dropdown_renames(ctx, &carry).await?;
-        }
-
         if !updated_ids.is_empty() {
             let mut project_id = on_update.update_by.props.normalized_tenant_id();
             if project_id.is_none() {
@@ -1183,100 +1007,6 @@ impl ModelHooks for CustomFieldOptionRenameHooks {
     }
 }
 
-impl CustomFieldOptionRenameHooks {
-    async fn apply_dropdown_renames(
-        &self,
-        ctx: HookContext<'_>,
-        carry: &CustomFieldRenameCarry,
-    ) -> Result<(), DbError> {
-        let Some(target_desc) = find_table(self.target_table) else {
-            return Ok(());
-        };
-        if let Some(pool) = self.postgres.as_ref() {
-            let tbl = quote_table_ident(target_desc.table_name)?;
-            for (pid_str, field_name) in &carry.fields {
-                let Ok(pid) = Uuid::parse_str(pid_str) else {
-                    continue;
-                };
-                let select_sql = format!(
-                    r#"SELECT "_id", "customFields" FROM {tbl}
-                       WHERE "projectId" = $1 AND "deletedAt" IS NULL
-                         AND "customFields" IS NOT NULL
-                         AND "customFields" ? $2"#
-                );
-                let rows: Vec<(Uuid, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(select_sql))
-                    .bind(pid)
-                    .bind(field_name)
-                    .fetch_all(pool)
-                    .await
-                    .map_err(|e| DbError::Database(e.to_string()))?;
-                for (row_id, mut cf) in rows {
-                    if let Some(obj) = cf.as_object_mut() {
-                        if let Some(existing) = obj.get(field_name) {
-                            if let Some(rewritten) =
-                                rewrite_custom_field_value(existing, &carry.renames)
-                            {
-                                obj.insert(field_name.clone(), rewritten);
-                                let update_sql = format!(
-                                    r#"UPDATE {tbl} SET "customFields" = $1, "updatedAt" = now()
-                                       WHERE "_id" = $2 AND "deletedAt" IS NULL"#
-                                );
-                                sqlx::query(sqlx::AssertSqlSafe(update_sql))
-                                    .bind(&cf)
-                                    .bind(row_id)
-                                    .execute(pool)
-                                    .await
-                                    .map_err(|e| DbError::Database(e.to_string()))?;
-                            }
-                        }
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        // In-memory fallback using PgService
-        let mut root = InteractionProps::root();
-        root.ignore_hooks = true;
-        for (pid_str, field_name) in &carry.fields {
-            let mut q = Map::new();
-            q.insert("projectId".to_string(), Value::String(pid_str.clone()));
-            let mut sel = Map::new();
-            sel.insert("_id".to_string(), Value::Bool(true));
-            sel.insert("customFields".to_string(), Value::Bool(true));
-            let found = ctx
-                .service
-                .find_by(target_desc, q, Some(&sel), None, 0, 10_000, &root, false)
-                .await?;
-            for row in found.rows {
-                let Some(row_id) = row.get("_id").and_then(relation_id::read) else {
-                    continue;
-                };
-                let Some(mut cf) = row.get("customFields").cloned() else {
-                    continue;
-                };
-                if let Some(obj) = cf.as_object_mut() {
-                    if let Some(existing) = obj.get(field_name) {
-                        if let Some(rewritten) =
-                            rewrite_custom_field_value(existing, &carry.renames)
-                        {
-                            obj.insert(field_name.clone(), rewritten);
-                            let mut uq = Map::new();
-                            uq.insert("_id".to_string(), Value::String(row_id));
-                            let mut patch = Map::new();
-                            patch.insert("customFields".to_string(), cf);
-                            ctx.service
-                                .update_by(target_desc, UpdateBy::new(uq, patch, root.clone()))
-                                .await?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1294,20 +1024,6 @@ mod tests {
         assert!(!is_shipped_secret_value(
             "a1b2c3d4-e5f6-4789-abcd-ef0123456789"
         ));
-    }
-
-    #[test]
-    fn totp_secret_validator_accepts_base32_and_otpauth_only() {
-        assert!(validate_totp_secret_value(Some(&json!("JBSWY3DPEHPK3PXP"))).is_ok());
-        assert!(validate_totp_secret_value(Some(&json!(
-            "otpauth://totp/OneUptime:test@example.com?secret=JBSWY3DPEHPK3PXP&issuer=OneUptime"
-        )))
-        .is_ok());
-        assert!(validate_totp_secret_value(Some(&json!("not-valid-base32!@#"))).is_err());
-        assert!(validate_totp_secret_value(Some(&json!(
-            "otpauth://hotp/Test?secret=JBSWY3DPEHPK3PXP"
-        )))
-        .is_err());
     }
 
     #[test]
@@ -1554,21 +1270,6 @@ mod tests {
     }
 
     #[test]
-    fn custom_field_option_rewrite_handles_single_and_multiselect() {
-        let mut renames = HashMap::new();
-        renames.insert("Old".to_string(), "New".to_string());
-        assert_eq!(
-            rewrite_custom_field_value(&json!("Old"), &renames),
-            Some(json!("New"))
-        );
-        assert_eq!(rewrite_custom_field_value(&json!("Keep"), &renames), None);
-        assert_eq!(
-            rewrite_custom_field_value(&json!(["Old", "Keep", "New"]), &renames),
-            Some(json!(["New", "Keep"]))
-        );
-    }
-
-    #[test]
     fn key_slug_metric_code_rename_and_validation_helpers_cover_edge_cases() {
         assert_eq!(
             extract_str(Some(&json!({ "value": "hi" }))).as_deref(),
@@ -1602,38 +1303,6 @@ mod tests {
         assert_eq!(
             unused_output_metric_name("Errors Rate", &taken),
             "errors_rate_3"
-        );
-
-        // parse_renamed_dropdown_options
-        assert_eq!(parse_renamed_dropdown_options(&Map::new()).ok(), Some(None));
-        let null_map = Map::from_iter([(RENAMED_DROPDOWN_OPTIONS_KEY.to_string(), Value::Null)]);
-        assert_eq!(parse_renamed_dropdown_options(&null_map).ok(), Some(None));
-        let bad_type = Map::from_iter([(RENAMED_DROPDOWN_OPTIONS_KEY.to_string(), json!("bad"))]);
-        assert!(parse_renamed_dropdown_options(&bad_type).is_err());
-        let too_many: Vec<Value> = (0..=MAX_DROPDOWN_OPTION_RENAMES)
-            .map(|i| json!({ "from": format!("a{i}"), "to": format!("b{i}") }))
-            .collect();
-        let big_map = Map::from_iter([(
-            RENAMED_DROPDOWN_OPTIONS_KEY.to_string(),
-            Value::Array(too_many),
-        )]);
-        assert!(parse_renamed_dropdown_options(&big_map).is_err());
-        let bad_entry =
-            Map::from_iter([(RENAMED_DROPDOWN_OPTIONS_KEY.to_string(), json!(["not-obj"]))]);
-        assert!(parse_renamed_dropdown_options(&bad_entry).is_err());
-        let bad_fields = Map::from_iter([(
-            RENAMED_DROPDOWN_OPTIONS_KEY.to_string(),
-            json!([{ "from": 1 }]),
-        )]);
-        assert!(parse_renamed_dropdown_options(&bad_fields).is_err());
-        let ok_map = Map::from_iter([(
-            RENAMED_DROPDOWN_OPTIONS_KEY.to_string(),
-            json!([{ "from": "A", "to": "B" }, { "from": "Same", "to": "Same" }]),
-        )]);
-        let parsed = parse_renamed_dropdown_options(&ok_map).ok().flatten();
-        assert_eq!(
-            parsed.and_then(|m| m.get("A").cloned()).as_deref(),
-            Some("B")
         );
 
         // Component key placeholder / blank refusal

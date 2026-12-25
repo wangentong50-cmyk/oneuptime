@@ -4,12 +4,14 @@
 //! (`ScheduledMaintenanceTemplateHooks`), and reminder rule hooks (`#14418`, `#14419`, `#14420`).
 
 pub(super) use super::moved_together::{self, Taken};
+use super::public_notes::{post_note_of_change, refuse_note_on_private_record};
 pub(super) use super::records::add_owners;
 pub(super) use super::role_feed_text::RoleCause;
 pub(super) use super::{
-    columns, id_of, is_project_member, is_set, moment_of, now_text, object, project_of, refuse,
-    table, IncidentsHookDeps,
+    columns, id_of, is_project_member, moment_of, now_text, object, project_of, refuse, table,
+    IncidentsHookDeps,
 };
+use crate::episode_causes::STATE_CHANGED_BY_EPISODE;
 pub(super) use crate::maintenance_phase::EventPhase;
 pub(super) use crate::maintenance_schedule::{
     parse_timezone, MaintenanceTemplateSchedule, RecurringInterval,
@@ -28,6 +30,7 @@ pub(super) use crate::state::{
 };
 pub(super) use crate::state_timeline::{StateTimelineEngine, StateTransitionSideEffects};
 pub(super) use async_trait::async_trait;
+use chrono::TimeDelta;
 pub(super) use chrono::{DateTime, Utc};
 pub(super) use ou_ai::investigation_grading::{start_grading_on_resolve, GradedSubject};
 pub(super) use ou_ai::ProjectLlm;
@@ -45,6 +48,7 @@ pub(super) use ou_model_hooks::feed::{GRAY_500, YELLOW_500};
 pub(super) use ou_model_hooks::incident_feed::FeedApiKeyActor;
 pub(super) use ou_model_hooks::owner_picks::{check_owners_picked_on_create, OwnerPicks};
 pub(super) use ou_model_hooks::record_entries::{display_number, RecordEntry, RecordFeeds};
+pub(super) use ou_model_hooks::report_schedule::{creator_timezone, to_timezone, DEFAULT_TIMEZONE};
 pub(super) use serde_json::{json, Map, Value};
 pub(super) use sqlx::PgPool;
 pub(super) use std::collections::HashSet;
@@ -54,13 +58,12 @@ pub(super) use uuid::Uuid;
 
 mod linked_alerts;
 mod model_hooks;
+mod unsaved;
 
 use linked_alerts::{follow_as_linked, resolve_incidents_of};
 pub(crate) use linked_alerts::{follow_incident, follow_incidents};
 pub(crate) use model_hooks::*;
-
-/// Root cause marker set on member timeline rows created by an episode state cascade.
-pub const STATE_CHANGED_BY_EPISODE: &str = "State changed because the episode state changed.";
+pub(crate) use unsaved::{Part, Unsaved};
 
 /// Registers `IncidentAlertHooks`, `ScheduledMaintenanceTemplateHooks`, and the three
 /// `*ReminderRule` hooks into `registry` via `register_additional`.
@@ -139,9 +142,11 @@ impl TimelineStateLock {
 
 /// Reads and permission-checks `privateNote`, `publicNote`, and `writtenRootCause` from
 /// `create_by.misc_data_props` BEFORE acquiring locks or inserting the timeline row.
-pub(crate) fn extract_and_check_state_change_side_effects(
+pub(crate) async fn extract_and_check_state_change_side_effects(
+    ctx: HookContext<'_>,
     record_kind: StateTimelineRecordKind,
     project_id: &str,
+    record_id: &str,
     misc: &Map<String, Value>,
     props: &InteractionProps,
 ) -> Result<StateTransitionSideEffects, DbError> {
@@ -172,102 +177,69 @@ pub(crate) fn extract_and_check_state_change_side_effects(
             other => DbError::BadData(other.to_string()),
         })?;
     }
+    refuse_note_on_private_record(ctx, record_kind, record_id, &effects).await?;
     Ok(effects)
 }
 
+/// A state change that was saved, with what was asked for besides.
+#[derive(Clone, Copy)]
+pub(crate) struct SavedStateChange<'a> {
+    pub(crate) kind: StateTimelineRecordKind,
+    pub(crate) project_id: &'a str,
+    pub(crate) record_id: &'a str,
+    /// The state the record moved to.
+    pub(crate) state_id: &'a str,
+    /// The change's row, and the create that wrote it.
+    pub(crate) row: &'a PgRow,
+    pub(crate) create_by: &'a CreateBy,
+    pub(crate) effects: &'a StateTransitionSideEffects,
+}
+
 /// Applies validated `privateNote`, `publicNote`, and `writtenRootCause` side effects
-/// through `ctx.service` as the caller (`caller_props`) so public note approval policies,
-/// feed items, and subscriber notifications all execute cleanly. Answers whether the written
-/// root cause was saved (`StateChangeRootCause.save`): the investigation of a record the change
-/// resolves is graded against it then.
+/// through `ctx.service` as whoever made the change, so public note approval policies,
+/// feed items, and subscriber notifications all execute cleanly. Answers what of them could not be
+/// saved: the investigation of a record the change resolves is graded against its root cause only
+/// when that was, and the change's own answer names the rest.
 pub(crate) async fn apply_state_change_side_effects(
     ctx: HookContext<'_>,
-    record_kind: StateTimelineRecordKind,
-    project_id: &str,
-    record_id: &str,
-    starts_at_val: Option<&Value>,
-    caller_props: &InteractionProps,
-    effects: &StateTransitionSideEffects,
-) -> bool {
+    change: SavedStateChange<'_>,
+) -> Unsaved {
+    let SavedStateChange {
+        kind: record_kind,
+        project_id,
+        record_id,
+        row,
+        create_by,
+        effects,
+        ..
+    } = change;
+    let caller_props = &create_by.props;
+    let mut unsaved = Unsaved::default();
     if project_id.is_empty() || record_id.is_empty() {
-        return false;
+        return unsaved;
     }
-    let mut is_root_cause_written = false;
-    let posted_at = starts_at_val
+    let posted_at = row
+        .get("startsAt")
         .filter(|v| !v.is_null())
         .cloned()
         .unwrap_or_else(|| json!(now_text()));
 
     // 1. Written root cause on parent record (Incident, Alert, IncidentEpisode, AlertEpisode).
-    if let Some(ref rc) = effects.written_root_cause {
-        let parent_table_name = match record_kind {
-            StateTimelineRecordKind::Incident => Some("Incident"),
-            StateTimelineRecordKind::Alert => Some("Alert"),
-            StateTimelineRecordKind::IncidentEpisode => Some("IncidentEpisode"),
-            StateTimelineRecordKind::AlertEpisode => Some("AlertEpisode"),
-            StateTimelineRecordKind::ScheduledMaintenance => None,
-        };
-        if let (Some(tbl_name), Ok(rec_uuid)) = (parent_table_name, Uuid::parse_str(record_id)) {
-            if let Ok(tbl) = table(tbl_name) {
-                let patch = object([("rootCause", json!(rc))]);
-                match ctx
-                    .service
-                    .update_one_by_id(tbl, rec_uuid, patch, None, caller_props)
-                    .await
-                {
-                    Ok(_) => is_root_cause_written = true,
-                    Err(err) => tracing::error!(
-                        table = tbl_name,
-                        record_id,
-                        project_id,
-                        error = %err,
-                        "Failed saving writtenRootCause side effect after state change"
-                    ),
-                }
-            }
+    if let Some(root_cause) = &effects.written_root_cause {
+        let saved = save_root_cause(ctx, &change, root_cause).await;
+        if let Err(error) = &saved {
+            tracing::error!(record_id, project_id, %error, "Failed saving writtenRootCause side effect after state change");
         }
+        unsaved.note(Part::RootCause, saved);
     }
 
     // 2. Public note posted as the caller so approval policies and subscriber notifications apply.
-    if let Some(ref note) = effects.public_note {
-        let public_note_target = match record_kind {
-            StateTimelineRecordKind::Incident => Some(("IncidentPublicNote", "incidentId")),
-            StateTimelineRecordKind::IncidentEpisode => {
-                Some(("IncidentEpisodePublicNote", "incidentEpisodeId"))
-            }
-            StateTimelineRecordKind::ScheduledMaintenance => {
-                Some(("ScheduledMaintenancePublicNote", "scheduledMaintenanceId"))
-            }
-            StateTimelineRecordKind::Alert | StateTimelineRecordKind::AlertEpisode => None,
-        };
-        if let Some((note_tbl_name, fk_col)) = public_note_target {
-            if let Ok(note_tbl) = table(note_tbl_name) {
-                let row = object([
-                    ("projectId", json!(project_id)),
-                    (fk_col, json!(record_id)),
-                    ("note", json!(note)),
-                    ("postedAt", posted_at.clone()),
-                ]);
-                if let Err(err) = ctx
-                    .service
-                    .create(note_tbl, row, caller_props, Vec::new())
-                    .await
-                {
-                    tracing::error!(
-                        table = note_tbl_name,
-                        record_id,
-                        project_id,
-                        error = %err,
-                        "Failed posting publicNote side effect after state change"
-                    );
-                }
-            }
-        }
-    }
+    let posted = post_note_of_change(ctx, &change, posted_at.clone()).await;
+    unsaved.note(Part::PublicNote, posted);
 
     // 3. Private / internal note posted as the caller.
-    if let Some(ref note) = effects.private_note {
-        let (note_tbl_name, fk_col) = match record_kind {
+    if let Some(note) = &effects.private_note {
+        let (notes, record_column) = match record_kind {
             StateTimelineRecordKind::Incident => ("IncidentInternalNote", "incidentId"),
             StateTimelineRecordKind::Alert => ("AlertInternalNote", "alertId"),
             StateTimelineRecordKind::IncidentEpisode => {
@@ -278,29 +250,53 @@ pub(crate) async fn apply_state_change_side_effects(
                 ("ScheduledMaintenanceInternalNote", "scheduledMaintenanceId")
             }
         };
-        if let Ok(note_tbl) = table(note_tbl_name) {
-            let row = object([
-                ("projectId", json!(project_id)),
-                (fk_col, json!(record_id)),
-                ("note", json!(note)),
-                ("postedAt", posted_at),
-            ]);
-            if let Err(err) = ctx
-                .service
-                .create(note_tbl, row, caller_props, Vec::new())
-                .await
-            {
-                tracing::error!(
-                    table = note_tbl_name,
-                    record_id,
-                    project_id,
-                    error = %err,
-                    "Failed posting privateNote side effect after state change"
-                );
+        let row = object([
+            ("projectId", json!(project_id)),
+            (record_column, json!(record_id)),
+            ("note", json!(note)),
+            ("postedAt", posted_at),
+        ]);
+        let posted = match table(notes) {
+            Ok(table) => {
+                let posting = ctx.service.create(table, row, caller_props, Vec::new());
+                posting.await.map(|_| ())
             }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = &posted {
+            tracing::error!(table = notes, record_id, project_id, %error, "Failed posting privateNote side effect after state change");
         }
+        unsaved.note(Part::PrivateNote, posted);
     }
-    is_root_cause_written
+    unsaved
+}
+
+/// Writes the root cause a change came with on its record, as whoever made the change. A
+/// maintenance event has none.
+async fn save_root_cause(
+    ctx: HookContext<'_>,
+    change: &SavedStateChange<'_>,
+    root_cause: &str,
+) -> Result<(), DbError> {
+    let records = match change.kind {
+        StateTimelineRecordKind::Incident => "Incident",
+        StateTimelineRecordKind::Alert => "Alert",
+        StateTimelineRecordKind::IncidentEpisode => "IncidentEpisode",
+        StateTimelineRecordKind::AlertEpisode => "AlertEpisode",
+        StateTimelineRecordKind::ScheduledMaintenance => return Ok(()),
+    };
+    let id = Uuid::parse_str(change.record_id)
+        .map_err(|_| DbError::BadData("The record of the change has no valid ID.".to_string()))?;
+    let written = object([("rootCause", json!(root_cause))]);
+    let by = &change.create_by.props;
+    let updating = ctx
+        .service
+        .update_one_by_id(table(records)?, id, written, None, by);
+    match updating.await? {
+        // Its writer may edit only records of their own, or of some labels, and not this one.
+        0 => refuse("You may not edit its root cause."),
+        _ => Ok(()),
+    }
 }
 
 /// What grading OneUptime AI's investigation of a record that a change resolves needs
@@ -369,7 +365,8 @@ pub(crate) struct IncidentStateFollowUp<'a> {
     pub(crate) new_state_id: Uuid,
     pub(crate) starts_at: DateTime<Utc>,
     pub(crate) had_before: bool,
-    pub(crate) actor_user_id: Option<&'a str>,
+    /// Who changed the state, when a member did.
+    pub(crate) changed_by_user_id: Option<Uuid>,
     /// The monitor whose own check changed the state, when that check decides its status.
     pub(crate) checked_monitor: Option<Uuid>,
     pub(crate) grading: &'a ResolveGrading,
@@ -394,7 +391,7 @@ pub(crate) async fn run_incident_state_change_follow_ups(
         new_state_id,
         starts_at,
         had_before,
-        actor_user_id,
+        changed_by_user_id,
         checked_monitor,
         grading,
     } = follow_up;
@@ -415,15 +412,21 @@ pub(crate) async fn run_incident_state_change_follow_ups(
         .map(|state| state.name.as_str())
         .unwrap_or_default();
     if had_before {
-        if let Some(uid) = actor_user_id.filter(|s| !s.is_empty()) {
-            if let Err(err) =
-                auto_assign_incident_commander(ctx, pool, project_id, incident_id, uid, state_name)
-                    .await
+        if let Some(user_id) = changed_by_user_id {
+            if let Err(err) = auto_assign_incident_commander(
+                ctx,
+                pool,
+                project_id,
+                incident_id,
+                user_id,
+                state_name,
+            )
+            .await
             {
                 tracing::error!(
                     project_id = %project_id,
                     incident_id = %incident_id,
-                    user_id = uid,
+                    %user_id,
                     error = %err,
                     "Failed auto-assigning Incident Commander"
                 );
@@ -578,9 +581,14 @@ pub(crate) async fn run_alert_state_change_follow_ups(
     stop_or_restart_reminders(pool, ReminderRecordKind::Alert, (project_id, alert_id)).await;
 }
 
+/// A record of an episode: its id, its state, and when the last entry of its timeline begins.
+type EpisodeRecordNow = (Uuid, Uuid, Option<DateTime<Utc>>);
+
 /// Cascades an `IncidentEpisode` or `AlertEpisode` state change down to all member
 /// incidents/alerts whose current state order is strictly earlier than the episode's target state:
-/// what moved. OneUptime moves them: their owners are not told of it (`isOwnerNotified`).
+/// what moved. OneUptime moves them: their owners are not told of it (`isOwnerNotified`). They
+/// move now, whatever time the episode's change is dated (`IncidentStatesChange`): what a record
+/// went through since then stays before it in its timeline.
 pub(crate) async fn cascade_episode_state_to_members(
     ctx: HookContext<'_>,
     pool: &PgPool,
@@ -588,7 +596,6 @@ pub(crate) async fn cascade_episode_state_to_members(
     project_id: Uuid,
     episode_id: Uuid,
     target_state_id: Uuid,
-    starts_at: DateTime<Utc>,
 ) -> Taken {
     let (
         state_table,
@@ -639,8 +646,10 @@ pub(crate) async fn cascade_episode_state_to_members(
         return Taken::default();
     };
 
-    let members: Vec<(Uuid, Uuid)> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        r#"SELECT r."_id", r."{rec_state_col}"
+    let members: Vec<EpisodeRecordNow> = match sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        r#"SELECT r."_id", r."{rec_state_col}",
+                  (SELECT MAX(entry."startsAt") FROM "{tl_table}" entry
+                   WHERE entry."{rec_col}" = r."_id" AND entry."deletedAt" IS NULL)
            FROM "{member_table}" m
            JOIN "{rec_table}" r
              ON r."_id" = m."{rec_col}" AND r."deletedAt" IS NULL
@@ -668,7 +677,6 @@ pub(crate) async fn cascade_episode_state_to_members(
         return Taken::default();
     };
     let root = InteractionProps::root();
-    let starts_iso = starts_at.to_rfc3339();
 
     let kinds = if is_incident {
         moved_together::INCIDENTS
@@ -676,7 +684,7 @@ pub(crate) async fn cascade_episode_state_to_members(
         moved_together::ALERTS
     };
     let move_all = async {
-        for (rec_id, current_state_id) in members {
+        for (rec_id, current_state_id, last_entry_at) in members {
             if current_state_id == target_state_id {
                 continue;
             }
@@ -692,10 +700,14 @@ pub(crate) async fn cascade_episode_state_to_members(
                 ("projectId", json!(project_id.to_string())),
                 (rec_col, json!(rec_id.to_string())),
                 (tl_state_col, json!(target_state_id.to_string())),
-                ("startsAt", json!(&starts_iso)),
                 ("rootCause", json!(STATE_CHANGED_BY_EPISODE)),
                 ("isOwnerNotified", json!(true)),
             ]);
+            // One whose last entry begins later than now moves right after that one.
+            if let Some(last) = last_entry_at.filter(|at| *at > Utc::now()) {
+                let after = last + TimeDelta::milliseconds(1);
+                row.insert("startsAt".to_string(), json!(after.to_rfc3339()));
+            }
             if is_incident {
                 row.insert(
                     "shouldStatusPageSubscribersBeNotified".to_string(),
@@ -761,7 +773,7 @@ pub(crate) async fn run_maintenance_state_change_follow_ups(
     let is_built_in = EventPhase::by_flags(target).is_some();
 
     if phase != EventPhase::NotStarted {
-        if let Err(err) = sqlx::query(
+        let cleared = sqlx::query(
             r#"UPDATE "ScheduledMaintenance"
                SET "nextSubscriberNotificationBeforeTheEventAt" = NULL,
                    "updatedAt" = NOW()
@@ -773,13 +785,20 @@ pub(crate) async fn run_maintenance_state_change_follow_ups(
         .bind(event_id)
         .bind(project_id)
         .execute(pool)
-        .await
-        {
-            tracing::error!(
+        .await;
+        match cleared {
+            Ok(cleared) if cleared.rows_affected() == 0 => {}
+            Ok(_) => {
+                let columns = ["nextSubscriberNotificationBeforeTheEventAt"];
+                (ctx.service)
+                    .announce_update("ScheduledMaintenance", &[event_id], &columns)
+                    .await;
+            }
+            Err(err) => tracing::error!(
                 event_id = %event_id,
                 error = %err,
                 "Failed clearing nextSubscriberNotificationBeforeTheEventAt on maintenance start"
-            );
+            ),
         }
     }
 
@@ -841,12 +860,9 @@ async fn auto_assign_incident_commander(
     pool: &PgPool,
     project_id: Uuid,
     incident_id: Uuid,
-    user_id: &str,
+    user_id: Uuid,
     state_name: &str,
 ) -> Result<(), DbError> {
-    let Ok(user_uuid) = Uuid::parse_str(user_id) else {
-        return Ok(());
-    };
     let primary_role_id: Option<Uuid> = sqlx::query_scalar(
         r#"SELECT "_id"
            FROM "IncidentRole"
@@ -883,27 +899,48 @@ async fn auto_assign_incident_commander(
         return Ok(());
     }
 
-    // Do not reassign someone who already holds a role on this incident.
-    let user_has_role: bool = sqlx::query_scalar(
+    // Somebody who holds a role on the incident keeps it, and is not made its commander too: a
+    // Scribe who resolves it stays its Scribe. A role a policy gave them as it paged them about
+    // the incident, or about an episode it is in, does not count: being paged is not taking a
+    // part, so whoever acknowledges first takes command
+    // (`OnCallPolicyIncidentRole.getRoleIdsGivenByPages`).
+    let holds_role_of_their_own: bool = sqlx::query_scalar(
         r#"SELECT EXISTS(
-               SELECT 1 FROM "IncidentMember"
-               WHERE "projectId" = $1
-                 AND "incidentId" = $2
-                 AND "userId" = $3
-                 AND "deletedAt" IS NULL
+               SELECT 1 FROM "IncidentMember" held
+               WHERE held."projectId" = $1
+                 AND held."incidentId" = $2
+                 AND held."userId" = $3
+                 AND held."deletedAt" IS NULL
+                 AND NOT EXISTS(
+                     SELECT 1 FROM "UserOnCallLog" page
+                     JOIN "OnCallDutyPolicy" policy
+                       ON policy."_id" = page."onCallDutyPolicyId"
+                      AND policy."projectId" = $1
+                      AND policy."deletedAt" IS NULL
+                     WHERE page."projectId" = $1
+                       AND page."userId" = $3
+                       AND page."deletedAt" IS NULL
+                       AND policy."incidentRoleId" = held."incidentRoleId"
+                       AND (page."triggeredByIncidentId" = $2
+                            OR page."triggeredByIncidentEpisodeId" IN (
+                                SELECT "incidentEpisodeId" FROM "IncidentEpisodeMember"
+                                WHERE "projectId" = $1
+                                  AND "incidentId" = $2
+                                  AND "deletedAt" IS NULL))
+                 )
            )"#,
     )
     .bind(project_id)
     .bind(incident_id)
-    .bind(user_uuid)
+    .bind(user_id)
     .fetch_one(pool)
     .await
     .map_err(|e| DbError::Database(e.to_string()))?;
-    if user_has_role {
+    if holds_role_of_their_own {
         return Ok(());
     }
 
-    if !is_project_member(ctx, &project_id.to_string(), user_id).await? {
+    if !is_project_member(ctx, &project_id.to_string(), &user_id.to_string()).await? {
         return Ok(());
     }
 

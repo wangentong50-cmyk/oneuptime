@@ -2,9 +2,9 @@
 //! link_pages + paging_feed::run_text sweep for `#16204`.
 
 use crate::escalation::{
-    DirectPageAbout, DirectPageRequest, DirectPageTargets, EscalationEngine, ExecutionLogRecord,
-    ExecutionLogTimelineRecord, NotDeliveredLevel, OnCallDutyPolicyStatus, RunPlace,
-    TriggeredRecordKind, UserOnCallLogRecord, UserOnCallLogTimelineRecord,
+    DirectPageAbout, DirectPageAsk, DirectPageRequest, DirectPageTargets, EscalationEngine,
+    ExecutionLogRecord, ExecutionLogTimelineRecord, NotDeliveredLevel, OnCallDutyPolicyStatus,
+    RunPlace, TriggeredRecordKind, UserOnCallLogRecord, UserOnCallLogTimelineRecord,
     RUN_WENT_THROUGH_EVERY_RULE_MESSAGE,
 };
 use crate::fire_drill::{build_who_is_told_from_monitor, MonitorWhoIsToldContext};
@@ -475,6 +475,8 @@ fn make_exec_log(
         is_observer_page: false,
         triggered_by_workflow_id: None,
         triggered_by_workflow_name: None,
+        triggered_by_user_id: None,
+        page_again_number: 0,
     }
 }
 
@@ -587,9 +589,10 @@ async fn wave13_escalation_direct_page_default_store_and_pure_helpers() -> TestR
         .advance_from_undelivered(
             &undel_run.id,
             &NotDeliveredLevel {
-                rule_id: rule1_id.clone(),
-                wait_ends_at: now + Duration::minutes(9),
+                place: undel_run.place(),
+                is_escalated: false,
             },
+            None,
         )
         .await?;
     assert!(undel_adv.claimed);
@@ -686,6 +689,7 @@ async fn wave13_escalation_direct_page_default_store_and_pure_helpers() -> TestR
                 team_ids: vec![Uuid::new_v4().to_string()],
                 schedule_ids: Vec::new(),
             },
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: false,
         })
@@ -706,6 +710,7 @@ async fn wave13_escalation_direct_page_default_store_and_pure_helpers() -> TestR
                 team_ids: Vec::new(),
                 schedule_ids: Vec::new(),
             },
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: false,
         })

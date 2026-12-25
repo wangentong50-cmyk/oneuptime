@@ -425,8 +425,8 @@ impl CallFailure {
 
     /// The error the caller is given, as Node rethrows it: a provider's refusal, a
     /// configuration the call cannot be made on, a blocked address or no answer is bad data
-    /// (`BadDataException`); the LLM client's other failures are a server error, as
-    /// [`crate::AiError`] says them.
+    /// (`BadDataException`); the LLM client's other failures are a server error in its words
+    /// (`APIException`).
     fn into_db_error(self) -> DbError {
         let message = self.message();
         match self {
@@ -437,7 +437,7 @@ impl CallFailure {
                 | LlmError::Unanswered(_)
                 | LlmError::ProviderHttp { .. },
             ) => DbError::BadData(message),
-            Self::Llm(_) => DbError::Database(message),
+            Self::Llm(_) => DbError::Failed(message),
         }
     }
 }
@@ -1150,7 +1150,7 @@ impl AiService {
             self.projects
                 .deduct_ai_balance(request.project_id, total_cost)
                 .await?;
-            tokio::spawn(after_billed_call(
+            ou_runtime::requests::spawn(after_billed_call(
                 self.billing.clone(),
                 Arc::clone(&self.projects),
                 Arc::clone(&self.notifier),

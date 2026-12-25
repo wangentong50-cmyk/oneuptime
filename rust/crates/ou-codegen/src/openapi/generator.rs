@@ -4,8 +4,8 @@ use bytes::Bytes;
 use ou_schema_ir::{
     api_resource_category, is_after_create_column_kept_from_updates,
     is_pg_column_required_in_create_schema, is_pg_relation_required_in_create_schema,
-    is_valid_openapi_spec_group, table_matches_openapi_groups, ChTableDescriptor,
-    PgTableDescriptor, CH_TABLES, PG_TABLES,
+    openapi_spec_group, table_matches_openapi_groups, ChTableDescriptor, PgTableDescriptor,
+    CH_TABLES, PG_TABLES,
 };
 use std::collections::BTreeMap;
 
@@ -299,7 +299,7 @@ pub fn generate_openapi_spec(
 ) -> Result<GeneratedOpenApiSpec, OpenApiError> {
     if let Some(ref groups) = options.groups {
         for g in groups {
-            if !is_valid_openapi_spec_group(g) {
+            if openapi_spec_group(g).is_none() {
                 return Err(OpenApiError::UnknownGroup(g.clone()));
             }
         }
@@ -496,7 +496,7 @@ fn emit_pg_model(
     };
     let base = normalize_crud_path(raw_base);
     let schema_name = table.table_name;
-    let tag_name = api_singular_name(table.table_name, table.singular_name);
+    let tag_name = api_singular_name(table);
     tags.push(build_pg_model_tag(table, cat, tag_name));
     let meta = insert_pg_model_schemas(table, version, &flags, schemas);
     insert_read_paths(&base, schema_name, tag_name, &flags, &meta, paths);
@@ -585,12 +585,12 @@ fn insert_pg_model_schemas(
                     serde_json::json!({ "$ref": pg_query_filter_ref(col) }),
                 );
                 select_props.insert(name(), serde_json::json!({ "type": "boolean" }));
-                if is_sortable_pg_column(col) {
+                if col.is_sortable() {
                     sort_props.insert(name(), sort_order.clone());
                 }
             }
         }
-        if col.primary || col.hide_column_in_documentation || is_written_only_by_oneuptime(col) {
+        if col.primary || col.hide_column_in_documentation || col.is_written_only_by_oneuptime() {
             continue;
         }
         let is_open_to =
@@ -1157,16 +1157,6 @@ fn emit_ch_model(
     insert_write_paths(&base, schema_name, tag_name, &flags, &meta, paths);
 }
 
-/// Whether a list of a telemetry table may be sorted by `col`: it holds one value, not a list or
-/// a map.
-fn is_sortable_ch_column(col: &ChColumnDescriptor) -> bool {
-    !col.column_type.starts_with("Array")
-        && !matches!(
-            col.column_type,
-            "JSON" | "JSON Array" | "Map(String, String)"
-        )
-}
-
 /// Whether a list of a telemetry table may be grouped by `col`: its values repeat, as a name's
 /// do and a measured number's or a moment's do not.
 fn is_groupable_ch_column(col: &ChColumnDescriptor) -> bool {
@@ -1205,7 +1195,7 @@ fn insert_ch_model_schemas(
                 serde_json::json!({ "$ref": ch_query_filter_ref(col) }),
             );
             select_props.insert(name(), boolean());
-            if is_sortable_ch_column(col) {
+            if col.is_sortable() {
                 sort_props.insert(
                     name(),
                     serde_json::json!({ "$ref": "#/components/schemas/SortOrder" }),

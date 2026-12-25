@@ -1,6 +1,10 @@
 //! TeamMemberHooks and membership/invitation lifecycle.
 
+use super::invited_name::name_unclaimed_account;
+use super::invited_phone::{add_invited_phone, read_invited_phone, InvitedPhone};
 use super::*;
+use ou_auth::joined_and_left::{joins_with, tell_who_left, Leaver, MemberJoined};
+use ou_model_hooks::state_changes::in_background;
 
 /// Set to `false` in the `miscDataProps` of OneUptime's own create of a pending membership: no
 /// invitation email goes. SCIM invites somebody into several teams, and mails them once
@@ -138,6 +142,9 @@ impl TeamMemberHooks {
 
 pub(super) struct TeamMemberCreateCarry {
     pub(super) permit: Option<InvitationPermit>,
+    pub(super) phone: Option<InvitedPhone>,
+    /// The name typed for an account that was there already.
+    pub(super) name: Option<String>,
 }
 
 pub(super) fn invitation_limit_refusal(error: AuthError) -> DbError {
@@ -462,6 +469,8 @@ impl ModelHooks for TeamMemberHooks {
             }
         }
 
+        let invited_phone = read_invited_phone(&create_by)?;
+
         // Look up existing user by email BEFORE seat-limit checks (so refused invites
         // never leave an orphan User row behind, matching `TeamMemberService.onBeforeCreate`).
         let (mut target_user_id, invitation_address) =
@@ -571,10 +580,20 @@ impl ModelHooks for TeamMemberHooks {
         };
 
         // Create a placeholder User account if invited by email and no account exists yet.
+        let mut is_new_account = false;
         if target_user_id.is_none() {
             if let Some(ref email) = invited_email {
-                match create_placeholder_invited_user(ctx, email, invited_name.as_deref()).await {
-                    Ok(created_id) => target_user_id = created_id,
+                let invitee = NewAccount {
+                    email,
+                    name: invited_name.as_deref(),
+                    phone: invited_phone.as_deref(),
+                    invited_by: create_by.props.user_id.as_deref(),
+                };
+                match create_placeholder_invited_user(ctx, invitee).await {
+                    Ok(created_id) => {
+                        is_new_account = created_id.is_some();
+                        target_user_id = created_id;
+                    }
                     Err(err) => {
                         if let (Some(ref limits), Some(permit)) =
                             (&self.message_limits, invitation_permit)
@@ -621,15 +640,17 @@ impl ModelHooks for TeamMemberHooks {
             create_by.data.remove("inviteeEmail");
         }
 
-        match invitation_permit {
-            Some(permit) => Ok(OnCreate::with_carry_forward(
-                create_by,
-                CarryForward::new(TeamMemberCreateCarry {
-                    permit: Some(permit),
+        Ok(OnCreate::with_carry_forward(
+            create_by,
+            CarryForward::new(TeamMemberCreateCarry {
+                permit: invitation_permit,
+                phone: invited_phone.map(|number| InvitedPhone {
+                    number,
+                    is_new_account,
                 }),
-            )),
-            None => Ok(OnCreate::new(create_by)),
-        }
+                name: invited_name.filter(|_| invited_email.is_some() && !is_new_account),
+            }),
+        ))
     }
 
     async fn on_create_error(
@@ -655,10 +676,12 @@ impl ModelHooks for TeamMemberHooks {
         on_create: &mut OnCreate,
         mut created: PgRow,
     ) -> Result<PgRow, DbError> {
-        let invitation_permit = on_create
+        let (invitation_permit, invited_phone, invited_name) = on_create
             .carry_forward
             .take::<TeamMemberCreateCarry>()
-            .and_then(|carry| carry.permit);
+            .map_or((None, None, None), |carry| {
+                (carry.permit, carry.phone, carry.name)
+            });
         let project_id = created
             .get("projectId")
             .and_then(ou_db_pg::relation_id::read);
@@ -674,8 +697,10 @@ impl ModelHooks for TeamMemberHooks {
         }
 
         if let (Some(ref project_id), Some(ref user_id)) = (&project_id, &user_id) {
+            let mut accepted_invitations = 0;
             if is_accepted {
-                accept_pending_invitations_in_project(&ctx, project_id, user_id).await;
+                accepted_invitations =
+                    accept_pending_invitations_in_project(&ctx, project_id, user_id).await;
             }
             self.refresh_permissions(user_id, project_id).await;
             if is_accepted {
@@ -691,12 +716,25 @@ impl ModelHooks for TeamMemberHooks {
                     );
                 }
                 open_on_call_time_logs_of_member(&ctx, project_id, user_id).await;
+                // Whoever had only invitations until now was no member: they join the project.
+                let membership = created
+                    .get("_id")
+                    .and_then(ou_db_pg::relation_id::read)
+                    .filter(|_| accepted_invitations == 0);
+                tell_who_joined(&ctx, project_id, user_id, membership.as_deref()).await;
                 // A public note waiting for a step that names the team asks them too.
                 if let Ok(project) = Uuid::parse_str(project_id.trim()) {
                     self.public_note_approver_reconciler
                         .after_team_members_changed(&[project])
                         .await;
                 }
+            }
+            if let Some(phone) = invited_phone.filter(|it| it.is_new_account || is_accepted) {
+                let inviter = &on_create.create_by.props;
+                add_invited_phone(ctx, &phone, project_id, user_id, inviter).await;
+            }
+            if let (Some(name), Some(pool)) = (invited_name, ctx.service.primary_pool()) {
+                in_background(name_unclaimed_account(pool.clone(), user_id.clone(), name)).await;
             }
         }
 
@@ -958,7 +996,7 @@ impl ModelHooks for TeamMemberHooks {
             .collect();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut approver_change_projects: BTreeSet<Uuid> = BTreeSet::new();
-        for (row_id, project_id, user_id, was_accepted) in carry.rows {
+        for &(ref row_id, ref project_id, ref user_id, was_accepted) in &carry.rows {
             if !updated_set.contains(&row_id.to_ascii_lowercase()) {
                 continue;
             }
@@ -975,17 +1013,15 @@ impl ModelHooks for TeamMemberHooks {
             if !seen.insert(key) {
                 continue;
             }
+            let joins = carry.joins_project(&ctx, project_id, user_id).await;
             if carry.became_accepted {
-                accept_pending_invitations_in_project(&ctx, &project_id, &user_id).await;
+                accept_pending_invitations_in_project(&ctx, project_id, user_id).await;
             }
-            self.refresh_permissions(&user_id, &project_id).await;
+            self.refresh_permissions(user_id, project_id).await;
             if carry.became_accepted {
-                if let Err(err) = seed_default_notification_settings_via_service(
-                    ctx.service,
-                    &project_id,
-                    &user_id,
-                )
-                .await
+                if let Err(err) =
+                    seed_default_notification_settings_via_service(ctx.service, project_id, user_id)
+                        .await
                 {
                     warn!(
                         project_id = %project_id,
@@ -994,7 +1030,10 @@ impl ModelHooks for TeamMemberHooks {
                         "failed to seed default notification settings on invitation acceptance"
                     );
                 }
-                open_on_call_time_logs_of_member(&ctx, &project_id, &user_id).await;
+                open_on_call_time_logs_of_member(&ctx, project_id, user_id).await;
+            }
+            if joins {
+                tell_who_joined(&ctx, project_id, user_id, None).await;
             }
         }
         // The notes waiting for a step that names one of these teams ask who is in it now.
@@ -1154,6 +1193,12 @@ impl ModelHooks for TeamMemberHooks {
             )
             .await;
         }
+        // Whoever stays in the project hears which on-call policies no longer page them.
+        if let Some(pool) = ctx.service.primary_pool() {
+            for (project, leavers) in leavers_of_teams(&removed) {
+                tell_who_left(pool, project, leavers).await;
+            }
+        }
         Ok(())
     }
 
@@ -1213,13 +1258,87 @@ pub(super) async fn check_acceptance_change(
     Ok(())
 }
 
+impl TeamMemberUpdateCarry {
+    /// Whether `user_id` joins `project_id` with the invitations this update accepts. Asked before
+    /// the others they have there are accepted too.
+    async fn joins_project(&self, ctx: &HookContext<'_>, project_id: &str, user_id: &str) -> bool {
+        let (true, Some(pool), Ok(project), Ok(user)) = (
+            self.became_accepted,
+            ctx.service.primary_pool(),
+            Uuid::parse_str(project_id.trim()),
+            Uuid::parse_str(user_id.trim()),
+        ) else {
+            return false;
+        };
+        let accepted: Vec<Uuid> = self
+            .rows
+            .iter()
+            .filter(|(_, of_project, of_user, was_accepted)| {
+                !was_accepted
+                    && of_project.eq_ignore_ascii_case(project_id)
+                    && of_user.eq_ignore_ascii_case(user_id)
+            })
+            .filter_map(|(id, ..)| Uuid::parse_str(id.trim()).ok())
+            .collect();
+        joins_with(pool, project, user, &accepted).await
+    }
+}
+
+/// Tells somebody who is a member now, through the settings they have by now, which on-call
+/// policies page them from now on. `membership` is the one of a team that they were given without
+/// an invitation.
+async fn tell_who_joined(
+    ctx: &HookContext<'_>,
+    project_id: &str,
+    user_id: &str,
+    membership: Option<&str>,
+) {
+    if let (Some(pool), Ok(project_id), Ok(user_id)) = (
+        ctx.service.primary_pool(),
+        Uuid::parse_str(project_id.trim()),
+        Uuid::parse_str(user_id.trim()),
+    ) {
+        let joined = MemberJoined {
+            project_id,
+            user_id,
+            membership_id: membership.and_then(|id| Uuid::parse_str(id.trim()).ok()),
+        };
+        joined.queue(pool).await;
+    }
+}
+
+/// Who left which teams of each project, of the memberships a delete `removed`: an invitation
+/// that was taken back paged nobody.
+fn leavers_of_teams(removed: &[DeletedTeamMemberSnapshot]) -> BTreeMap<Uuid, Vec<Leaver>> {
+    let mut projects: BTreeMap<Uuid, Vec<Leaver>> = BTreeMap::new();
+    for member in removed.iter().filter(|it| it.has_accepted_invitation) {
+        let id = |text: &str| Uuid::parse_str(text.trim()).ok();
+        let (Some(project), Some(user_id), Some(team)) = (
+            id(&member.project_id),
+            id(&member.user_id),
+            member.team_id.as_deref().and_then(id),
+        ) else {
+            continue;
+        };
+        let leavers = projects.entry(project).or_default();
+        match leavers.iter_mut().find(|leaver| leaver.user_id == user_id) {
+            Some(leaver) => leaver.team_ids.push(team),
+            None => leavers.push(Leaver {
+                user_id,
+                team_ids: vec![team],
+            }),
+        }
+    }
+    projects
+}
+
 /// Accepts every remaining pending `TeamMember` invitation for `(user_id, project_id)`
-/// (`TeamMemberService.acceptPendingInvitationsInProject`). Best effort: logs on error.
+/// (`TeamMemberService.acceptPendingInvitationsInProject`): how many. Best effort: logs on error.
 async fn accept_pending_invitations_in_project(
     ctx: &HookContext<'_>,
     project_id: &str,
     user_id: &str,
-) {
+) -> u64 {
     let mut query = Map::new();
     query.insert(
         "projectId".to_string(),
@@ -1237,19 +1356,24 @@ async fn accept_pending_invitations_in_project(
 
     let mut update_by = UpdateBy::new(query, data, InteractionProps::root_no_hooks());
     update_by.limit = ou_wire::LIMIT_PER_PROJECT;
-    if let Err(err) = ctx.service.update_by(ctx.table, update_by).await {
-        warn!(
-            project_id = %project_id,
-            user_id = %user_id,
-            error = %err,
-            "failed to accept sibling pending TeamMember invitations in project"
-        );
+    match ctx.service.update_by(ctx.table, update_by).await {
+        Ok(accepted) => accepted,
+        Err(err) => {
+            warn!(
+                project_id = %project_id,
+                user_id = %user_id,
+                error = %err,
+                "failed to accept sibling pending TeamMember invitations in project"
+            );
+            0
+        }
     }
 }
 
 /// Opens missing `OnCallDutyPolicyTimeLog` entries for every escalation rule that now pages
 /// `(project_id, user_id)` — by direct user, accepted team, or current roster schedule
-/// (`EscalationRuleReach.openTimeLogsOfMember`). Best effort: logs on error.
+/// (`EscalationRuleReach.openTimeLogsOfMember`). A rule of an archived policy pages nobody.
+/// Best effort: logs on error.
 async fn open_on_call_time_logs_of_member(ctx: &HookContext<'_>, project_id: &str, user_id: &str) {
     let Some(pool) = ctx.service.primary_pool() else {
         return;
@@ -1288,9 +1412,11 @@ async fn open_on_call_time_logs_of_member(ctx: &HookContext<'_>, project_id: &st
 
     // 2a. Direct user escalation rules.
     if let Ok(user_rules) = sqlx::query_as::<_, (Uuid, Uuid)>(
-        r#"SELECT "onCallDutyPolicyId", "onCallDutyPolicyEscalationRuleId"
-           FROM "OnCallDutyPolicyEscalationRuleUser"
-           WHERE "projectId" = $1 AND "userId" = $2 AND "deletedAt" IS NULL"#,
+        r#"SELECT r."onCallDutyPolicyId", r."onCallDutyPolicyEscalationRuleId"
+           FROM "OnCallDutyPolicyEscalationRuleUser" r
+           JOIN "OnCallDutyPolicy" p
+             ON p."_id" = r."onCallDutyPolicyId" AND NOT p."isArchived"
+           WHERE r."projectId" = $1 AND r."userId" = $2 AND r."deletedAt" IS NULL"#,
     )
     .bind(pid)
     .bind(uid)
@@ -1305,11 +1431,13 @@ async fn open_on_call_time_logs_of_member(ctx: &HookContext<'_>, project_id: &st
     // 2b. Team escalation rules for accepted teams.
     if !team_ids.is_empty() {
         if let Ok(team_rules) = sqlx::query_as::<_, (Uuid, Uuid, Uuid)>(
-            r#"SELECT "onCallDutyPolicyId", "onCallDutyPolicyEscalationRuleId", "teamId"
-               FROM "OnCallDutyPolicyEscalationRuleTeam"
-               WHERE "projectId" = $1
-                 AND "teamId" = ANY($2::uuid[])
-                 AND "deletedAt" IS NULL"#,
+            r#"SELECT r."onCallDutyPolicyId", r."onCallDutyPolicyEscalationRuleId", r."teamId"
+               FROM "OnCallDutyPolicyEscalationRuleTeam" r
+               JOIN "OnCallDutyPolicy" p
+                 ON p."_id" = r."onCallDutyPolicyId" AND NOT p."isArchived"
+               WHERE r."projectId" = $1
+                 AND r."teamId" = ANY($2::uuid[])
+                 AND r."deletedAt" IS NULL"#,
         )
         .bind(pid)
         .bind(&team_ids)
@@ -1328,6 +1456,8 @@ async fn open_on_call_time_logs_of_member(ctx: &HookContext<'_>, project_id: &st
                   r."onCallDutyPolicyEscalationRuleId",
                   r."onCallDutyPolicyScheduleId"
            FROM "OnCallDutyPolicyEscalationRuleSchedule" r
+           JOIN "OnCallDutyPolicy" p
+             ON p."_id" = r."onCallDutyPolicyId" AND NOT p."isArchived"
            JOIN "OnCallDutyPolicySchedule" s
              ON s."_id" = r."onCallDutyPolicyScheduleId"
            WHERE r."projectId" = $1
@@ -1724,11 +1854,19 @@ async fn check_project_seat_limits(
     Ok(())
 }
 
+/// The account of an invited person who has none.
+struct NewAccount<'a> {
+    email: &'a str,
+    name: Option<&'a str>,
+    phone: Option<&'a str>,
+    invited_by: Option<&'a str>,
+}
+
 async fn create_placeholder_invited_user(
     ctx: HookContext<'_>,
-    email: &str,
-    invited_name: Option<&str>,
+    account: NewAccount<'_>,
 ) -> Result<Option<String>, DbError> {
+    let NewAccount { email, name, .. } = account;
     let Some(user_table) = find_table("User") else {
         return Ok(None);
     };
@@ -1736,10 +1874,18 @@ async fn create_placeholder_invited_user(
     user_data.insert("email".to_string(), Value::String(email.to_string()));
     user_data.insert("isEmailVerified".to_string(), Value::Bool(false));
     user_data.insert("isMasterAdmin".to_string(), Value::Bool(false));
-    if let Some(name) = invited_name {
+    if let Some(name) = name {
         user_data.insert("name".to_string(), Value::String(name.to_string()));
     }
-    let slug_base: String = invited_name
+    if let Some(phone) = account.phone {
+        user_data.insert("companyPhoneNumber".to_string(), json!(phone));
+        let typed_by_admin = "isCompanyPhoneNumberAddedByAdmin".to_string();
+        user_data.insert(typed_by_admin, Value::Bool(true));
+    }
+    if let Some(inviter) = account.invited_by {
+        user_data.insert("createdByUserId".to_string(), json!(inviter));
+    }
+    let slug_base: String = name
         .unwrap_or_else(|| email.split('@').next().unwrap_or("user"))
         .chars()
         .map(|c| {

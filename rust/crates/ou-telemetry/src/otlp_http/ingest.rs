@@ -23,10 +23,10 @@ impl OtlpIngestService {
         cfg: &ProjectPipelineConfig,
         now: DateTime<Utc>,
     ) -> Result<(RowMaterializeContext, ResolvedPrimaryEntity), IngestProcessError> {
-        let res_map = resource_attr_map(resource);
-        let (mut entity_keys, mut scalar_entity_keys) =
-            extract_resource_entity_keys(project_id, &res_map);
         let attributes = resource.map_or(&[][..], |r| r.attributes.as_slice());
+        let texts = attribute_texts(attributes);
+        let (mut entity_keys, mut scalar_entity_keys) =
+            extract_resource_entity_keys(project_id, &texts);
         let resolved = self
             .service_resolver
             .resolve_primary_entity(project_id, attributes, filing, batch)
@@ -84,7 +84,7 @@ impl OtlpIngestService {
         if let Some(pool) = self.service_resolver.pg_pool() {
             let mut registry_entities = extract_registry_entities(
                 project_id,
-                &res_map,
+                &texts,
                 attributes,
                 resolved.entity.entity_type,
                 &resolved.entity.id,
@@ -92,21 +92,10 @@ impl OtlpIngestService {
             );
             // Nor is the collector's machine minted into the inventory from a database's rows.
             if describes_database {
-                registry_entities.retain(|entity| entity.entity_type != EntityType::Host);
+                registry_entities.retain(|item| item.entity.entity_type != EntityType::Host);
             }
             if !registry_entities.is_empty() {
-                let mut sig_parts: Vec<String> = registry_entities
-                    .iter()
-                    .map(|e| {
-                        if e.link_only {
-                            format!("L:{}:{}", e.entity_type.as_str(), e.entity_key)
-                        } else {
-                            e.entity_key.clone()
-                        }
-                    })
-                    .collect();
-                sig_parts.sort();
-                let sig = sig_parts.join(",");
+                let sig = registry_signature(&registry_entities, attributes);
                 if self
                     .service_resolver
                     .claim_entity_registry_fence(project_id, &sig)
@@ -555,7 +544,8 @@ impl OtlpIngestService {
         req: Cow<'_, OtlpTracesRequest>,
         service_name_header: Option<&str>,
     ) -> Result<IngestResultStats, IngestProcessError> {
-        let req = as_kept(req, &authorized.policy);
+        // What its key makes of a request comes after, so that a pinned service keeps its name.
+        let req = as_kept(repair_request(req), &authorized.policy);
         let mut meter = self.meter(authorized, BudgetSignal::Traces).await;
         let stored = self
             .store_traces(authorized, &req, service_name_header, &mut meter)
@@ -629,6 +619,7 @@ impl OtlpIngestService {
                         stats.dropped_rows += 1;
                         continue;
                     }
+                    let is_openstack = is_openstack_span(&row);
 
                     // Extract first-class LLM/GenAI columns BEFORE drop filters so
                     // drop filters and pipeline filters can match on `isLlmSpan`,
@@ -660,7 +651,9 @@ impl OtlpIngestService {
                     );
                     db_keys.append_to_span(&mut row);
                     msg_keys.append_to_span(&mut row);
-                    os_keys.append_to_span(&mut row);
+                    if is_openstack {
+                        os_keys.append_to_span(&mut row);
+                    }
 
                     let status_bucket = span_status_retention_bucket(row.status_code.unwrap_or(0));
                     let row_retention = resolve_telemetry_retention_days(

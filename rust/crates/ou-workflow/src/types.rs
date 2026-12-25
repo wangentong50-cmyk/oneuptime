@@ -1,7 +1,10 @@
 //! Shared workflow domain types, graph model, Run-As authority hierarchy,
 //! durable resume state, and error types.
 
+use crate::step_trace::WorkflowStepTrace;
 use chrono::{DateTime, Utc};
+use ou_config::js_json::{self, JsObject, JsValue};
+use ou_wire::storable_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -78,6 +81,23 @@ pub enum WorkflowError {
     /// Caller lacks permission or Run-As authority.
     #[error("{0}")]
     NotAuthorized(String),
+    /// A create or an update gives a value to a column its caller may not write
+    /// (`ColumnWriteRefusedException`).
+    #[error("{message}")]
+    ColumnRefused {
+        /// The column.
+        column: String,
+        /// Why, and who may write it.
+        message: String,
+    },
+    /// No step of such a run makes this change, whatever else it may do: the words say who can
+    /// (`WorkflowAccessChangeRefusedException`, `ProductSwitchedOffException`).
+    #[error("{0}")]
+    StepRefused(String),
+    /// The project's plan does not have it, or the project has not paid
+    /// (`PaymentRequiredException`).
+    #[error("{0}")]
+    PaymentRequired(String),
     /// Requested workflow, log, or schema entity does not exist.
     #[error("{0}")]
     NotFound(String),
@@ -109,8 +129,12 @@ impl WorkflowError {
     /// permission the caller lacks 422 (`NotAuthorizedException`), a blocked project 403.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::BadData(_) | Self::CyclicWorkflow(_) | Self::PrivateRecordRefused(_) => 400,
-            Self::NotAuthorized(_) => 422,
+            Self::BadData(_)
+            | Self::CyclicWorkflow(_)
+            | Self::PrivateRecordRefused(_)
+            | Self::ColumnRefused { .. } => 400,
+            Self::NotAuthorized(_) | Self::StepRefused(_) => 422,
+            Self::PaymentRequired(_) => 402,
             Self::NotFound(_) => 404,
             Self::Timeout(_) => 408,
             Self::PayloadTooLarge(_) => 413,
@@ -561,61 +585,6 @@ impl UnhandledStepFailure {
     }
 }
 
-/// Structured trace record for one executed step.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkflowStepTraceEntry {
-    /// Node instance ID.
-    pub node_id: String,
-    /// Component catalog ID.
-    pub component_id: String,
-    /// Step outcome status (`"Success"`, `"Error"`, `"Waiting"`, `"DryRunSimulated"`).
-    pub status: String,
-    /// Output port taken.
-    pub execute_port: String,
-    /// Redacted step arguments.
-    pub arguments: Value,
-    /// Redacted step return values.
-    pub return_values: Value,
-    /// Warnings emitted by this step (redacted).
-    pub warnings: Vec<WorkflowStepTraceWarning>,
-    /// Optional error message (redacted).
-    pub error_message: Option<String>,
-    /// Timestamp when step finished.
-    pub finished_at: DateTime<Utc>,
-    /// The entry as the run's row holds it, once a resumed run has read it back from there. It is
-    /// written again as it is: it says more than the fields above, such as the shape of a value
-    /// too large to keep whole.
-    #[serde(skip)]
-    pub stored: Option<Map<String, Value>>,
-}
-
-/// A warning about a step, as its trace entry keeps it for the Steps view
-/// (`WorkflowStepTraceWarning`): the sentence, and for one about a setting, which setting and
-/// the `{{...}}` references in it that did not resolve - what marks the setting Did not resolve.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkflowStepTraceWarning {
-    /// What the warning says.
-    pub message: String,
-    /// The setting it is about.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub argument_id: Option<String>,
-    /// The references in that setting that did not resolve, as written.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unresolved_references: Vec<String>,
-}
-
-impl WorkflowStepTraceWarning {
-    /// A warning that says `message` and is about no setting.
-    pub fn saying(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            ..Self::default()
-        }
-    }
-}
-
 /// What a run that waits (`Sleep`, `RequestApproval`) goes on with. `WorkflowLog.resumeData` holds
 /// it as Node's runner writes it: each step's values under `returnValues`, and a step that failed
 /// by its own id.
@@ -631,7 +600,7 @@ pub struct ResumeState {
     /// Node IDs already executed prior to suspension.
     pub executed_components: Vec<String>,
     /// Return values captured from steps executed prior to suspension.
-    pub component_return_values: BTreeMap<String, Value>,
+    pub component_return_values: BTreeMap<String, JsValue>,
     /// Unhandled error-port failures recorded prior to suspension.
     pub unhandled_step_failures: Vec<UnhandledStepFailure>,
 }
@@ -676,8 +645,8 @@ impl TryFrom<Value> for ResumeState {
         let component_return_values = values
             .into_iter()
             .map(|(step, mut values)| match values.get_mut("returnValues") {
-                Some(inner) if !has_bare_values => (step, inner.take()),
-                _ => (step, values),
+                Some(inner) if !has_bare_values => (step, inner.take().into()),
+                _ => (step, values.into()),
             })
             .collect();
         let unhandled_step_failures = part("unhandledStepFailures")
@@ -718,8 +687,7 @@ impl ResumeState {
 }
 
 /// Persisted workflow execution log record (`WorkflowLog`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct WorkflowLogRecord {
     /// Log UUID.
     pub id: String,
@@ -731,10 +699,11 @@ pub struct WorkflowLogRecord {
     pub workflow_status: WorkflowStatus,
     /// Redacted, 512 KiB head+tail capped text log.
     pub logs: String,
-    /// Structured per-step trace entries (redacted).
-    pub step_trace: Vec<WorkflowStepTraceEntry>,
-    /// Initial trigger values (for `/workflow/manual/run-again/:workflowLogId`).
-    pub trigger_values: Value,
+    /// What each step did (redacted).
+    pub step_trace: WorkflowStepTrace,
+    /// Initial trigger values (for `/workflow/manual/run-again/:workflowLogId`), in the order
+    /// they came in.
+    pub trigger_values: JsValue,
     /// Optional durable resume payload (guaranteed secret-free & `<= 1 MiB`).
     pub resume_data: Option<Value>,
     /// Scheduled wakeup timestamp when `workflow_status == Waiting`.
@@ -752,14 +721,11 @@ pub struct WorkflowLogRecord {
     /// Effective Run-As recorded on the run.
     pub run_as: WorkflowRunAs,
     /// User UUID who granted a raised Run-As setting (`WorkflowLog.runAsGivenByUserId`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_given_by_user_id: Option<String>,
     /// Project API key UUID that granted a raised Run-As setting (`WorkflowLog.runAsGivenByApiKeyId`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_given_by_api_key_id: Option<String>,
     /// Display name of the API key that granted a raised Run-As setting
     /// (`WorkflowLog.runAsGivenByApiKeyName`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as_given_by_api_key_name: Option<String>,
     /// Whether this was a test run.
     pub is_test_run: bool,
@@ -775,9 +741,9 @@ pub struct ExecuteWorkflowRequest {
     pub workflow_id: String,
     /// Pre-created `WorkflowLog` UUID (if `None`, engine creates one).
     pub workflow_log_id: Option<String>,
-    /// Trigger input values.
+    /// Trigger input values, in the order they came in.
     #[serde(default)]
-    pub data: Value,
+    pub data: JsValue,
     /// Member-initiated test run (bypasses disabled-workflow gate).
     #[serde(default)]
     pub is_test_run: bool,
@@ -791,7 +757,7 @@ pub struct ExecuteWorkflowRequest {
     pub run_only_component_id: Option<String>,
     /// Optional pinned step return values for single-step testing.
     #[serde(default)]
-    pub pinned_step_outputs: BTreeMap<String, Value>,
+    pub pinned_step_outputs: BTreeMap<String, JsValue>,
     /// Optional resumed execution state (never holds variables/secrets).
     pub resume_state: Option<ResumeState>,
     /// Optional user ID who triggered the run.
@@ -805,6 +771,101 @@ pub struct ExecuteWorkflowRequest {
     /// running the workflow, or one step of it, from its Builder or over MCP.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fail_on_unresolved_references: bool,
+}
+
+/// Where a queued run has its values as one text, when the queue would not keep them as they are.
+const EXACT_VALUES: &str = "exactValues";
+
+impl ExecuteWorkflowRequest {
+    /// This request as the queue holds it. Its column (`jsonb`) sorts an object's keys and takes
+    /// no null character: values it would change are there a second time, as a text.
+    pub(crate) fn to_job(&self) -> Value {
+        // Text, flags and JSON values only, so the request always serializes.
+        let mut job = serde_json::to_value(self).unwrap_or_default();
+        let pinned: JsObject = self.pinned_step_outputs.clone().into_iter().collect();
+        let mut values = JsObject::new();
+        values.insert("data".to_string(), self.data.clone());
+        values.insert("pinnedStepOutputs".to_string(), pinned.into());
+        let values = JsValue::from(values);
+        let text = js_json::stringify(&values);
+        let kept = JsValue::from(&*storable_json(&values.into()));
+        if js_json::stringify(&kept) != text {
+            job[EXACT_VALUES] = text.into();
+        }
+        job
+    }
+
+    /// Reads a request the queue holds.
+    pub(crate) fn from_job(job: &Value) -> Result<Self, serde_json::Error> {
+        let mut request = Self::deserialize(job)?;
+        request.take_exact_values(job);
+        Ok(request)
+    }
+
+    /// Takes the values from their text, when `job` has one.
+    pub(crate) fn take_exact_values(&mut self, job: &Value) {
+        let text = job.get(EXACT_VALUES).and_then(Value::as_str);
+        let Some(JsValue::Object(mut values)) = text.and_then(js_json::parse) else {
+            return;
+        };
+        if let Some(data) = values.take("data") {
+            self.data = data;
+        }
+        if let Some(JsValue::Object(pinned)) = values.take("pinnedStepOutputs") {
+            self.pinned_step_outputs = pinned.into_iter().collect();
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    #[test]
+    fn a_queued_run_starts_with_its_values_as_they_came() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let sent =
+            |data: &str, pinned: &str| -> Result<ExecuteWorkflowRequest, serde_json::Error> {
+                serde_json::from_str(&format!(
+                    r#"{{"workflowId":"w","data":{data},"pinnedStepOutputs":{{"step":{pinned}}}}}"#
+                ))
+            };
+        let told = |request: &ExecuteWorkflowRequest| {
+            let pinned = request
+                .pinned_step_outputs
+                .get("step")
+                .map(js_json::stringify);
+            (js_json::stringify(&request.data), pinned)
+        };
+        // What the queue would change is there as a text too.
+        let cases = [
+            (r#"{"a":1,"b":{"c":[true,null]}}"#, r#"{"x":1.5}"#, false),
+            (r#"{"type":"fired","id":"evt_1"}"#, "{}", true),
+            (r#"{"a":[{"title":"CPU","host":"db1"}]}"#, "{}", true),
+            ("{}", r#"{"b":1,"a":2}"#, true),
+            (r#"{"a":"x\u0000y"}"#, "{}", true),
+        ];
+        for (data, pinned, has_text) in cases {
+            let request = sent(data, pinned)?;
+            let job = request.to_job();
+            assert_eq!(job.get(EXACT_VALUES).is_some(), has_text, "{data} {pinned}");
+            assert_eq!(
+                told(&ExecuteWorkflowRequest::from_job(&job)?),
+                told(&request)
+            );
+            assert_eq!(told(&request), (data.to_string(), Some(pinned.to_string())));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_of_the_release_before_is_read() -> Result<(), serde_json::Error> {
+        let job = json!({ "workflowId": "w", "data": { "b": 1, "a": "x" } });
+        let request = ExecuteWorkflowRequest::from_job(&job)?;
+        assert_eq!(request.data, json!({ "a": "x", "b": 1 }));
+        assert!(request.pinned_step_outputs.is_empty());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

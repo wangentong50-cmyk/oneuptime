@@ -133,7 +133,7 @@ async fn keypad_acknowledge_cas_concurrency_race_with_escalation_and_twilio_heal
 /// Regression test for #13876 (HTML link pages):
 /// - Branded HTML pages with record title/number/description, XSS escaping, Dashboard link,
 ///   `/api/user-notification-log-timeline/...` form actions, and `Referrer-Policy: no-referrer`.
-/// - Pass-on page with escalation level choices (`targetEscalationRuleId`), form POST returning
+/// - Pass-on page with escalation level choices (`escalationRuleId`), form POST returning
 ///   branded HTML confirmation, and last-level warning.
 /// - Already-acknowledged page showing who acknowledged with check icon and no form.
 /// - Observer page ("Mark as seen") that never acknowledges the execution log or incident.
@@ -237,7 +237,8 @@ async fn link_pages_render_branded_html_record_details_levels_already_acked_and_
     );
     assert!(html.contains("data-testid=\"pass-on\""), "{html}");
     assert!(html.contains("data-testid=\"pass-on-levels\""), "{html}");
-    assert!(html.contains(RULE_2) && html.contains(RULE_3), "{html}");
+    // The next level is no pick: whatever it has become by then is paged.
+    assert!(!html.contains(RULE_2) && html.contains(RULE_3), "{html}");
 
     // 2. Pass-on page offers level choices and Acknowledge-instead button; form POST jumps to RULE_3.
     let (status, po_page) = w
@@ -264,13 +265,19 @@ async fn link_pages_render_branded_html_record_details_levels_already_acked_and_
     let (status, po_post) = w
         .post_form(
             &format!("/user-notification-log-timeline/pass-on/{}", item.id),
-            format!("pageToken={token}&targetEscalationRuleId={RULE_3}"),
+            format!("pageToken={token}&escalationRuleId={RULE_3}"),
         )
         .await?;
     assert_eq!(status, StatusCode::OK);
     let po_post_html = po_post.as_str().ok_or("expected HTML")?;
-    assert!(po_post_html.contains("Escalated"), "{po_post_html}");
-    assert!(po_post_html.contains("Level 3"), "{po_post_html}");
+    assert!(
+        po_post_html.contains("Incident escalated"),
+        "{po_post_html}"
+    );
+    assert!(
+        po_post_html.contains("Level\u{a0}3\u{a0}of\u{a0}3"),
+        "{po_post_html}"
+    );
     assert_eq!(
         w.run(&run.id)
             .await?
@@ -446,15 +453,10 @@ async fn fire_drill_derives_policies_from_monitor_marks_may_test_and_honours_wal
     assert_eq!(admin_prev["events"].as_array().map(Vec::len), Some(1));
     assert_eq!(admin_prev["policies"][0]["policyId"], POLICY);
     assert_eq!(admin_prev["policies"][0]["mayTest"], true);
-    assert_eq!(
-        admin_prev["policies"][0]["firstLevelUserIds"],
-        json!([MEMBER])
-    );
-    assert_eq!(admin_prev["policies"][0]["walkLevels"][0]["ruleId"], RULE_2);
-    assert_eq!(
-        admin_prev["policies"][0]["walkLevels"][0]["userIds"],
-        json!([THIRD])
-    );
+    let shown = &admin_prev["policies"][0]["preview"];
+    assert_eq!(shown["people"][0]["userId"], MEMBER);
+    assert_eq!(shown["walkLevels"][0]["order"], 2);
+    assert_eq!(shown["walkLevels"][0]["people"][0]["userId"], THIRD);
 
     // Viewer can read monitor & policies, so preview succeeds with mayTest=false and omits responders!
     let (status, viewer_prev) = w
@@ -467,9 +469,7 @@ async fn fire_drill_derives_policies_from_monitor_marks_may_test_and_honours_wal
     assert_eq!(status, StatusCode::OK, "{viewer_prev}");
     assert_eq!(viewer_prev["policies"][0]["policyId"], POLICY);
     assert_eq!(viewer_prev["policies"][0]["mayTest"], false);
-    assert!(viewer_prev["policies"][0]
-        .get("firstLevelUserIds")
-        .is_none());
+    assert!(viewer_prev["policies"][0].get("preview").is_none());
 
     // Start with walksEscalation=false -> Level 1 only; advancing past wait settles without paging Level 2.
     let (status, no_walk) = w

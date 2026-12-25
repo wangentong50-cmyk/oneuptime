@@ -10,6 +10,8 @@
 //! Runs against live PostgreSQL, live ClickHouse, mock `ProjectLlm`, local mock GitLab code-host
 //! HTTP server, and local mock AWS S3 HTTP server.
 
+mod playbook_step;
+
 use crate::common::TestResult;
 use crate::support::Platform;
 use async_trait::async_trait;
@@ -164,7 +166,7 @@ async fn start_mock_gitlab(
 }
 
 /// Inserts a `CodeRepositoryConnection` + `CodeRepository` pointing at a mock GitLab server.
-async fn insert_gitlab_repo(
+pub(crate) async fn insert_gitlab_repo(
     platform: &Platform,
     host_url: &str,
     repo_name: &str,

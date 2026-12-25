@@ -3,9 +3,11 @@
 use super::*;
 use crate::auth::CloudStreamConnection;
 use crate::cloud_logging::{read_message, PushedMessage};
-use crate::wire::{note_project, read_json, read_json_http, too_large_http};
+use crate::cloudwatch_logs::{log_of_line, read_document, to_otlp, GroupedLogs};
+use crate::wire::{note_project, text_of_bytes};
+use ou_security::log_parsers::cloud_audit_resources::is_aws_region;
 use ou_telemetry::aws_stream_stack::AwsStreamStack;
-use ou_telemetry::unpacked::{texts_bytes, Unpacked};
+use ou_telemetry::unpacked::{Unpacked, UnpackedTooLarge};
 
 // ============================================================================
 // 4. Cloud Streams (AWS Firehose, GCP Pub/Sub, Azure Event Hubs, Vercel)
@@ -22,7 +24,8 @@ pub(super) struct FirehoseEnvelope {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct FirehoseRecord {
-    pub(super) data: String,
+    #[serde(default)]
+    pub(super) data: Option<String>,
 }
 
 /// Node's per-connection Firehose RPM ceiling (`CLOUD_STREAM_REQUESTS_PER_MINUTE`).
@@ -139,13 +142,13 @@ pub(super) fn firehose_response_with_retry_after(
     resp
 }
 
-pub(super) fn parse_aws_source_arn(arn: &str) -> (String, String) {
-    // arn:aws:firehose:<region>:<account-id>:deliverystream/<name>
+/// The Region of the Firehose stream with this ARN, "" when it names none:
+/// `arn:aws:firehose:<region>:<account>:deliverystream/<name>`.
+fn region_of_source_arn(arn: &str) -> String {
     let parts: Vec<&str> = arn.trim().split(':').collect();
-    if parts.len() >= 5 && parts[0] == "arn" {
-        (parts[4].to_string(), parts[3].to_string())
-    } else {
-        (String::new(), String::new())
+    match parts.as_slice() {
+        ["arn", _, "firehose", region, _, _, ..] if is_aws_region(region) => region.to_lowercase(),
+        _ => String::new(),
     }
 }
 
@@ -180,22 +183,17 @@ pub(super) async fn firehose_logs_ingest(
 struct FirehoseMetricSightingAccum {
     account_id: String,
     region: String,
+    /// Those of each resource, met again or not.
     namespaces: Vec<String>,
     newest_ms: Option<i64>,
 }
 
-struct FirehoseLogSightingAccum {
-    account_id: String,
-    region: String,
-    log_groups: Vec<String>,
-}
-
 struct DecodedFirehoseBatch {
     total_decoded: usize,
+    /// How many of the records hold nothing that is read, and are left out.
+    unreadable: usize,
     raw_metric_resources: Vec<ResourceMetrics>,
-    log_records: Vec<OtlpLogRecord>,
-    log_sightings: HashMap<String, FirehoseLogSightingAccum>,
-    log_sighting_order: Vec<String>,
+    logs: GroupedLogs,
 }
 
 /// One Firehose delivery (`AwsFirehoseIngestService.ingest`): its sender, its rate and its
@@ -223,11 +221,15 @@ pub(super) async fn handle_firehose(
         };
     note_project(&conn.project_id);
 
-    let envelope =
-        match decode_firehose_envelope(&state, &conn, &headers, body, &hdr_request_id).await {
-            Ok(env) => env,
-            Err(resp) => return resp,
-        };
+    let delivery = read_firehose_delivery(&state, &conn, &headers, body, &hdr_request_id).await;
+    let UnpackedDelivery {
+        envelope,
+        records,
+        unreadable,
+    } = match delivery {
+        Ok(delivery) => delivery,
+        Err(resp) => return resp,
+    };
 
     let request_id = if !envelope.request_id.trim().is_empty() {
         envelope.request_id.clone()
@@ -246,8 +248,8 @@ pub(super) async fn handle_firehose(
     }
 
     let stack = read_aws_stream_stack(header_str(&headers, "x-amz-firehose-common-attributes"));
-    let (arn_account_id, arn_region) = header_str(&headers, "x-amz-firehose-source-arn")
-        .map(parse_aws_source_arn)
+    let region = header_str(&headers, "x-amz-firehose-source-arn")
+        .map(region_of_source_arn)
         .unwrap_or_default();
 
     let now = Utc::now();
@@ -258,21 +260,24 @@ pub(super) async fn handle_firehose(
         service_name: &service_name,
         request_id: &request_id,
         dedup_key: &dedup_key,
+        region: &region,
     };
 
-    let batch = match decode_firehose_records(
-        &delivery,
-        &envelope,
-        is_metrics,
-        &arn_account_id,
-        &arn_region,
-        now_ns,
-    )
-    .await
-    {
+    let sent = records.len() + unreadable;
+    let batch = match decode_firehose_records(&delivery, records, is_metrics, now_ns).await {
         Ok(batch) => batch,
         Err(resp) => return resp,
     };
+    let unreadable = unreadable + batch.unreadable;
+    if unreadable > 0 {
+        tracing::warn!(
+            connection = conn.connection_id,
+            request = request_id,
+            unreadable,
+            records = sent,
+            "a delivery of an AWS stream held records that cannot be read: they were left out"
+        );
+    }
 
     let _ = envelope.timestamp;
     ingest_and_note_firehose_batch(&delivery, stack, now, batch).await
@@ -445,13 +450,99 @@ async fn authorize_firehose_delivery(
     Ok((conn, service_name))
 }
 
-async fn decode_firehose_envelope(
+/// A delivery as it is read.
+struct UnpackedDelivery {
+    envelope: FirehoseEnvelope,
+    /// The bytes of its records.
+    records: Vec<Vec<u8>>,
+    /// How many more it has, which cannot be unpacked.
+    unreadable: usize,
+}
+
+/// Why a delivery is not read: the status it is answered with, what its connection is noted to
+/// have done, and the words for both.
+struct UnreadableDelivery(StatusCode, CloudStreamRefusalReason, String);
+
+impl UnreadableDelivery {
+    fn too_large(message: &str) -> Self {
+        let reason = CloudStreamRefusalReason::TooLarge;
+        Self(StatusCode::PAYLOAD_TOO_LARGE, reason, message.to_string())
+    }
+
+    fn malformed(message: impl Into<String>) -> Self {
+        let reason = CloudStreamRefusalReason::Malformed;
+        Self(StatusCode::BAD_REQUEST, reason, message.into())
+    }
+}
+
+/// The bytes of a record, unpacked; `None` for one that cannot be. Fails for one that unpacks to
+/// more than a record may.
+fn bytes_of_record(data: &str) -> Result<Option<Vec<u8>>, WireCodecError> {
+    let Ok(sent) = BASE64_STD.decode(data.trim()) else {
+        return Ok(None);
+    };
+    if is_gzip_magic(&sent) {
+        return match gunzip_bounded(&sent, FIREHOSE_MAX_RECORD_BYTES) {
+            Err(error @ WireCodecError::TooLarge { .. }) => Err(error),
+            read => Ok(read.ok()),
+        };
+    }
+    if sent.len() > FIREHOSE_MAX_RECORD_BYTES {
+        let max_bytes = FIREHOSE_MAX_RECORD_BYTES;
+        return Err(WireCodecError::TooLarge { max_bytes });
+    }
+    Ok(Some(sent))
+}
+
+/// Unpacks a delivery and its records, and says to how many bytes. A broken record is counted and
+/// left out: refused, Firehose would send the same one again, and the good ones with it, until it
+/// gives up on all of them. A delivery that is too large is refused whole.
+fn unpack_firehose_delivery(
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(UnpackedDelivery, usize), UnreadableDelivery> {
+    let (max_wire, max_decoded) = (FIREHOSE_MAX_WIRE_BYTES, FIREHOSE_MAX_DECODED_BYTES);
+    let json =
+        decode_http_body(headers, body, max_wire, max_decoded, false).map_err(|err| match err {
+            WireCodecError::TooLarge { .. } => {
+                UnreadableDelivery::too_large(FIREHOSE_TOO_LARGE_MESSAGE)
+            }
+            err => UnreadableDelivery::malformed(err.to_string()),
+        })?;
+    let mut envelope: FirehoseEnvelope = js_json::from_slice(&json)
+        .map_err(|_| UnreadableDelivery::malformed("Invalid Firehose JSON envelope."))?;
+    let mut records = Vec::with_capacity(envelope.records.len());
+    let (mut unpacked_bytes, mut unreadable) = (0, 0);
+    for record in std::mem::take(&mut envelope.records) {
+        let bytes = bytes_of_record(record.data.as_deref().unwrap_or("")).map_err(|_| {
+            UnreadableDelivery::too_large("Firehose record exceeds 8 MiB decoded limit.")
+        })?;
+        let Some(bytes) = bytes else {
+            unreadable += 1;
+            continue;
+        };
+        unpacked_bytes += bytes.len();
+        if unpacked_bytes > max_decoded {
+            let message = "Firehose batch exceeds 32 MiB total decoded limit.";
+            return Err(UnreadableDelivery::too_large(message));
+        }
+        records.push(bytes);
+    }
+    let delivery = UnpackedDelivery {
+        envelope,
+        records,
+        unreadable,
+    };
+    Ok((delivery, unpacked_bytes))
+}
+
+async fn read_firehose_delivery(
     state: &TelemetryState,
     conn: &CloudStreamConnection,
     headers: &HeaderMap,
     body: Body,
     hdr_request_id: &str,
-) -> Result<FirehoseEnvelope, Response> {
+) -> Result<UnpackedDelivery, Response> {
     // 7. Its body, as sent (`readCloudStreamBody`): at most 4 MiB, a declared length past it
     // refused before a byte is read, and a body that grows past it at the chunk that does.
     let body = match read_body_within(headers, body, FIREHOSE_MAX_WIRE_BYTES).await {
@@ -475,47 +566,31 @@ async fn decode_firehose_envelope(
             ));
         }
     };
-    let decoded_wire = match decode_http_body(
-        headers,
-        &body,
-        FIREHOSE_MAX_WIRE_BYTES,
-        FIREHOSE_MAX_DECODED_BYTES,
-        false,
-    ) {
-        Ok(b) => b,
-        Err(WireCodecError::TooLarge { .. }) => {
+    let unpacking = async { unpack_firehose_delivery(headers, &body) };
+    match unpack_in_room(unpacking).await {
+        Ok(Ok(delivery)) => Ok(delivery),
+        Ok(Err(UnreadableDelivery(status, reason, message))) => {
             state
                 .key_store
-                .note_cloud_stream_refusal(&conn.connection_id, CloudStreamRefusalReason::TooLarge);
-            return Err(firehose_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                hdr_request_id,
-                Some(FIREHOSE_TOO_LARGE_MESSAGE),
-            ));
+                .note_cloud_stream_refusal(&conn.connection_id, reason);
+            Err(firehose_response(status, hdr_request_id, Some(&message)))
         }
-        Err(err) => {
-            state.key_store.note_cloud_stream_refusal(
-                &conn.connection_id,
-                CloudStreamRefusalReason::Malformed,
-            );
-            return Err(firehose_response(
-                StatusCode::BAD_REQUEST,
-                hdr_request_id,
-                Some(&err.to_string()),
-            ));
-        }
-    };
+        Err(no_room) => Err(firehose_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            hdr_request_id,
+            Some(&no_room.to_string()),
+        )),
+    }
+}
 
-    js_json::from_slice(&decoded_wire).map_err(|_| {
+/// Notes that a stream sent more at once than is accepted. One that there was only no room for
+/// just now did nothing wrong.
+fn note_too_large(state: &TelemetryState, conn: &CloudStreamConnection, refusal: UnpackedTooLarge) {
+    if matches!(refusal, UnpackedTooLarge::Always { .. }) {
         state
             .key_store
-            .note_cloud_stream_refusal(&conn.connection_id, CloudStreamRefusalReason::Malformed);
-        firehose_response(
-            StatusCode::BAD_REQUEST,
-            hdr_request_id,
-            Some("Invalid Firehose JSON envelope."),
-        )
-    })
+            .note_cloud_stream_refusal(&conn.connection_id, CloudStreamRefusalReason::TooLarge);
+    }
 }
 
 struct FirehoseDeliveryContext<'a> {
@@ -524,164 +599,71 @@ struct FirehoseDeliveryContext<'a> {
     service_name: &'a str,
     request_id: &'a str,
     dedup_key: &'a str,
+    /// The Region of the stream that sent it, "" when it does not say one.
+    region: &'a str,
 }
 
 impl FirehoseDeliveryContext<'_> {
-    /// Refuses the delivery for its size.
-    async fn too_large(&self, message: &str) -> Response {
+    /// Refuses the delivery for what its records come to.
+    async fn too_large(&self, refusal: UnpackedTooLarge) -> Response {
         self.state
             .release_dedup(DedupNamespace::Firehose, self.dedup_key)
             .await;
-        self.state.key_store.note_cloud_stream_refusal(
-            &self.conn.connection_id,
-            CloudStreamRefusalReason::TooLarge,
-        );
+        note_too_large(self.state, self.conn, refusal);
         firehose_response(
             StatusCode::PAYLOAD_TOO_LARGE,
             self.request_id,
-            Some(message),
+            Some(&refusal.to_string()),
         )
     }
 }
 
+/// Reads the records of a delivery for what they are. One that is nothing AWS sends is counted and
+/// left out.
 async fn decode_firehose_records(
     ctx: &FirehoseDeliveryContext<'_>,
-    envelope: &FirehoseEnvelope,
+    records: Vec<Vec<u8>>,
     is_metrics: bool,
-    arn_account_id: &str,
-    arn_region: &str,
     now_ns: u64,
 ) -> Result<DecodedFirehoseBatch, Response> {
     let FirehoseDeliveryContext {
-        state,
-        conn,
-        service_name,
-        request_id,
-        dedup_key,
+        conn, service_name, ..
     } = *ctx;
-    let mut total_decoded: usize = 0;
+    let total_decoded = records.iter().map(Vec::len).sum();
+    let mut unreadable: usize = 0;
     let mut raw_metric_resources: Vec<ResourceMetrics> = Vec::new();
-    let mut log_records: Vec<OtlpLogRecord> = Vec::new();
-    let mut log_sightings: HashMap<String, FirehoseLogSightingAccum> = HashMap::new();
-    let mut log_sighting_order: Vec<String> = Vec::new();
+    let mut logs = GroupedLogs::new();
     let mut unpacked = Unpacked::default();
     let mut frames = Unpacked::decoded();
 
-    for rec in &envelope.records {
-        let Ok(raw_rec) = BASE64_STD.decode(rec.data.trim()) else {
-            state
-                .release_dedup(DedupNamespace::Firehose, dedup_key)
-                .await;
-            state.key_store.note_cloud_stream_refusal(
-                &conn.connection_id,
-                CloudStreamRefusalReason::Malformed,
-            );
-            return Err(firehose_response(
-                StatusCode::BAD_REQUEST,
-                request_id,
-                Some("Invalid base64 record payload."),
-            ));
-        };
-        let rec_bytes = if is_gzip_magic(&raw_rec) {
-            match gunzip_bounded(&raw_rec, FIREHOSE_MAX_RECORD_BYTES) {
-                Ok(b) => b,
-                Err(WireCodecError::TooLarge { .. }) => {
-                    let message = "Firehose record exceeds 8 MiB decoded limit.";
-                    return Err(ctx.too_large(message).await);
-                }
-                Err(_) => {
-                    state
-                        .release_dedup(DedupNamespace::Firehose, dedup_key)
-                        .await;
-                    state.key_store.note_cloud_stream_refusal(
-                        &conn.connection_id,
-                        CloudStreamRefusalReason::Malformed,
-                    );
-                    return Err(firehose_response(
-                        StatusCode::BAD_REQUEST,
-                        request_id,
-                        Some("Corrupt gzip record payload."),
-                    ));
-                }
-            }
-        } else {
-            if raw_rec.len() > FIREHOSE_MAX_RECORD_BYTES {
-                let message = "Firehose record exceeds 8 MiB decoded limit.";
-                return Err(ctx.too_large(message).await);
-            }
-            raw_rec
-        };
-
-        total_decoded = total_decoded.saturating_add(rec_bytes.len());
-        if total_decoded > FIREHOSE_MAX_DECODED_BYTES {
-            let message = "Firehose batch exceeds 32 MiB total decoded limit.";
-            return Err(ctx.too_large(message).await);
-        }
-
+    for rec_bytes in records {
         if rec_bytes.is_empty() {
             continue;
         }
 
         // 1. Try CloudWatch Logs documents (`DATA_MESSAGE` / `CONTROL_MESSAGE`, concatenated or
         //    newline-delimited JSON), then JSON-format CloudWatch Metric Streams updates.
+        let text = text_of_bytes(&rec_bytes);
         let mut recognized = false;
-        if let Ok(text) = std::str::from_utf8(&rec_bytes) {
+        if let Some(text) = &text {
             let trimmed_start = text.trim_start();
             if trimmed_start.starts_with('{') {
-                let docs = match read_concatenated_json(text) {
-                    Ok(docs) => docs,
-                    Err(err) => return Err(ctx.too_large(&err.to_string()).await),
+                let documents = match read_concatenated_json(text) {
+                    Ok(documents) => documents,
+                    Err(err) => return Err(ctx.too_large(err).await),
                 };
-                let mut saw_cw_log = false;
-                for doc in &docs {
-                    let msg_type = doc.get("messageType").and_then(Value::as_str).unwrap_or("");
-                    if msg_type == "CONTROL_MESSAGE" {
-                        saw_cw_log = true;
-                        continue;
-                    }
-                    if let Some(events) = doc.get("logEvents").and_then(Value::as_array) {
-                        saw_cw_log = true;
-                        let acct = doc
-                            .get("owner")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(arn_account_id);
-                        let log_group = doc.get("logGroup").and_then(Value::as_str).unwrap_or("");
-                        let log_stream = doc.get("logStream").and_then(Value::as_str).unwrap_or("");
-                        if !acct.is_empty() && !log_group.is_empty() {
-                            let key = format!("{acct}|{arn_region}");
-                            let entry = log_sightings.entry(key.clone()).or_insert_with(|| {
-                                log_sighting_order.push(key);
-                                FirehoseLogSightingAccum {
-                                    account_id: acct.to_string(),
-                                    region: arn_region.to_string(),
-                                    log_groups: Vec::new(),
-                                }
-                            });
-                            if !entry.log_groups.iter().any(|g| g == log_group) {
-                                entry.log_groups.push(log_group.to_string());
-                            }
-                        }
-                        let of_an_event = texts_bytes([log_group, log_stream, acct, arn_region]);
-                        if let Err(err) = unpacked.records(events.len(), of_an_event) {
-                            return Err(ctx.too_large(&err.to_string()).await);
-                        }
-                        for ev in events {
-                            log_records.push(cloudwatch_log_event_to_otlp(
-                                ev, log_group, log_stream, acct, arn_region, now_ns,
-                            ));
-                        }
-                    }
-                }
-                if saw_cw_log {
-                    recognized = true;
+                for document in documents {
+                    let read = read_document(&document, now_ns, &mut logs, &mut unpacked);
+                    recognized |= match read {
+                        Ok(is_cloudwatchs) => is_cloudwatchs,
+                        Err(err) => return Err(ctx.too_large(err).await),
+                    };
                 }
             }
             if !recognized {
                 let json_resources = match decode_json_metric_record(text, &mut unpacked) {
                     Ok(resources) => resources,
-                    Err(err) => return Err(ctx.too_large(&err.to_string()).await),
+                    Err(err) => return Err(ctx.too_large(err).await),
                 };
                 if !json_resources.is_empty() {
                     for rm in json_resources {
@@ -701,7 +683,7 @@ async fn decode_firehose_records(
         if !recognized {
             let otlp_resources = match decode_delimited_otlp_metrics(&rec_bytes, &mut frames) {
                 Ok(resources) => resources,
-                Err(err) => return Err(ctx.too_large(&err.to_string()).await),
+                Err(err) => return Err(ctx.too_large(err).await),
             };
             if let Some(otlp_resources) = otlp_resources {
                 for rm in otlp_resources {
@@ -716,44 +698,26 @@ async fn decode_firehose_records(
         }
 
         // 3. Fallback for generic JSON / plain-text log lines sent directly to /aws-firehose/v1/logs.
-        if !recognized && !is_metrics {
-            let text = String::from_utf8_lossy(&rec_bytes);
-            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let read = unpacked
-                    .records(1, 0)
-                    .and_then(|()| read_json(line.as_bytes(), &mut Unpacked::default()));
-                let json = match read {
-                    Ok(json) => json,
-                    Err(err) => return Err(ctx.too_large(&err.to_string()).await),
-                };
-                if let Some(val) = json {
-                    let (_, _, rec) = fluent_record_to_otlp_log(val, now_ns);
-                    log_records.push(rec);
-                } else {
-                    log_records.push(OtlpLogRecord {
-                        time_unix_nano: now_ns,
-                        observed_time_unix_nano: now_ns,
-                        severity_number: 9,
-                        severity_text: "Information".to_string(),
-                        body: Some(AnyValue::String(line.to_string())),
-                        attributes: vec![kv_str("cloud.provider", "aws")],
-                        dropped_attributes_count: 0,
-                        flags: 0,
-                        trace_id: String::new(),
-                        span_id: String::new(),
-                        event_name: String::new(),
-                    });
+        if !recognized {
+            match &text {
+                Some(text) if !is_metrics => {
+                    let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+                    if let Err(err) = unpacked.records(lines.clone().count(), 0) {
+                        return Err(ctx.too_large(err).await);
+                    }
+                    let of_no_group = logs.entry(Default::default()).or_default();
+                    of_no_group.extend(lines.map(|line| log_of_line(line, now_ns)));
                 }
+                _ => unreadable += 1,
             }
         }
     }
 
     Ok(DecodedFirehoseBatch {
         total_decoded,
+        unreadable,
         raw_metric_resources,
-        log_records,
-        log_sightings,
-        log_sighting_order,
+        logs,
     })
 }
 
@@ -769,14 +733,22 @@ async fn ingest_and_note_firehose_batch(
         service_name,
         request_id,
         dedup_key,
+        region,
     } = *ctx;
     let DecodedFirehoseBatch {
         total_decoded,
         raw_metric_resources,
-        log_records,
-        mut log_sightings,
-        log_sighting_order,
+        logs,
+        ..
     } = batch;
+    let mut log_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ((account, group), events) in &logs {
+        if !account.is_empty() && !events.is_empty() {
+            let groups = log_groups.entry(account.clone()).or_default();
+            groups.push(group.clone());
+        }
+    }
+    let logs = to_otlp(logs, service_name, &conn.connection_id, region);
 
     // Shape the whole delivery's metrics at once: keep each resource's own aggregate without
     // splits, turn carried key metrics into the read's gauges, drop metrics left to the read,
@@ -813,11 +785,7 @@ async fn ingest_and_note_firehose_batch(
                     newest_ms: None,
                 }
             });
-            for ns in facts.namespaces {
-                if !entry.namespaces.iter().any(|existing| existing == &ns) {
-                    entry.namespaces.push(ns);
-                }
-            }
+            entry.namespaces.extend(facts.namespaces);
             if let Some(ms) = facts.newest_ms {
                 if entry.newest_ms.is_none_or(|prev| ms > prev) {
                     entry.newest_ms = Some(ms);
@@ -837,7 +805,6 @@ async fn ingest_and_note_firehose_batch(
             &conn.connection_id,
             (!service_name.is_empty()).then_some(service_name),
             &req,
-            false,
             total_decoded as u64,
         )
         .await
@@ -852,18 +819,13 @@ async fn ingest_and_note_firehose_batch(
             );
         }
     }
-    if !log_records.is_empty() {
-        let req = wrap_scope_logs(
-            "oneuptime-aws-firehose",
-            (!service_name.is_empty()).then_some(service_name),
-            log_records,
-        );
+    if !logs.resource_logs.is_empty() {
         if let Err(err) = ingest_otlp_logs_raw(
             state,
             &conn.project_id,
             &conn.connection_id,
             (!service_name.is_empty()).then_some(service_name),
-            &req,
+            &logs,
             total_decoded as u64,
         )
         .await
@@ -879,25 +841,23 @@ async fn ingest_and_note_firehose_batch(
         }
     }
 
-    // Record per-minute health/headline readings and source freshness in Valkey (non-fatal).
-    if let Some(store) = state.stream_readings.as_ref() {
-        let sources: Vec<StreamedReadingSource> = metric_sighting_order
-            .iter()
-            .filter_map(|key| metric_sightings.get(key))
-            .map(|accum| StreamedReadingSource {
-                account_id: accum.account_id.clone(),
-                region: accum.region.clone(),
-                newest_ms: accum.newest_ms,
-            })
-            .collect();
-        note_stream_readings_delivery(
-            store.as_ref(),
-            &conn.connection_id,
-            &shaped.reading_minutes,
-            &sources,
-        )
-        .await;
-    }
+    // Record per-minute health/headline readings and source freshness (non-fatal).
+    let sources: Vec<StreamedReadingSource> = metric_sighting_order
+        .iter()
+        .filter_map(|key| metric_sightings.get(key))
+        .map(|accum| StreamedReadingSource {
+            account_id: accum.account_id.clone(),
+            region: accum.region.clone(),
+            newest_ms: accum.newest_ms,
+        })
+        .collect();
+    note_stream_readings_delivery(
+        state.stream_readings.as_ref(),
+        &conn.connection_id,
+        &shaped.reading_minutes,
+        &sources,
+    )
+    .await;
 
     let mut sightings: Vec<CloudStreamSighting> = Vec::new();
     for key in metric_sighting_order {
@@ -905,25 +865,24 @@ async fn ingest_and_note_firehose_batch(
             sightings.push(CloudStreamSighting {
                 account_id: accum.account_id,
                 region: accum.region,
-                namespaces: accum.namespaces,
+                namespaces: ou_config::each_once(accum.namespaces),
                 log_groups: Vec::new(),
                 template_version: u32::try_from(stack.template_version).ok(),
                 every_metric: Some(stack.every_metric),
             });
         }
     }
-    for key in log_sighting_order {
-        if let Some(accum) = log_sightings.remove(&key) {
-            sightings.push(CloudStreamSighting {
-                account_id: accum.account_id,
-                region: accum.region,
-                namespaces: Vec::new(),
-                log_groups: accum.log_groups,
-                template_version: None,
-                every_metric: None,
-            });
+    sightings.extend(log_groups.into_iter().map(|(account_id, mut log_groups)| {
+        log_groups.retain(|group| !group.is_empty());
+        CloudStreamSighting {
+            account_id,
+            region: region.to_string(),
+            namespaces: Vec::new(),
+            log_groups,
+            template_version: None,
+            every_metric: None,
         }
-    }
+    }));
     state
         .key_store
         .note_cloud_stream_delivery(&conn.connection_id, sightings);
@@ -996,6 +955,9 @@ pub(super) async fn gcp_pubsub_ingest(
         }
     };
 
+    if let Err(no_room) = wait_for_room(body.len()).await {
+        return pubsub_answer(StatusCode::PAYLOAD_TOO_LARGE, &no_room.to_string());
+    }
     let envelope: PubSubEnvelope = match js_json::from_slice(&body) {
         Ok(e) => e,
         Err(_) => {
@@ -1061,9 +1023,7 @@ pub(super) async fn gcp_pubsub_ingest(
             state
                 .release_dedup(DedupNamespace::PubSub, &dedup_key)
                 .await;
-            state
-                .key_store
-                .note_cloud_stream_refusal(&conn.connection_id, CloudStreamRefusalReason::TooLarge);
+            note_too_large(&state, &conn, err);
             return pubsub_answer(StatusCode::PAYLOAD_TOO_LARGE, &err.to_string());
         }
     };
@@ -1529,7 +1489,7 @@ impl AzureEventHubsProcessor {
             }
         };
         let metric_rows =
-            materialize_otlp_metrics_to_json(project_id, &metrics_req, None, None, now, false);
+            materialize_otlp_metrics_to_json(project_id, &metrics_req, None, None, now);
 
         write_ch_rows(self.buffer.as_ref(), "LogItemV3", &log_rows).await?;
         write_ch_rows(self.buffer.as_ref(), "MetricItemV3", &metric_rows).await?;
@@ -1588,7 +1548,7 @@ pub(super) async fn vercel_log_drain_ingest(
             .iter()
             .any(|secret| verify_hmac_sha1_hex(secret.as_bytes(), &body, sig));
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
 
     let decoded_signed = raw_signed
         || (!sig.is_empty()
@@ -1605,86 +1565,21 @@ pub(super) async fn vercel_log_drain_ingest(
         ));
     }
 
-    let text = String::from_utf8_lossy(&decoded);
-    let trimmed = text.trim();
-    let entries: Vec<Value> = if trimmed.starts_with('[') {
-        let Some(Value::Array(entries)) = read_json_http(trimmed.as_bytes())? else {
-            return Err(json_refusal(
-                StatusCode::BAD_REQUEST,
-                "Malformed Vercel JSON array payload.",
-            ));
-        };
-        entries
-    } else {
-        let mut unpacked = Unpacked::default();
-        let mut out = Vec::new();
-        for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let read = read_json(line.as_bytes(), &mut unpacked).map_err(too_large_http)?;
-            out.push(read.ok_or_else(|| {
-                json_refusal(
-                    StatusCode::BAD_REQUEST,
-                    "Malformed Vercel NDJSON log entry.",
-                )
-            })?);
-        }
-        out
-    };
-    Unpacked::default()
-        .records(entries.len(), 0)
-        .map_err(too_large_http)?;
-
-    let now_ns = datetime_to_unix_nano(Utc::now());
-    let mut grouped: BTreeMap<String, Vec<OtlpLogRecord>> = BTreeMap::new();
-    let total = entries.len();
-    for entry in entries {
-        let project_name = entry
-            .get("projectName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let (svc_from_rec, _, mut rec) = fluent_record_to_otlp_log(entry, now_ns);
-        rec.attributes.push(kv_str("vercel.log_drain", "true"));
-        let svc = if !project_name.is_empty() {
-            project_name
-        } else {
-            svc_from_rec
-        };
-        grouped.entry(svc).or_default().push(rec);
-    }
-
-    let resource_logs: Vec<ResourceLogs> = grouped
-        .into_iter()
-        .map(|(svc, log_records)| ResourceLogs {
-            resource: (!svc.is_empty()).then_some(OtlpResource {
-                attributes: vec![kv_str("service.name", svc)],
-                dropped_attributes_count: 0,
-            }),
-            scope_logs: vec![ScopeLogs {
-                scope: Some(InstrumentationScope {
-                    name: "oneuptime-vercel-log-drain".to_string(),
-                    ..InstrumentationScope::default()
-                }),
-                log_records,
-                schema_url: String::new(),
-            }],
-            schema_url: String::new(),
-        })
-        .collect();
-    if !resource_logs.is_empty() {
-        let req = OtlpLogsRequest { resource_logs };
+    let records = vercel_records(&decoded)
+        .map_err(|refusal| json_refusal(refusal.status(), refusal.to_string()))?;
+    // A delivery may hold nothing: Vercel only wants to hear that it arrived.
+    if !records.is_empty() {
         ingest_otlp_logs(
             &state,
             &policy,
             &headers,
-            &req,
+            &vercel_logs(&records, Utc::now()),
             decoded.len() as u64,
             OverBudget::Refused(TelemetryIngestSurface::VercelLogDrain),
         )
         .await?;
     }
-
-    Ok((StatusCode::OK, Json(json!({ "ingested": total }))).into_response())
+    Ok(Json(json!({})).into_response())
 }
 
 #[cfg(test)]
@@ -2120,15 +2015,45 @@ mod tests {
         );
         *ks.service.lock() = Ok(Some("Cloud".to_string()));
 
-        // Firehose decode_firehose_envelope malformed encoding & invalid JSON
+        // A delivery that says it is packed, and is not.
         let conn = sample_conn(true, None);
         let mut bad_enc = HeaderMap::new();
         bad_enc.insert(
             header::CONTENT_ENCODING,
             axum::http::HeaderValue::from_static("gzip"),
         );
-        let bad =
-            decode_firehose_envelope(&st, &conn, &bad_enc, Body::from("not-gzip"), "r1").await;
+        let bad = read_firehose_delivery(&st, &conn, &bad_enc, Body::from("not-gzip"), "r1").await;
         assert_eq!(bad.err().map(|r| r.status()), Some(StatusCode::BAD_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn records_that_cannot_be_read_are_counted() -> Result<(), Box<dyn std::error::Error>> {
+        let (state, ..) = TelemetryState::in_memory();
+        let conn = CloudStreamConnection::aws("aws-1", "proj-1", "key");
+        let ctx = FirehoseDeliveryContext {
+            state: &state,
+            conn: &conn,
+            service_name: "",
+            request_id: "1",
+            dedup_key: "1",
+            region: "",
+        };
+        // A gzip that breaks off, bytes that are no text and no metrics, and a line of a log.
+        let records = [&[0x1f, 0x8b, 0x08, 0x00][..], &[0xff, 0xfe], b"a line"];
+        let mut records = Vec::from(records.map(|bytes| BASE64_STD.encode(bytes)));
+        records.push("no Base64!".to_string());
+        let records: Vec<Value> = records.iter().map(|data| json!({ "data": data })).collect();
+        let sent = json!({ "records": records }).to_string();
+        for (is_metrics, unreadable, lines) in [(false, 3, 1), (true, 4, 0)] {
+            let unpacked = unpack_firehose_delivery(&HeaderMap::new(), sent.as_bytes());
+            let (delivery, _) = unpacked.map_err(|refusal| refusal.2)?;
+            let batch = decode_firehose_records(&ctx, delivery.records, is_metrics, 1)
+                .await
+                .map_err(|refusal| refusal.status().to_string())?;
+            let read = batch.logs.values().map(Vec::len).sum::<usize>();
+            let left_out = delivery.unreadable + batch.unreadable;
+            assert_eq!((left_out, read), (unreadable, lines));
+        }
+        Ok(())
     }
 }

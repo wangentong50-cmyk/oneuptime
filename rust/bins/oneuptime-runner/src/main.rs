@@ -7,7 +7,7 @@ use ou_config::EnvSource;
 use ou_runbook::{RunnerConfig, RunnerRuntime, RunnerSandboxDriver, SandboxRuntimeMode};
 use ou_runtime::log_level::level_name;
 use ou_runtime::own_telemetry::OwnTelemetryCollector;
-use ou_runtime::{init_tracing_with_collector, LogStream};
+use ou_runtime::{init_tracing_with_collector, LogOutput, LogStream};
 use serde_json::json;
 use std::ffi::OsString;
 use std::future::Future;
@@ -139,6 +139,7 @@ async fn run_runner_cli(
         None
     };
     init_logging(&cfg, telemetry_collector.as_ref());
+    ou_http_kit::warn_if_nothing_is_checked();
     // What Node's Runner warns of in its settings as it starts.
     for warning in &cfg.warnings {
         tracing::warn!("{warning}");
@@ -214,7 +215,12 @@ async fn run_runner_cli(
 /// raise for the global Runner changes while it lasts (#12835).
 fn init_logging(cfg: &RunnerConfig, collector: Option<&OwnTelemetryCollector>) {
     let directives = level_name(cfg.log_level_filter()).to_ascii_lowercase();
-    init_tracing_with_collector(cfg.json_logs, LogStream::Stdout, &directives, collector);
+    let output = LogOutput {
+        service: "runner",
+        json: cfg.json_logs,
+        stream: LogStream::Stdout,
+    };
+    init_tracing_with_collector(output, &directives, collector);
 }
 
 /// Runs `work` to completion unless a signal asks the runner to stop first. A signal that

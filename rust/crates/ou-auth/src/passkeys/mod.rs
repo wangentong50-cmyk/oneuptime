@@ -110,6 +110,12 @@ pub mod challenge_keys {
         format!("mobile-passkey-enrolment-{}", sha256_b64url(hand_off_id))
     }
 
+    /// The code an authenticator app showed in a step of 30 seconds, once it
+    /// is used: `used-authenticator-code-<appId>-<step>`.
+    pub fn used_authenticator_code(app_id: &str, step: u64) -> String {
+        format!("used-authenticator-code-{app_id}-{step}")
+    }
+
     /// SHA-256 base64url (no padding) matching `MobilePasskeyLoginService.hash`.
     pub fn sha256_b64url(value: &str) -> String {
         ou_crypto::sha256_base64url(value.as_bytes())
@@ -169,12 +175,30 @@ pub fn assert_passkey_origin(
     }
 }
 
+/// What the challenge's id follows in the cookie of a sign-in the mobile app started.
+const MOBILE_SIGN_IN: &str = "mobile.";
+
 /// Builds the `oneuptime-passkey-login` HttpOnly `SameSite=Strict` challenge-binding cookie.
-pub fn build_passkey_login_cookie(challenge_id: &str, protocol: HttpProtocol) -> BuiltCookie {
-    BuiltCookie::new(cookie_names::PASSKEY_LOGIN, challenge_id, protocol)
+pub fn build_passkey_login_cookie(
+    challenge_id: &str,
+    is_mobile: bool,
+    protocol: HttpProtocol,
+) -> BuiltCookie {
+    let started_by = if is_mobile { MOBILE_SIGN_IN } else { "" };
+    let value = format!("{started_by}{challenge_id}");
+    BuiltCookie::new(cookie_names::PASSKEY_LOGIN, value, protocol)
         .http_only(true)
         .same_site(SameSite::Strict)
         .max_age(WEBAUTHN_CHALLENGE_TTL.as_secs() as i64)
+}
+
+/// The challenge a [`build_passkey_login_cookie`] cookie is bound to, and whether the mobile app
+/// started the sign-in.
+pub fn read_passkey_login_cookie(value: &str) -> (&str, bool) {
+    match value.strip_prefix(MOBILE_SIGN_IN) {
+        Some(challenge_id) => (challenge_id, true),
+        None => (value, false),
+    }
 }
 
 // ============================================================================

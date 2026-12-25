@@ -8,26 +8,20 @@
 use crate::auth::{
     authenticate_http, check_project_signal_shed_429, check_telemetry_token,
     ingestion_disabled_ok_response, refused_key, shed_refusal_with_message, stamp_key_use,
-    IngestSignal, TelemetryIngestSurface, TelemetryState,
+    IngestSignal, TelemetryIngestSurface, TelemetryKeyPolicy, TelemetryState,
 };
-use crate::compatible_decoders::{
-    datadog_tags_to_key_values, decode_datadog_series_proto, decode_datadog_sketches_proto,
-    decode_datadog_traces_payload, decode_prometheus_remote_write, is_prometheus_v2_content_type,
-    normalize_hex_id, translate_sentry_check_in, translate_sentry_event_value,
-    translate_sentry_feedback, translate_sentry_log_item, translate_sentry_profile_item,
-    translate_sentry_span_item, DecodedSentryPayload,
-};
+use crate::compatible_decoders::{decode_prometheus_remote_write, is_prometheus_v2};
 use crate::otlp_bridge::{
     budget_gate, count_batch, datetime_to_unix_nano, ingest_otlp_logs, ingest_otlp_metrics,
     ingest_otlp_profiles, ingest_otlp_traces, kv_str, materialize_otlp_logs_to_json,
     materialize_otlp_metrics_to_json, service_name_header, OverBudget,
     DEFAULT_TELEMETRY_RETENTION_DAYS, UNKNOWN_SERVICE_NAME,
 };
-use crate::otlp_fields::severity_from_word;
+use crate::otlp_fields::{normalize_hex_id, severity_from_word};
 use crate::secondary::LARGE_BODY_LIMIT;
 use crate::wire::{
-    capture_request_id, decode_body_http, header_str, log_requests_too_large, read_json,
-    snappy_decompress, write_rows_http, BodyRefusal, ProtoReader, WireCodecError,
+    capture_request_id, header_str, hold_share, log_requests_too_large, read_body_http, read_json,
+    read_snappy_or_raw_http, write_rows_http, BodyRefusal, ProtoReader, WireCodecError,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
@@ -41,7 +35,6 @@ use ou_config::{js, js_json};
 use ou_runtime::app_metrics::telemetry_ingest::IngestRoute;
 use ou_runtime::ingest_metrics::{ingest_metrics_middleware, route_ending, IngestRoutes};
 use ou_telemetry::auth::BudgetSignal;
-use ou_telemetry::correlation::extract_resource_entity_keys;
 pub(crate) use ou_telemetry::decode_base64_like_node;
 use ou_telemetry::exception::{
     extract_exception_from_log_with_stored, extract_exceptions_with_fingerprints_from_span,
@@ -51,11 +44,12 @@ use ou_telemetry::exception_store::{
     resolve_exception_items_in_pg, save_or_update_telemetry_exceptions_batch,
 };
 use ou_telemetry::otlp_codec::{
-    canonical_severity_text_for_number, log_record_to_row, log_severity_number_from_text,
-    span_to_row, AnyValue, ExceptionItemV3, InstrumentationScope, KeyValue, NumberDataPoint,
-    NumberValue, OtlpLogRecord, OtlpLogsRequest, OtlpMetric, OtlpMetricData, OtlpMetricsRequest,
-    OtlpResource, ResourceLogs, ResourceMetrics, RowMaterializeContext, ScopeLogs, ScopeMetrics,
+    canonical_severity_text_for_number, log_record_to_row, span_to_row, AnyValue, ExceptionItemV3,
+    InstrumentationScope, KeyValue, NumberDataPoint, NumberValue, OtlpLogRecord, OtlpLogsRequest,
+    OtlpMetric, OtlpMetricData, OtlpMetricsRequest, OtlpResource, ResourceLogs,
+    RowMaterializeContext, ScopeLogs,
 };
+use ou_telemetry::resource_entities::{attribute_texts, extract_resource_entity_keys};
 use ou_telemetry::retention_edition::RetentionOverrides;
 use ou_telemetry::service_resolution::{
     PgTelemetryServiceStore, TelemetryServiceStore, SERVICE_ENTITY_TYPE,
@@ -97,11 +91,11 @@ pub fn router(state: TelemetryState) -> Router {
         )
         .route(
             "/datadog/v0.4/traces",
-            post(datadog_tracer_traces).put(datadog_tracer_traces),
+            post(datadog_tracer_traces_v04).put(datadog_tracer_traces_v04),
         )
         .route(
             "/datadog/v0.5/traces",
-            post(datadog_tracer_traces).put(datadog_tracer_traces),
+            post(datadog_tracer_traces_v05).put(datadog_tracer_traces_v05),
         )
         .route(
             "/sentry/api/{sentryProjectId}/envelope",
@@ -126,6 +120,7 @@ pub fn router(state: TelemetryState) -> Router {
             state.key_store,
             stamp_key_use,
         ))
+        .layer(axum::middleware::from_fn(hold_share))
         .layer(axum::middleware::from_fn(log_requests_too_large))
         .layer(axum::middleware::from_fn(capture_request_id))
         .layer(axum::middleware::from_fn_with_state(
@@ -418,6 +413,22 @@ fn basic_key(headers: &HeaderMap) -> Option<String> {
 // 1. Prometheus Remote Write (`POST /prometheus/api/v1/write`)
 // ============================================================================
 
+/// The messages of remote write that are read, for a sender whose own is not.
+const PROMETHEUS_ACCEPT: HeaderValue = HeaderValue::from_static(
+    "application/x-protobuf;proto=prometheus.WriteRequest, application/x-protobuf;proto=io.prometheus.write.v2.Request",
+);
+
+/// A refusal of remote write. That of a message or a coding that is not read says which are, as
+/// version 2.0 asks.
+fn prometheus_refusal(mut refusal: Response) -> Response {
+    if refusal.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+        let headers = refusal.headers_mut();
+        headers.insert(header::ACCEPT, PROMETHEUS_ACCEPT);
+        headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("snappy"));
+    }
+    refusal
+}
+
 async fn prometheus_remote_write(
     State(state): State<TelemetryState>,
     headers: HeaderMap,
@@ -455,19 +466,29 @@ async fn prometheus_remote_write(
         return Ok(resp);
     }
 
+    let content_type = header_str(&headers, "content-type").unwrap_or("");
+    let Some(is_v2) = is_prometheus_v2(content_type) else {
+        let refusal = (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "Unsupported remote write proto. Send prometheus.WriteRequest (remote write 1.0) or io.prometheus.write.v2.Request (2.0).",
+        );
+        return Ok(prometheus_refusal(refusal.into_response()));
+    };
+
     let encoding = header_str(&headers, "content-encoding")
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
     let proto_bytes = if encoding.is_empty() {
         // Prometheus Remote Write defaults to snappy unless raw protobuf is sent directly.
-        snappy_decompress(&body, LARGE_BODY_LIMIT).unwrap_or_else(|_| body.to_vec())
+        read_snappy_or_raw_http(&body, LARGE_BODY_LIMIT).await?
     } else {
-        decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, true)?
+        read_body_http(&headers, &body, LARGE_BODY_LIMIT, true)
+            .await
+            .map_err(prometheus_refusal)?
     };
 
-    let content_type = header_str(&headers, "content-type").unwrap_or("");
-    let is_v2 = is_prometheus_v2_content_type(content_type);
     let write = decode_prometheus_remote_write(&proto_bytes, is_v2).map_err(|err| {
         let refusal = match err {
             WireCodecError::UnpackedTooLarge(err) => BodyRefusal::TooLarge(err),
@@ -526,17 +547,24 @@ async fn prometheus_remote_write(
     } else {
         StatusCode::NO_CONTENT.into_response()
     };
-    if let Ok(v) = HeaderValue::from_str(&write.samples_written.to_string()) {
-        resp.headers_mut()
-            .insert("x-prometheus-remote-write-written-samples", v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&write.histograms_written.to_string()) {
-        resp.headers_mut()
-            .insert("x-prometheus-remote-write-written-histograms", v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&write.exemplars_written.to_string()) {
-        resp.headers_mut()
-            .insert("x-prometheus-remote-write-written-exemplars", v);
+    // Without these, a sender of version 2.0 takes it that nothing was written.
+    if is_v2 {
+        for (name, written) in [
+            (
+                "x-prometheus-remote-write-samples-written",
+                write.samples_written,
+            ),
+            (
+                "x-prometheus-remote-write-histograms-written",
+                write.histograms_written,
+            ),
+            (
+                "x-prometheus-remote-write-exemplars-written",
+                write.exemplars_written,
+            ),
+        ] {
+            resp.headers_mut().insert(name, HeaderValue::from(written));
+        }
     }
     Ok(resp)
 }
@@ -579,14 +607,8 @@ pub fn decode_prometheus_write_request(
     proto_bytes: &[u8],
 ) -> Result<PrometheusWrite, String> {
     let decoded = decode_prometheus_remote_write(proto_bytes, false).map_err(|e| e.to_string())?;
-    let rows = materialize_otlp_metrics_to_json(
-        project_id,
-        &decoded.request,
-        None,
-        None,
-        Utc::now(),
-        false,
-    );
+    let rows =
+        materialize_otlp_metrics_to_json(project_id, &decoded.request, None, None, Utc::now());
     Ok(PrometheusWrite {
         rows,
         samples_written: decoded.samples_written,
@@ -625,9 +647,9 @@ async fn loki_push(
 
     let decoded = if is_proto && header_str(&headers, "content-encoding").is_none() {
         // Loki protobuf pushes are often snappy-compressed without a Content-Encoding header.
-        snappy_decompress(&body, LARGE_BODY_LIMIT).unwrap_or_else(|_| body.to_vec())
+        read_snappy_or_raw_http(&body, LARGE_BODY_LIMIT).await?
     } else {
-        decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, true)?
+        read_body_http(&headers, &body, LARGE_BODY_LIMIT, true).await?
     };
 
     // Node answers a body it cannot read in plain text, which clients log.
@@ -1202,15 +1224,16 @@ fn read_label_hex_escape(chars: &[char], pos: usize, digits: usize) -> Option<(c
 }
 
 mod datadog;
-mod splunk_and_sentry;
+mod sentry;
+mod splunk;
 
 use datadog::*;
-use splunk_and_sentry::*;
+use sentry::*;
+use splunk::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::TelemetryKeyPolicy;
     use crate::node_fixtures::{self, TestResult};
     use axum::body::Body;
     use axum::http::{Method, Request};

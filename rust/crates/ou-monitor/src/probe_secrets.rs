@@ -1,6 +1,6 @@
-//! Monitor secret resolution, caching, TOTP parameter parsing, and placeholder
+//! Monitor secret resolution, caching, and placeholder
 //! substitution (`MonitorSecretService.getSecretsForMonitors`, `Telemetry/Utils/Monitor.ts`,
-//! `MonitorSecretReferences.ts`, `MonitorRequestBody.ts`, `TotpSecret.ts`).
+//! `MonitorSecretReferences.ts`, `MonitorRequestBody.ts`).
 //!
 //! Resolves secrets from PostgreSQL `"MonitorSecret"` respecting `"monitorAccess"`:
 //! - `"All Monitors"` (every monitor in the project)
@@ -14,16 +14,19 @@
 //! `step.value.totpSecrets` for the probe to generate live codes at check time.
 
 use crate::monitor_keys::KeySecrets;
-use data_encoding::BASE32_NOPAD;
-use ou_config::{TextRoom, TextTooLong};
+use ou_config::js::is_line_terminator;
+use ou_config::placeholders::{placeholders, ClosingBraces};
+use ou_config::{each_once, TextRoom, TextTooLong};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::{PgPool, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
-use url::Url;
 use uuid::Uuid;
+
+pub use ou_monitor_text::totp_secret::{
+    read_stored_totp_secret as read_totp_secret, TotpParameters,
+};
 
 /// Prefix for monitor secret references (`{{monitorSecrets.NAME}}`).
 pub const MONITOR_SECRETS_REFERENCE_PREFIX: &str = "monitorSecrets.";
@@ -78,124 +81,6 @@ impl DecryptedMonitorSecret {
     pub fn is_totp(&self) -> bool {
         self.secret_type.eq_ignore_ascii_case(secret_type::TOTP)
     }
-}
-
-/// Canonical TOTP parameters sent to probes (`TotpParameters`).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TotpParameters {
-    pub secret: String,
-    pub algorithm: String,
-    pub digits: u32,
-    #[serde(rename = "periodInSeconds", alias = "period")]
-    pub period: u32,
-}
-
-impl std::fmt::Debug for TotpParameters {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TotpParameters")
-            .field("algorithm", &self.algorithm)
-            .field("digits", &self.digits)
-            .field("period", &self.period)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Parses a stored TOTP secret (either JSON `{secret, algorithm, digits, periodInSeconds}`,
-/// legacy `{..., period}`, an `otpauth://totp/...` URI, or a bare RFC 4648 base32 setup key)
-/// into canonical [`TotpParameters`] (`TotpSecret.readTotpSecret`).
-pub fn read_totp_secret(raw: &str) -> Option<TotpParameters> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 8192 {
-        return None;
-    }
-
-    // Stored canonical JSON form.
-    if trimmed.starts_with('{') {
-        if let Ok(parsed) = serde_json::from_str::<TotpParameters>(trimmed) {
-            let cleaned = normalize_base32(&parsed.secret)?;
-            return Some(TotpParameters {
-                secret: cleaned,
-                algorithm: normalize_totp_algorithm(&parsed.algorithm)?,
-                digits: normalize_totp_digits(parsed.digits)?,
-                period: normalize_totp_period(parsed.period)?,
-            });
-        }
-    }
-
-    // otpauth://totp/... URI form.
-    if trimmed
-        .get(..10)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("otpauth://"))
-    {
-        let parsed = Url::parse(trimmed).ok()?;
-        if !parsed
-            .host_str()
-            .unwrap_or_default()
-            .eq_ignore_ascii_case("totp")
-        {
-            return None;
-        }
-        let mut secret = None;
-        let mut algorithm = "SHA1".to_string();
-        let mut digits = 6u32;
-        let mut period = 30u32;
-        for (k, v) in parsed.query_pairs() {
-            match k.to_ascii_lowercase().as_str() {
-                "secret" => secret = Some(v.into_owned()),
-                "algorithm" => algorithm = normalize_totp_algorithm(&v)?,
-                "digits" => digits = normalize_totp_digits(v.parse::<u32>().ok()?)?,
-                "period" => period = normalize_totp_period(v.parse::<u32>().ok()?)?,
-                _ => {}
-            }
-        }
-        let cleaned = normalize_base32(&secret?)?;
-        return Some(TotpParameters {
-            secret: cleaned,
-            algorithm,
-            digits,
-            period,
-        });
-    }
-
-    // Bare base32 setup key.
-    let cleaned = normalize_base32(trimmed)?;
-    Some(TotpParameters {
-        secret: cleaned,
-        algorithm: "SHA1".to_string(),
-        digits: 6,
-        period: 30,
-    })
-}
-
-fn normalize_base32(input: &str) -> Option<String> {
-    let cleaned: String = input
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '\t' | '\n' | '\r' | '-' | '='))
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if cleaned.len() < 8 || cleaned.len() > 512 {
-        return None;
-    }
-    BASE32_NOPAD.decode(cleaned.as_bytes()).ok()?;
-    Some(cleaned)
-}
-
-fn normalize_totp_algorithm(alg: &str) -> Option<String> {
-    match alg.trim().to_ascii_uppercase().as_str() {
-        "SHA1" | "SHA-1" => Some("SHA1".to_string()),
-        "SHA256" | "SHA-256" => Some("SHA256".to_string()),
-        "SHA512" | "SHA-512" => Some("SHA512".to_string()),
-        _ => None,
-    }
-}
-
-fn normalize_totp_digits(digits: u32) -> Option<u32> {
-    matches!(digits, 6 | 8).then_some(digits)
-}
-
-fn normalize_totp_period(period: u32) -> Option<u32> {
-    (1..=3600).contains(&period).then_some(period)
 }
 
 /// Short-TTL bounded in-process cache of resolved monitor secrets (`MonitorSecretService`).
@@ -572,34 +457,14 @@ pub fn calls_totp_code_function(script: &str) -> bool {
 
 /// Extracts all `{{monitorSecrets.NAME}}` secret names referenced in `text`.
 pub fn referenced_secret_names(text: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for inner in find_placeholder_inners(text) {
-        if let Some(name) = inner.strip_prefix(MONITOR_SECRETS_REFERENCE_PREFIX) {
-            if !name.is_empty() && !names.iter().any(|existing| existing == name) {
-                names.push(name.to_string());
-            }
-        }
-    }
-    names
-}
-
-fn find_placeholder_inners(text: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = text[from..].find("{{") {
-        let start = from + offset + 2;
-        let line_end = text[start..]
-            .find(['\n', '\r', '\u{2028}', '\u{2029}'])
-            .map_or(text.len(), |o| start + o);
-        match text[start..line_end].find("}}") {
-            Some(close) => {
-                found.push(&text[start..start + close]);
-                from = start + close + 2;
-            }
-            None => from = line_end,
-        }
-    }
-    found
+    let names = placeholders(text)
+        .filter_map(|placeholder| {
+            placeholder
+                .inner
+                .strip_prefix(MONITOR_SECRETS_REFERENCE_PREFIX)
+        })
+        .filter(|name| !name.is_empty());
+    each_once(names).into_iter().map(str::to_string).collect()
 }
 
 /// Replaces `{{monitorSecrets.NAME}}` (and optionally `{{monitorSecrets}}`) in plain text
@@ -615,22 +480,9 @@ fn replace_secrets_in_text(
     }
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
-    while let Some(offset) = text[pos..].find("{{") {
-        let start = pos + offset;
-        let after = start + 2;
-        let line_end = text[after..]
-            .find(['\n', '\r', '\u{2028}', '\u{2029}'])
-            .map_or(text.len(), |o| after + o);
-        let Some(close) = text[after..line_end].find("}}") else {
-            out.push_str(&text[pos..line_end]);
-            pos = line_end;
-            continue;
-        };
-        let end = after + close + 2;
-        let inner = &text[after..after + close];
-        let trimmed_inner = inner.trim();
-
-        out.push_str(&text[pos..start]);
+    for placeholder in placeholders(text) {
+        let trimmed_inner = placeholder.inner.trim();
+        out.push_str(&text[pos..placeholder.start]);
         if allow_whole_map && trimmed_inner == WHOLE_SECRETS_MAP {
             for v in values.values() {
                 filled.insert(v.clone());
@@ -642,12 +494,12 @@ fn replace_secrets_in_text(
                 filled.insert(secret_val.clone());
                 out.push_str(secret_val);
             } else {
-                out.push_str(&text[start..end]);
+                out.push_str(placeholder.text);
             }
         } else {
-            out.push_str(&text[start..end]);
+            out.push_str(placeholder.text);
         }
-        pos = end;
+        pos = placeholder.end;
     }
     out.push_str(&text[pos..]);
     out
@@ -676,13 +528,14 @@ pub fn fill_secrets_in_request_body(
     let mut active_quote: Option<u8> = None;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut closing = ClosingBraces::default();
 
     while i < bytes.len() {
         if in_line_comment {
             let ch = body[i..].chars().next().unwrap_or('\n');
             out.push(ch);
             i += ch.len_utf8();
-            if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+            if is_line_terminator(ch) {
                 in_line_comment = false;
             }
             continue;
@@ -715,8 +568,9 @@ pub fn fill_secrets_in_request_body(
                 continue;
             }
             if body[i..].starts_with("{{") {
+                let close = closing.after(body, i + 2);
                 if let Some((end, replacement)) =
-                    try_expand_body_placeholder(body, i, values, Some(quote), filled)
+                    try_expand_body_placeholder(body, i, close, values, Some(quote), filled)
                 {
                     out.push_str(&replacement);
                     i = end;
@@ -749,8 +603,9 @@ pub fn fill_secrets_in_request_body(
             continue;
         }
         if body[i..].starts_with("{{") {
+            let close = closing.after(body, i + 2);
             if let Some((end, replacement)) =
-                try_expand_body_placeholder(body, i, values, None, filled)
+                try_expand_body_placeholder(body, i, close, values, None, filled)
             {
                 out.push_str(&replacement);
                 i = end;
@@ -765,20 +620,18 @@ pub fn fill_secrets_in_request_body(
     out
 }
 
+/// The secret that the placeholder from `start` to `close` names, as it is written there, and
+/// where the placeholder ends.
 fn try_expand_body_placeholder(
     body: &str,
     start: usize,
+    close: Result<usize, usize>,
     values: &BTreeMap<String, String>,
     quote: Option<u8>,
     filled: &mut HashSet<String>,
 ) -> Option<(usize, String)> {
-    let after = start + 2;
-    let line_end = body[after..]
-        .find(['\n', '\r', '\u{2028}', '\u{2029}'])
-        .map_or(body.len(), |o| after + o);
-    let close = body[after..line_end].find("}}")?;
-    let end = after + close + 2;
-    let inner = &body[after..after + close];
+    let close = close.ok()?;
+    let inner = &body[start + 2..close];
     let name = inner.strip_prefix(MONITOR_SECRETS_REFERENCE_PREFIX)?;
     let secret_val = values.get(name)?;
     filled.insert(secret_val.clone());
@@ -786,7 +639,7 @@ fn try_expand_body_placeholder(
         Some(q) => escape_for_json_string(secret_val, q),
         None => secret_val.clone(),
     };
-    Some((end, rendered))
+    Some((close + 2, rendered))
 }
 
 fn escape_for_json_string(value: &str, quote: u8) -> String {
@@ -817,9 +670,8 @@ fn take_room_for_secrets(
         if !has_secret_reference(text) {
             return Ok(());
         }
-        find_placeholder_inners(text)
-            .into_iter()
-            .map(str::trim)
+        placeholders(text)
+            .map(|placeholder| placeholder.inner.trim())
             .try_for_each(|inner| {
                 if inner == WHOLE_SECRETS_MAP {
                     return room.take_json(values);
@@ -1350,6 +1202,27 @@ mod tests {
         };
         assert_eq!(filled(4), (Some(4 * 1024 * 1024), true));
         assert_eq!(filled(5), (Some(5 * 22), false));
+    }
+
+    /// A line is read once, and not once for each `{{` on it, closed or not.
+    #[test]
+    fn many_braces_of_a_body_are_read_in_a_time_in_line_with_their_number() {
+        const MANY: usize = 400_000;
+        let secrets = BTreeMap::from([("Key".to_string(), "k".to_string())]);
+        let filled = |body: &str, format: &str| {
+            fill_secrets_in_request_body(body, &secrets, Some(format), &mut HashSet::new())
+        };
+        let opened = "{".repeat(MANY);
+        let quoted = format!("\"{opened}\"");
+        for format in ["JSON", "Text"] {
+            assert_eq!(filled(&opened, format), opened);
+            assert_eq!(filled(&quoted, format), quoted);
+            let named = "{{monitorSecrets.Key}}".repeat(MANY);
+            assert_eq!(filled(&named, format), "k".repeat(MANY));
+        }
+        let names = (0..MANY).map(|n| format!("{{{{monitorSecrets.v{n}}}}}"));
+        let named = names.collect::<String>();
+        assert_eq!(referenced_secret_names(&named).len(), MANY);
     }
 
     /// A secret of letters of more than one byte is no setup key and no link: it is none.

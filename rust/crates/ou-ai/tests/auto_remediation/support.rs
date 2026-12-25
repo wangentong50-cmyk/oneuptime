@@ -89,8 +89,6 @@ impl WorkspaceMessaging for Channels {
 
     async fn refresh_announcement_card(&self, _record: &WorkspaceRecord) {}
 
-    fn refresh_on_call_policy_run_message(&self, _execution_log_id: &str) {}
-
     async fn post_playbook_approval(&self, _approval: &PlaybookApproval) -> usize {
         0
     }
@@ -137,6 +135,10 @@ impl World {
         let Some((database, pool)) = fresh_pool().await? else {
             return Ok(None);
         };
+        // The reads OneUptime AI shares with the MCP server, as the server's app installs them.
+        ou_ai::shared_tool_reads::install_shared_tool_reader(Arc::new(
+            ou_mcp::SharedToolReads::default(),
+        ));
         // The job queue, as the server makes it when it starts.
         PgJobQueue::new(pool.clone()).ensure_schema().await?;
         let project_id: Uuid = sqlx::query_scalar(

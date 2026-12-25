@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
 use ou_db_pg::server_products::ProductKey;
 use ou_db_pg::{InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor};
 use serde_json::{json, Map, Value};
@@ -60,6 +59,7 @@ async fn set_up_paging_covers_metadata_prepare_check_and_execute() -> TestResult
     props.user_id = Some(user_id.to_string());
     let ctx = SetupActionContext {
         project_id,
+        conversation: None,
         props,
         service: Arc::new(PgService::new(
             Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
@@ -73,9 +73,10 @@ async fn set_up_paging_covers_metadata_prepare_check_and_execute() -> TestResult
         public_origin: None,
         plan_limits: PlanLimits::default(),
         is_outside_chat: false,
-        run_feed: OnCallRunFeedRelay::default(),
-        code_tasks: None,
         enterprise_features: None,
+        page: None,
+        project_llm: None,
+        records_seen: None,
     };
 
     // Check refusal when nobody is named to page
@@ -107,6 +108,13 @@ async fn set_up_paging_covers_metadata_prepare_check_and_execute() -> TestResult
         .map_err(|e| format!("execute set_up_paging: {e:?}"))?;
     assert_eq!(res.row_count, 1);
     assert!(res.card.is_some());
+    // Nobody else and no team is paged, so neither is told.
+    assert!(
+        res.text_for_llm
+            .contains(" | pagesThePersonAsking=true | runsFor=every new incident and alert"),
+        "{}",
+        res.text_for_llm
+    );
 
     // Second check & execute refuse because project pages people already
     assert!(action.check(&prep.arguments, &ctx).await.is_some());

@@ -2,16 +2,21 @@
 //! message is known by, why one was not taken, and which servers are never asked. What each
 //! provider is asked for is held against Node in `provider_requests.rs`.
 use crate::support::{refused_url, Answer, Captured, FakeServer, TestResult};
-use crate::telephony_support::{dispatcher_asking, loopback_dispatcher, ready_for_message};
+use crate::telephony_support::{
+    dispatcher_asking, loopback_dispatcher, project_config, provider_accounts, ready_for_message,
+    ProviderAccount, PUBLIC_URL,
+};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use ou_notifications::voice_sms::OutgoingMessage;
 use ou_notifications::{
     build_azure_acs_recognize_payload, build_plivo_voice_xml_with_steps,
-    build_sinch_ace_dtmf_svaml, build_telnyx_texml_with_gather, AlternativeCallGather,
+    build_sinch_ace_dtmf_svaml, build_telnyx_texml_with_gather,
+    project_call_sms_config_to_alternative_config, AlternativeCallGather,
     AlternativeProviderConfig, AlternativeTelephonyDispatcher, TelephonyError,
     TelephonyProviderKind, TwimlStep,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 type Failure = Box<dyn std::error::Error>;
@@ -120,6 +125,76 @@ async fn azure_needs_a_base64_access_key_and_an_address_of_azure() -> TestResult
     Ok(())
 }
 
+/// What the provider of `account` is asked for an SMS, or for a call, of a project that has its
+/// calls find out about voicemail, or does not.
+async fn asked_for(
+    account: &ProviderAccount,
+    is_call: bool,
+    detects_voicemail: bool,
+) -> Result<Value, Failure> {
+    let saved = project_config(account.provider, account.settings.clone(), &account.secrets);
+    let config = project_call_sms_config_to_alternative_config(&saved).ok_or("no such provider")?;
+    let config = config.for_message(OutgoingMessage {
+        is_call,
+        public_url: PUBLIC_URL,
+        log: Some(("log-1".to_owned(), "token-1")),
+        detects_voicemail,
+        ..OutgoingMessage::default()
+    });
+    let server = FakeServer::start(vec![Answer::json(200, &json!({}))]).await?;
+    // It may not be the answer the provider gives. What it was asked counts here.
+    let _ = dispatcher_asking(&server.base)?
+        .dispatch(&config, "+15551112222", "Disk full", is_call)
+        .await;
+    Ok(server.request(0)?.json()?)
+}
+
+/// They charge for the check, so it is asked for only where the project wants it. The call goes on
+/// meanwhile, for a person who picks up waits for its words.
+#[tokio::test]
+async fn telnyx_vonage_and_plivo_find_out_about_voicemail_where_the_project_wants_it() -> TestResult
+{
+    let mut checked = Vec::new();
+    for account in provider_accounts()? {
+        let provider = account.provider;
+        if !["Telnyx", "Vonage", "Plivo"].contains(&provider) {
+            continue;
+        }
+        let without = asked_for(&account, true, false).await?;
+        let check = match provider {
+            "Telnyx" => json!({
+                "MachineDetection": "DetectMessageEnd",
+                "AsyncAmd": true,
+                "AsyncAmdStatusCallback": without["StatusCallback"],
+                "AsyncAmdStatusCallbackMethod": "POST",
+                "CancelPlaybackOnMachineDetection": false,
+                "CancelPlaybackOnDetectMessageEnd": false,
+            }),
+            "Vonage" => json!({ "machine_detection": "continue" }),
+            _ => json!({
+                "machine_detection": "true",
+                "machine_detection_time": 5000,
+                "machine_detection_url": without["hangup_url"],
+                "machine_detection_method": "POST",
+            }),
+        };
+        let mut expected = without;
+        for (field, asked) in check.as_object().into_iter().flatten() {
+            assert_eq!(expected[field], Value::Null, "{provider}, off: {field}");
+            assert_ne!(*asked, Value::Null, "{provider}: no address for {field}");
+            expected[field] = asked.clone();
+        }
+        assert_eq!(asked_for(&account, true, true).await?, expected);
+
+        // Nobody picks up an SMS.
+        let sms = asked_for(&account, false, false).await?;
+        assert_eq!(asked_for(&account, false, true).await?, sms);
+        checked.push(provider);
+    }
+    assert_eq!(checked, ["Telnyx", "Vonage", "Plivo"]);
+    Ok(())
+}
+
 /// Node knew such a message by its log's ID too, which every provider is told.
 #[tokio::test]
 async fn a_message_the_provider_gives_no_id_is_known_by_its_log_s() -> TestResult {
@@ -164,8 +239,8 @@ async fn unreachable_provider_is_a_transport_error() -> TestResult {
         .ok_or("unreachable")?;
     assert!(matches!(
         &error,
-        TelephonyError::Transport(message)
-            if message == "Telnyx: request failed (it could not be connected to)."
+        TelephonyError::NotReached(message)
+            if message == "Telnyx: request failed (the connection was refused)."
     ));
     Ok(())
 }
@@ -262,9 +337,9 @@ async fn twilio_call_through_the_dispatcher_says_the_message_and_hangs_up() -> T
         .await?;
     assert_eq!(result.external_id.as_deref(), Some("CA9"));
     let request = server.request(0)?;
-    assert!(request.form_field("Twiml").ends_with(
-        r#"<Say voice="Polly.Joanna" language="en-US">Disk full</Say><Hangup/></Response>"#
-    ));
+    assert!(request
+        .form_field("Twiml")
+        .ends_with("<Say>Disk full</Say><Hangup/></Response>"));
     // No voicemail callback, so no answering-machine detection, as in Node.
     assert_eq!(request.form_field("MachineDetection"), "");
     assert_eq!(
@@ -341,7 +416,7 @@ async fn undelivered_dispatch_is_a_provider_error_in_nodes_words() -> TestResult
 }
 
 #[tokio::test]
-async fn unreachable_dispatch_is_a_bad_gateway() -> TestResult {
+async fn a_gateway_that_is_not_reached_gave_no_answer() -> TestResult {
     let error = dispatcher()
         .dispatch(&gateway_config(&refused_url().await?), "+1555", "hi", false)
         .await
@@ -349,8 +424,7 @@ async fn unreachable_dispatch_is_a_bad_gateway() -> TestResult {
         .ok_or("unreachable")?;
     assert!(matches!(
         &error,
-        TelephonyError::Provider { status_code: 502, message, .. }
-            if message.contains("could not be reached")
+        TelephonyError::Transport(message) if message.contains("could not be reached")
     ));
     Ok(())
 }

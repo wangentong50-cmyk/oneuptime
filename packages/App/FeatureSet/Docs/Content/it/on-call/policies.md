@@ -36,7 +36,7 @@ Una policy non avvisa nessuno finché qualcosa non la esegue. Ogni incidente, av
 | --- | --- | --- |
 | Il record stesso | Il campo **Policy di reperibilità** alla creazione di un incidente o di un avviso, un modello di incidente, o la sezione chiusa **Reperibilità** nei criteri di un monitor | [Dichiarare un incidente](/docs/incidents/declaring-incidents) |
 | Regole di reperibilità | **Incidenti → Regole → Regole di reperibilità** e **Avvisi → Regole → Regole di reperibilità** aggiungono le policy di ogni regola che corrisponde | [Regole di reperibilità degli incidenti](/docs/incidents/settings#regole-di-reperibilità-degli-incidenti) |
-| Regole di raggruppamento | Una regola di raggruppamento esegue le sue policy quando apre un episodio | [Episodi di avvisi e regole di raggruppamento](/docs/alerts/episodes) |
+| Regole di raggruppamento | Una regola di raggruppamento esegue le sue policy quando apre o riapre un episodio | [Episodi di avvisi e regole di raggruppamento](/docs/alerts/episodes) |
 | A mano | **Esegui policy di reperibilità**, nel menu **Azioni** di un feed, o su un messaggio di Slack o Microsoft Teams | [Il feed dell'incidente](/docs/incidents/notes-owners-and-feed#il-feed-dellincidente) |
 | Chat e flussi di lavoro | `/oneuptime page` in Slack o Microsoft Teams, e il passo **Page an On-Call Policy** di un flusso di lavoro | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Ogni riga mostra che cosa ha avviato l'esecuzione, quando, il suo **Stato** e ch
 Archiviare toglie una policy dal servizio e conserva tutto: aprite le **Impostazioni** della policy e fate clic su **Archivia** nella sua scheda di archiviazione, oppure selezionate delle policy nell'elenco e scegliete **Archivia**.
 
 - Una policy archiviata non avvisa nessuno. Gli incidenti e gli avvisi che la usano la saltano, e un'esecuzione ancora in escalation si ferma al passo successivo.
+- Nessuno è reperibile per essa. Le persone che avvisava non ricevono messaggi sui loro turni per essa, **Reperibilità → Prontezza** tralascia chi non è avvisato da nessun'altra policy, e il loro [tempo di reperibilità](/docs/on-call/readiness#tempo-di-reperibilità-dellutente) per essa termina. Tutto riprende non appena se ne annulla l'archiviazione.
 - Le regole, i modelli, i budget e i criteri dei monitor che la hanno la mantengono. Non può essere aggiunta ad altri finché non se ne annulla l'archiviazione.
 - Esce dall'elenco **Policy di reperibilità** e passa in **Reperibilità → Avanzato → Policy archiviate**, dove **Annulla archiviazione** la rimette in servizio. Mantiene il suo nome: a chi crea una nuova policy con quel nome viene chiesto di annullare invece l'archiviazione di questa.
 

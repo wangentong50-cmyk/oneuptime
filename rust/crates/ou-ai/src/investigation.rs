@@ -6,12 +6,14 @@
 
 use crate::agentic::{
     AgenticStepRunRequest, AgenticStepRunResult, AgenticStepRunner, CancellationProbe,
-    LlmCompletionBackend, NewContextSource, ObservabilityToolExecutor,
+    LlmCompletionBackend, NewContextSource, ObservabilityToolExecutor, RunEnd,
 };
 use crate::ai_context::AiContextActivity;
-use crate::ai_rules::{ai_context_rules, mcp_server_allowance, RuleEntity};
+use crate::ai_rules::{
+    ai_context_rules, code_repository_allowance, mcp_server_allowance, RuleEntity,
+};
 use crate::ask_ai::history::strip_fabricated_citation_markers;
-use crate::ask_ai::prompt::build_run_system_prompt;
+use crate::ask_ai::prompt::{build_run_system_prompt, RunActs};
 use crate::ask_ai::tools::all_tools;
 use crate::auto_remediation::read_audience::FixAudience;
 use crate::auto_remediation::{mcp_fix_runner, plan_runner, RemediationServices};
@@ -24,7 +26,8 @@ use crate::governance::{
     AIAgentRunLimits, AIRunLane, AI_ALERT_INVESTIGATION_FEATURE, AI_INCIDENT_INVESTIGATION_FEATURE,
     AI_INSIGHT_TRIAGE_FEATURE, AI_SECURITY_CASE_TRIAGE_FEATURE,
 };
-use crate::insight_triage::{insight_summary, keep_triage};
+use crate::incident_follow_up::{check_again_if_due, why_again, WhyAgain};
+use crate::insight_triage::{code_repositories_of_triage, insight_summary, keep_triage};
 use crate::investigation_card::SubjectKind;
 use crate::investigation_context::{self, log_stall, RunSubject};
 use crate::investigation_coverage::{CoveredAlerts, Opening};
@@ -39,15 +42,15 @@ use crate::investigation_recording::{
     InvestigationRecordedToolDefinition, InvestigationRecorder, InvestigationRecordingInputs,
     InvestigationRecordingRunLimits,
 };
-use crate::investigation_report::{build_branded_report, ReportCitation};
+use crate::investigation_report::{build_branded_report, with_lead, ReportCitation};
 use crate::llm::{LLMMessage, LLMProviderConfig, LlmType};
-use crate::pipelines::InvestigationTldr;
 use crate::project_llm_backend::{ProjectLlmBackend, ProjectLlmCallContext};
 use crate::prompt_text::{field, MAX_PROMPT_FIELD_LENGTH};
-use crate::root_cause_post::post_root_cause;
+use crate::report_text::{extract_ruled_out_causes, report_summary, with_ai_context};
+use crate::root_cause_post::{post_root_cause, RootCauseNews};
 use crate::run_attempts::{fail_or_requeue, FailedAttemptOutcome};
 use crate::run_limits::AiRunLimitsSource;
-use crate::run_queue::hand_off_settled_investigation;
+use crate::run_queue::{hand_off_settled_investigation, Heartbeat};
 use crate::service::ProjectLlm;
 use crate::toolbox::{
     build_full_toolbox_definitions, ClickHouseQueryClient, PgClickHouseToolExecutor,
@@ -55,6 +58,7 @@ use crate::toolbox::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use ou_code_host::allowance::{CodeRepositoryAllowance, EVERY_CODE_REPOSITORY};
 use ou_crypto::{decrypt_with_rotation, ENCRYPTED_VALUE_PREFIX};
 use ou_db_pg::on_call_run_feed::{OnCallRunFeedNews, OnCallRunFeedRelay};
 use ou_db_pg::workspace_messaging::{WorkspaceEventType, WorkspaceRecord};
@@ -412,8 +416,8 @@ impl Attempt {
 
     /// Says the run is alive every minute, between its steps too: one slow model call can
     /// outlast the stale sweep.
-    pub(crate) fn keep_alive(self, pool: PgPool) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
+    pub(crate) fn keep_alive(self, pool: PgPool) -> Heartbeat {
+        Heartbeat::start(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.tick().await;
             loop {
@@ -462,6 +466,8 @@ struct Briefing {
     additional_instructions: Option<String>,
     offered_tools: Vec<String>,
     extra_tools: Vec<InvestigationRecordedToolDefinition>,
+    /// Why its incident is checked again, of a second investigation.
+    again: Option<WhyAgain>,
 }
 
 impl Briefing {
@@ -516,6 +522,7 @@ async fn brief(
             .collect();
     // What of its infrastructure an incident's or alert's run can look at directly.
     let mut linked_access: Vec<String> = Vec::new();
+    let again = why_again(&services.pool, run, activity).await;
     let (persona, context) = if run.subject_kind == "security_case" {
         let context = load_security_case(&services.pool, run.project_id, run.subject_id)
             .await
@@ -578,11 +585,14 @@ async fn brief(
             }
             linked_access = starting.instructions;
         }
+        if let Some(again) = &again {
+            context = format!("{}\n{context}", again.context());
+        }
         (INVESTIGATION_PERSONA, context)
     };
     let mut system = format!(
         "{}\n\n{persona}",
-        build_run_system_prompt(prompt_time, &offered_tools)
+        build_run_system_prompt(prompt_time, &offered_tools, RunActs::Never)
     );
     let mut addenda: Vec<String> = Vec::new();
     if can_run_commands {
@@ -605,6 +615,7 @@ async fn brief(
         additional_instructions,
         offered_tools,
         extra_tools,
+        again,
     }))
 }
 
@@ -647,6 +658,20 @@ async fn mcp_servers(
             tracing::error!(run_id = %run.run_id, "AI: could not offer the project's external MCP servers; investigating without them: {error}");
             None
         })
+}
+
+/// The code repositories the run may read: those that the AI rules that investigate its incident
+/// or alert name, or those of the product whose problem its insight is.
+async fn code_repositories(pool: &PgPool, run: &InvestigationToRun) -> CodeRepositoryAllowance {
+    match RuleEntity::of_kind(run.subject_kind) {
+        Some(entity) => {
+            code_repository_allowance(pool, run.project_id, entity, run.subject_id).await
+        }
+        None if run.subject_kind == "insight" => {
+            code_repositories_of_triage(pool, run.project_id, run.subject_id).await
+        }
+        None => EVERY_CODE_REPOSITORY,
+    }
 }
 
 /// System persona for a security case first-look investigation. Security case triage and
@@ -742,28 +767,23 @@ pub async fn run_agentic_investigation(
 
     // The report is read by everyone who may see the incident or alert, so the project's other
     // private records are left out of what the run reads.
+    let executor = PgClickHouseToolExecutor::new(
+        pool.clone(),
+        services.clickhouse.clone(),
+        ToolCallerContext {
+            project_id,
+            user_id: run.user_id,
+            ai_run_id: Some(run_id),
+            allow_mutations: false,
+            shared_report_of: Some(subject_id),
+        },
+    )
+    .with_code_repositories(code_repositories(pool, &run).await);
     let tools = Arc::new(
-        EngineTools::new(
-            Arc::clone(&activity),
-            Arc::new(PgClickHouseToolExecutor::new(
-                pool.clone(),
-                services.clickhouse.clone(),
-                ToolCallerContext {
-                    project_id,
-                    user_id: run.user_id,
-                    ai_run_id: Some(run_id),
-                    allow_mutations: false,
-                    shared_report_of: Some(subject_id),
-                },
-            )),
-            mcp,
-        )
-        .with_recorder(recorder.clone()),
+        EngineTools::new(Arc::clone(&activity), Arc::new(executor), mcp)
+            .with_recorder(recorder.clone()),
     );
-    let system = match &ai_context {
-        Some(ai_context) => ai_context.with_prompt(&briefing.system),
-        None => briefing.system,
-    };
+    let system = with_ai_context(ai_context.as_ref(), briefing.system);
     let run_lane = AIRunLane::of_subject(subject_kind);
     let run_limits = services
         .run_limits
@@ -790,6 +810,7 @@ pub async fn run_agentic_investigation(
     // "Incident"`); a security case has no lane of its own and keeps to the project's.
     step.run_lane = run_lane;
     step.run_limits = Some(run_limits.clone());
+    step.run_end = RunEnd::WithAnswer;
     step.is_cancelled = Some(Arc::new(RunTaken {
         pool: pool.clone(),
         attempt,
@@ -809,11 +830,17 @@ pub async fn run_agentic_investigation(
     .with_run_limits_source(Arc::clone(&services.run_limits))
     .run(&step)
     .await;
-    heartbeat.abort();
+    drop(heartbeat);
 
     let result = match answered {
         Ok(result) if result.cancelled => return Err(ATTEMPT_SUPERSEDED.to_string()),
-        Ok(result) if result.success && !result.content.trim().is_empty() => result,
+        // One that wrote nothing is tried again, unless a limit stopped it: its note stands then.
+        Ok(result)
+            if result.stop_reason.is_some()
+                || (result.success && !result.content.trim().is_empty()) =>
+        {
+            result
+        }
         Ok(result) => {
             let error = result
                 .error_message
@@ -921,6 +948,7 @@ pub async fn run_agentic_investigation(
         subject_id,
         run.llm_provider_id,
         fix_subject,
+        briefing.again.as_ref(),
         covered.as_deref(),
         completed_at,
         &report,
@@ -934,6 +962,9 @@ pub async fn run_agentic_investigation(
     let settled = hand_off_settled_investigation(pool, run_id)
         .await
         .is_some_and(|outcome| outcome.settled_waiting_decision);
+    if subject_kind == "incident" {
+        check_again_if_due(services, project_id, run_id).await;
+    }
     Ok(executed(
         run_id,
         report,
@@ -1015,6 +1046,7 @@ async fn finalize_and_post_investigation_report(
     subject_id: Uuid,
     llm_provider_id: Option<Uuid>,
     fix_subject: Option<FixSubject>,
+    again: Option<&WhyAgain>,
     covered: Option<&CoveredAlerts>,
     completed_at: DateTime<Utc>,
     report: &str,
@@ -1042,11 +1074,12 @@ async fn finalize_and_post_investigation_report(
     };
     // Only the card of an incident or alert shows a short summary, and only its fix asks how
     // sure the report is of the cause. Nobody reads either of an insight's triage or a security
-    // case's first look, so the model is not asked again after those.
+    // case's first look, so the model is not asked again after those, nor about a run whose
+    // limit left it nothing to write.
     let reader = services
         .project_llm
         .clone()
-        .filter(|_| subject.is_some())
+        .filter(|_| subject.is_some() && !report.trim().is_empty())
         .map(|llm| ReportReader {
             llm,
             project_id,
@@ -1082,9 +1115,10 @@ async fn finalize_and_post_investigation_report(
             }
         }
     }
-    // What the card shows above the report, stored before the report is posted.
+    // What the card shows above the report, stored before the report is posted. Where the model
+    // gave none, the report's own summary.
     let summary = tldr
-        .or_else(|| InvestigationTldr::summarize(report).map(|tldr| tldr.summary))
+        .or_else(|| report_summary(report))
         .filter(|_| subject.is_some());
     if let Some(summary) = &summary {
         let stored = sqlx::query(
@@ -1111,15 +1145,19 @@ async fn finalize_and_post_investigation_report(
             .await;
     }
 
-    // The report as it is posted, kept and shown: the heading, the analysis, the note of a
-    // limit that stopped the run, the evidence it checked (Node's `buildBrandedMarkdown`).
-    let posted = build_branded_report(
+    // The report as it is posted, kept and shown: the heading, why it was written when it is not
+    // the first, the analysis, the note of a limit that stopped the run, the evidence it checked
+    // (Node's `buildBrandedMarkdown`).
+    let mut posted = build_branded_report(
         report,
         result.stop_note.as_deref(),
         citations,
         result.tool_call_count,
         Some(result.model_name.as_str()),
     );
+    if let Some(again) = again {
+        posted = with_lead(&posted, &again.report_lead());
+    }
     if subject_kind == "insight" {
         if let Err(error) = keep_triage(pool, subject_id, report, &posted).await {
             tracing::error!(%run_id, "AI insights: could not keep a triage on its insight: {error}");
@@ -1133,7 +1171,10 @@ async fn finalize_and_post_investigation_report(
             run_id,
             &posted,
             completed_at,
-            confidence.is_none_or(Confidence::is_told_in_channels),
+            RootCauseNews {
+                is_told_in_channels: confidence.is_none_or(Confidence::is_told_in_channels),
+                is_second_look: again.is_some(),
+            },
         )
         .await;
         if let InvestigationSubject::Incident(incident_id) = subject {
@@ -1576,36 +1617,6 @@ async fn finalize_code_fix_recommendation(
         }
     }
     false
-}
-
-/// Extracts up to `max_items` ruled-out causes from a markdown investigation report.
-pub fn extract_ruled_out_causes(markdown: &str, max_items: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_section = false;
-    for line in markdown.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        // A heading, or a section's title in bold as the persona asks for it.
-        if trimmed.starts_with('#') || trimmed.starts_with("**") {
-            in_section = lower.contains("ruled out") || lower.contains("ruled-out");
-            continue;
-        }
-        if in_section {
-            if let Some(item) = trimmed
-                .strip_prefix("- ")
-                .or_else(|| trimmed.strip_prefix("* "))
-            {
-                let clean = item.trim();
-                if !clean.is_empty() {
-                    out.push(clean.to_string());
-                    if out.len() >= max_items {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 // ============================================================================

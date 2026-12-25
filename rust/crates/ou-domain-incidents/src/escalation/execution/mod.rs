@@ -1,3 +1,4 @@
+mod merging;
 mod paging;
 
 use super::*;
@@ -5,15 +6,13 @@ use crate::policy_runs::in_flight::{
     forget_level_in_flight, forget_move_on_in_flight, keep_level_in_flight, keep_move_on_in_flight,
     LevelInFlight, MoveOnInFlight, PageAgainInFlight, PageStart, ScheduledSend,
 };
-use ou_cache::CacheBackend;
 
 struct PrepareExecutionLogOptions {
     walks_escalation: bool,
     is_observer_page: bool,
     hold_mode: RuleHoldMode,
     first_status: FirstStatus,
-    test_page_record_kind: Option<String>,
-    test_page_severity_id: Option<String>,
+    test: Option<TestRun>,
 }
 
 /// How a run is moved on from where it is.
@@ -25,7 +24,7 @@ struct AdvanceOptions<'a> {
     immediate: bool,
     /// The place it moves on from. One that has moved on or ended meanwhile is left as it is.
     only_from: Option<&'a RunPlace>,
-    /// The level it is on, none of whose pages was delivered.
+    /// The level it is on, when nobody is left there whom a page of it can reach.
     not_delivered: Option<&'a NotDeliveredLevel>,
     /// The level it is on paged nobody.
     from_empty_level: bool,
@@ -55,7 +54,15 @@ impl EscalationEngine {
             oncall_store,
             dispatcher,
             clock,
+            cache: None,
         }
+    }
+
+    /// Marks in `cache` what is under way, whoever starts it.
+    #[must_use]
+    pub fn with_cache(mut self, cache: Arc<dyn CacheBackend>) -> Self {
+        self.cache = Some(cache);
+        self
     }
 
     /// Builds `LayerInput` descriptors from a stored `OnCallScheduleRecord` + holiday calendars.
@@ -186,8 +193,7 @@ impl EscalationEngine {
             is_observer_page,
             hold_mode,
             first_status,
-            test_page_record_kind,
-            test_page_severity_id,
+            test,
         } = options;
         let raw_now = self.clock.now();
         // Truncate to milliseconds so `lastEscalationRuleExecutedAt` stored in Postgres matches
@@ -233,6 +239,16 @@ impl EscalationEngine {
             }
         };
 
+        // Its first messages tell what it tests and who sent it.
+        let test = test.filter(|_| req.is_test_page);
+        let (test_page_record_kind, test_page_severity_id, started_by_user_id) = match test {
+            Some(test) => (
+                Some(test.record_kind),
+                test.severity_id,
+                test.sent_by_user_id,
+            ),
+            None => (req.is_test_page.then(|| "Incident".to_string()), None, None),
+        };
         let log = ExecutionLogRecord {
             id: Uuid::new_v4().to_string(),
             project_id: req.project_id.to_lowercase(),
@@ -254,21 +270,15 @@ impl EscalationEngine {
             created_at: now,
             passed_on_user_ids: Vec::new(),
             is_test_page: req.is_test_page,
-            test_page_record_kind: if req.is_test_page {
-                Some(test_page_record_kind.unwrap_or_else(|| "Incident".to_string()))
-            } else {
-                None
-            },
-            test_page_severity_id: if req.is_test_page {
-                test_page_severity_id
-            } else {
-                None
-            },
-            started_by_user_id: None,
+            test_page_record_kind,
+            test_page_severity_id,
+            started_by_user_id,
             walks_escalation: req.is_test_page && walks_escalation && hold_until.is_none(),
             is_observer_page,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         };
         self.oncall_store.upsert_execution_log(log.clone()).await?;
         Ok((log, hold_until))
@@ -300,8 +310,7 @@ impl EscalationEngine {
                     is_observer_page,
                     hold_mode: RuleHoldMode::InspectPolicyRules,
                     first_status: FirstStatus::Scheduled,
-                    test_page_record_kind: None,
-                    test_page_severity_id: None,
+                    test: None,
                 },
             )
             .await?;
@@ -325,8 +334,7 @@ impl EscalationEngine {
                     is_observer_page,
                     hold_mode: RuleHoldMode::Explicit(hold_until),
                     first_status: FirstStatus::Scheduled,
-                    test_page_record_kind: None,
-                    test_page_severity_id: None,
+                    test: None,
                 },
             )
             .await?;
@@ -357,27 +365,20 @@ impl EscalationEngine {
         walks_escalation: bool,
         is_observer_page: bool,
     ) -> Result<(ExecutionLogRecord, AdvanceOutcome), DomainError> {
-        self.start_execution_internal(req, walks_escalation, is_observer_page, None, None)
+        self.start_execution_internal(req, walks_escalation, is_observer_page, None)
             .await
     }
 
-    /// Starts a policy test execution carrying explicit `test_page_record_kind` (`"Incident"` or
-    /// `"Alert"`) and optional `test_page_severity_id` (`OnCallDutyPolicyExecutionLogService.startPolicyTest`).
+    /// Starts a run that only tests a policy
+    /// (`OnCallDutyPolicyExecutionLogService.startPolicyTest`).
     pub async fn start_test_execution_with_options(
         &self,
         req: StartExecutionRequest,
         walks_escalation: bool,
-        test_page_record_kind: Option<String>,
-        test_page_severity_id: Option<String>,
+        test: TestRun,
     ) -> Result<(ExecutionLogRecord, AdvanceOutcome), DomainError> {
-        self.start_execution_internal(
-            req,
-            walks_escalation,
-            false,
-            test_page_record_kind,
-            test_page_severity_id,
-        )
-        .await
+        self.start_execution_internal(req, walks_escalation, false, Some(test))
+            .await
     }
 
     async fn start_execution_internal(
@@ -385,8 +386,7 @@ impl EscalationEngine {
         req: StartExecutionRequest,
         walks_escalation: bool,
         is_observer_page: bool,
-        test_page_record_kind: Option<String>,
-        test_page_severity_id: Option<String>,
+        test: Option<TestRun>,
     ) -> Result<(ExecutionLogRecord, AdvanceOutcome), DomainError> {
         let (mut log, hold_until) = self
             .prepare_execution_log(
@@ -396,8 +396,7 @@ impl EscalationEngine {
                     is_observer_page,
                     hold_mode: RuleHoldMode::InspectPolicyRules,
                     first_status: FirstStatus::Started,
-                    test_page_record_kind,
-                    test_page_severity_id,
+                    test,
                 },
             )
             .await?;
@@ -543,12 +542,14 @@ impl EscalationEngine {
         &self,
         log: &ExecutionLogRecord,
         to_rule_id: Option<&str>,
+        cache: Option<&dyn CacheBackend>,
     ) -> Result<AdvanceOutcome, DomainError> {
         let place = log.place();
         let options = AdvanceOptions {
             to_rule_id,
             immediate: true,
             only_from: Some(&place),
+            cache,
             ..AdvanceOptions::default()
         };
         self.advance(&log.id, options).await
@@ -729,7 +730,7 @@ impl EscalationEngine {
         if cur_log.execute_next_escalation_rule_in_minutes <= 0 {
             cur_log.execute_next_escalation_rule_in_minutes = paging::level_wait(&cur_log, &rule);
         }
-        cur_log.status_message = format!("Executed level '{}'.", rule.name);
+        cur_log.status_message = paging::level_paged_message(&cur_log, &rule);
         self.oncall_store
             .write_run_progress(&cur_log, &cur_log.place())
             .await?;
@@ -772,11 +773,13 @@ impl EscalationEngine {
     /// the run is on - never a test page's - and only when a later level is left in this pass,
     /// so the policy never starts again, or ends, sooner than it would have. The level says so
     /// in its line. Past later levels that page nobody, the run waits until the level's own
-    /// wait would have run out.
+    /// wait would have run out. `cache` keeps the markers of what it is doing; none, and the
+    /// engine's own does.
     pub async fn advance_from_undelivered(
         &self,
         execution_log_id: &str,
         level: &NotDeliveredLevel,
+        cache: Option<&dyn CacheBackend>,
     ) -> Result<AdvanceOutcome, DomainError> {
         timing::run_as_scheduled_send(
             ScheduledSendMoment {
@@ -787,7 +790,9 @@ impl EscalationEngine {
                 execution_log_id,
                 AdvanceOptions {
                     immediate: true,
+                    only_from: Some(&level.place),
                     not_delivered: Some(level),
+                    cache,
                     ..AdvanceOptions::default()
                 },
             ),

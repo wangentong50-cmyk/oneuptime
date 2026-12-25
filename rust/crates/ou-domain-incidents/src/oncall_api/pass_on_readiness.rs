@@ -6,58 +6,66 @@ use super::*;
 // 5. OnCallPagePassOnAPI (`pass-on`, `acknowledge`, `seen`)
 // ============================================================================
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct PassOnRequest {
-    /// Dashboard/mobile map from `executionLogId -> escalationRuleId`
-    /// (`ON_CALL_PAGE_PASS_ON_ESCALATE_TO_FIELD`, `#14416`).
-    #[serde(default)]
-    escalate_to: HashMap<String, String>,
-    /// Legacy single target escalation rule ID.
-    #[serde(default)]
-    target_escalation_rule_id: Option<String>,
-    /// Legacy single execution log ID filter.
-    #[serde(default)]
-    execution_log_id: Option<String>,
+/// Why a level picked for a page cannot be read (`readEscalateTo`).
+const ESCALATE_TO_UNREADABLE_MESSAGE: &str = "escalateTo must map each page's execution log id to the escalation rule id of the level to page.";
+
+/// The levels picked to page, by the run of the page. One that is no id refuses them all:
+/// whoever picked it would find another level paged.
+fn read_escalate_to(body: &Value) -> Result<HashMap<String, String>, DomainError> {
+    let id = |raw: &str| parse_uuid(raw, ESCALATE_TO_UNREADABLE_MESSAGE);
+    match body.get("escalateTo") {
+        None | Some(Value::Null) => Ok(HashMap::new()),
+        Some(Value::Object(picks)) => picks
+            .iter()
+            .map(|(run, level)| Ok((id(run)?, id(level.as_str().unwrap_or_default())?)))
+            .collect(),
+        Some(_) => Err(DomainError::BadData(
+            ESCALATE_TO_UNREADABLE_MESSAGE.to_string(),
+        )),
+    }
 }
 
-/// The runs about a record that may still have a page of the caller's, newest first: the
-/// record's runs still paging, and the runs of the caller's own pages still going out
-/// (`OnCallPagePassOn.getRunIdsForRecord`).
-pub(super) async fn runs_paging_caller(
+/// The runs that paged a person about a record, the latest first.
+#[derive(Debug, Default)]
+struct RunsOfPerson {
+    /// Still paging, or the person's own page still goes out
+    /// (`OnCallPagePassOn.getRunIdsForRecord`).
+    open: Vec<ExecutionLogRecord>,
+    /// The others.
+    over: Vec<ExecutionLogRecord>,
+}
+
+async fn runs_of_person(
     state: &IncidentsDomainState,
     project_id: &str,
     record_kind: TriggeredRecordKind,
     record_id: &str,
     user_id: &str,
-) -> Result<Vec<String>, DomainError> {
-    let mut run_ids: Vec<String> = state
-        .oncall_store
-        .list_execution_logs(project_id)
-        .await?
-        .into_iter()
-        .filter(|run| {
-            run.record_kind == record_kind
-                && run.record_id.eq_ignore_ascii_case(record_id)
-                && run.status.is_paging()
-        })
-        .map(|run| run.id)
-        .collect();
-    for page in state
-        .oncall_store
-        .list_user_on_call_logs(project_id)
-        .await?
-    {
-        if page.user_id.eq_ignore_ascii_case(user_id)
-            && page.record_kind == record_kind
-            && page.record_id.eq_ignore_ascii_case(record_id)
-            && page.status.is_sending()
-            && !run_ids.contains(&page.execution_log_id)
-        {
-            run_ids.push(page.execution_log_id);
+) -> Result<RunsOfPerson, DomainError> {
+    let store = &state.oncall_store;
+    let pages = store
+        .list_pages_of_person_about(project_id, record_kind, record_id, user_id)
+        .await?;
+    let mut runs = RunsOfPerson::default();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for page in pages.iter().rev() {
+        let run_id = page.execution_log_id.as_str();
+        if !seen.insert(run_id) {
+            continue;
+        }
+        let Some(run) = store.get_execution_log(run_id).await? else {
+            continue;
+        };
+        let goes_out = pages
+            .iter()
+            .any(|page| page.execution_log_id == run_id && page.status.is_sending());
+        if run.status.is_paging() || goes_out {
+            runs.open.push(run);
+        } else {
+            runs.over.push(run);
         }
     }
-    Ok(run_ids)
+    Ok(runs)
 }
 
 /// The signed-in member asking about their pages, and the record the route names, read as
@@ -103,30 +111,42 @@ pub(super) async fn get_pass_on_options(
 ) -> Result<Response, DomainError> {
     let (project_id, user_id, kind, rid) =
         page_caller(&state, &headers, &record_type, &record_id).await?;
+    let runs = runs_of_person(&state, &project_id, kind, &rid, &user_id).await?;
+    let timezone = state.oncall_store.timezone_of(&user_id).await?;
+    let words = PassOnWords::on_screen(PassOnReader {
+        timezone: timezone.as_deref(),
+        now: state.clock.now(),
+    });
     let mut pages = Vec::new();
-    for run_id in runs_paging_caller(&state, &project_id, kind, &rid, &user_id).await? {
-        if let Some(preview) = state
-            .escalation_engine
-            .pass_on_preview(&run_id, &user_id)
-            .await?
-        {
-            let run = state.oncall_store.get_execution_log(&run_id).await?;
-            let sentence = pass_on_result_sentence(&preview);
-            let mut page = serde_json::Map::new();
-            page.insert("executionLogId".to_string(), json!(run_id));
-            page.insert("preview".to_string(), json!(preview));
-            page.insert("sentence".to_string(), json!(sentence));
-            if let Some(ref run_rec) = run {
-                if run_rec.is_observer_page {
-                    page.insert("isObserverPage".to_string(), json!(true));
-                }
-                if run_rec.started_by_user_id.is_some() && !run_rec.is_test_page {
-                    page.insert("isPageAgain".to_string(), json!(true));
-                    page.insert("isAskedFor".to_string(), json!(true));
-                }
-            }
-            pages.push(Value::Object(page));
+    for run in runs.open {
+        let engine = &state.escalation_engine;
+        let Some(preview) = engine.pass_on_preview(&run.id, &user_id).await? else {
+            continue;
+        };
+        let mut page = serde_json::Map::new();
+        page.insert("executionLogId".to_string(), json!(run.id));
+        page.insert("preview".to_string(), json!(preview));
+        page.insert("sentence".to_string(), json!(words.sentence(&preview)));
+        if run.is_observer_page {
+            page.insert("isObserverPage".to_string(), json!(true));
         }
+        // A page again, whose record was acknowledged all along, and what a person started, once
+        // its record is acknowledged: "Acknowledge again" answers it, as the record's own
+        // Acknowledge is gone. A page of a resolved record is over, and is not here.
+        let is_page_again = run.page_again_number > 0;
+        let is_answered_as_a_page = is_page_again
+            || (run.is_answered_as_a_page()
+                && state
+                    .oncall_store
+                    .is_triggered_record_taken(&project_id, kind, &rid, false)
+                    .await?);
+        if is_answered_as_a_page {
+            page.insert("isPageAgain".to_string(), json!(true));
+        }
+        if is_answered_as_a_page && !is_page_again {
+            page.insert("isAskedFor".to_string(), json!(true));
+        }
+        pages.push(Value::Object(page));
     }
     Ok(json_no_cache(&json!({ "pages": pages })))
 }
@@ -138,38 +158,44 @@ pub(super) async fn post_pass_on(
     State(state): State<Arc<IncidentsDomainState>>,
     Path((record_type, record_id)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Option<Json<PassOnRequest>>,
+    body: Option<Json<Value>>,
 ) -> Result<Response, DomainError> {
     let (project_id, user_id, kind, rid) =
         page_write_caller(&state, &headers, &record_type, &record_id).await?;
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let escalate_to_lower: HashMap<String, String> = req
-        .escalate_to
-        .iter()
-        .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .collect();
-    let mut run_ids = runs_paging_caller(&state, &project_id, kind, &rid, &user_id).await?;
-    if let Some(raw) = req.execution_log_id.as_deref() {
+    let body = body.map(|Json(body)| body).unwrap_or_default();
+    let escalate_to = read_escalate_to(&body)?;
+    let text_of = |field: &str| body.get(field).and_then(Value::as_str);
+    let timezone = state.oncall_store.timezone_of(&user_id).await?;
+    let mut runs = runs_of_person(&state, &project_id, kind, &rid, &user_id).await?;
+    if let Some(raw) = text_of("executionLogId") {
         let named = parse_uuid(raw, "Invalid execution log ID.")?;
-        run_ids.retain(|id| id.eq_ignore_ascii_case(&named));
+        runs.open.retain(|run| run.id.eq_ignore_ascii_case(&named));
+        runs.over.retain(|run| run.id.eq_ignore_ascii_case(&named));
     }
 
+    let engine = &state.escalation_engine;
     let mut answers = Vec::new();
     let mut refusals = Vec::new();
-    for run_id in run_ids {
-        let target_rule = escalate_to_lower
-            .get(&run_id.to_lowercase())
+    for run in runs.open {
+        let picked = escalate_to
+            .get(&run.id.to_lowercase())
             .map(String::as_str)
-            .or(req.target_escalation_rule_id.as_deref());
-        let answer = state
-            .escalation_engine
-            .pass_on_execution(&run_id, &user_id, target_rule)
-            .await?;
+            .or(text_of("targetEscalationRuleId"));
+        let answer = engine.pass_on_execution(&run.id, &user_id, picked).await?;
         if answer.passed_on {
             answers.push(answer);
         } else if answer.refusal != Some(PassOnRefusal::NotPaged) {
             refusals.push(answer);
+        }
+    }
+    // Nothing of theirs goes out any more. When a colleague took the record, that is why.
+    if answers.is_empty() && refusals.is_empty() {
+        for run in runs.over {
+            let answer = engine.pass_on_preview_outcome(&run.id, &user_id).await?;
+            if answer.refusal == Some(PassOnRefusal::RecordAcknowledged) {
+                refusals.push(answer);
+                break;
+            }
         }
     }
     // A level picked that was not there is told beside what was passed on; with nothing
@@ -188,13 +214,21 @@ pub(super) async fn post_pass_on(
     } else {
         answers.extend(not_available);
     }
+    let words = PassOnWords::on_screen(PassOnReader {
+        timezone: timezone.as_deref(),
+        now: state.clock.now(),
+    });
+    for answer in &mut answers {
+        answer.sentence = Some(words.answer(answer, None));
+    }
     Ok(json_no_cache(&json!({ "answers": answers })))
 }
 
-/// `POST /on-call-page/acknowledge/:recordType/:recordId`: acknowledges the caller's own open
-/// pages about the record, and answers how many: `{acknowledged: N}`, 0 when there was none
-/// (`OnCallAcknowledgementTimeout.acknowledgePagesAgainForRecord`, whose pages again are the
-/// pages this port has: a page whose run has not been acknowledged is open until answered).
+/// `POST /on-call-page/acknowledge/:recordType/:recordId`: answers the caller's own open pages
+/// about the record that nobody has answered, and says how many they were
+/// (`OnCallAcknowledgementTimeout.acknowledgePagesAgainForRecord`, behind "Acknowledge again").
+/// Never an observer's, which is marked seen instead, and none of a record that is resolved or
+/// gone: they are over.
 pub(super) async fn post_acknowledge_page(
     State(state): State<Arc<IncidentsDomainState>>,
     Path((record_type, record_id)): Path<(String, String)>,
@@ -202,30 +236,40 @@ pub(super) async fn post_acknowledge_page(
 ) -> Result<Response, DomainError> {
     let (project_id, user_id, kind, rid) =
         page_write_caller(&state, &headers, &record_type, &record_id).await?;
-    let open_pages: Vec<UserOnCallLogRecord> = state
-        .oncall_store
-        .list_user_on_call_logs(&project_id)
-        .await?
-        .into_iter()
-        .filter(|page| {
-            page.user_id.eq_ignore_ascii_case(&user_id)
-                && page.record_kind == kind
-                && page.record_id.eq_ignore_ascii_case(&rid)
-                && matches!(
-                    page.status,
-                    UserNotificationExecutionStatus::Scheduled
-                        | UserNotificationExecutionStatus::Started
-                        | UserNotificationExecutionStatus::Executing
-                )
-        })
-        .collect();
-    for page in &open_pages {
-        state
-            .escalation_engine
-            .acknowledge_execution(&page.execution_log_id, &user_id)
+    let store = &state.oncall_store;
+    let mut open_pages = store
+        .list_pages_of_person_about(&project_id, kind, &rid, &user_id)
+        .await?;
+    open_pages.retain(|page| {
+        matches!(
+            page.status,
+            UserNotificationExecutionStatus::Scheduled
+                | UserNotificationExecutionStatus::Started
+                | UserNotificationExecutionStatus::Executing
+        )
+    });
+    let mut acknowledged = 0_usize;
+    let mut answered_runs: HashSet<String> = HashSet::new();
+    let is_over = open_pages.is_empty()
+        || store
+            .is_triggered_record_taken(&project_id, kind, &rid, true)
             .await?;
+    for page in open_pages.iter().filter(|_| !is_over) {
+        // One answer ends every page of theirs in the run.
+        if !answered_runs.contains(&page.execution_log_id) {
+            let run = store.get_execution_log(&page.execution_log_id).await?;
+            if !run.is_some_and(|run| !run.is_observer_page && run.acknowledged_at.is_none()) {
+                continue;
+            }
+            state
+                .escalation_engine
+                .acknowledge_execution(&page.execution_log_id, &user_id)
+                .await?;
+            answered_runs.insert(page.execution_log_id.clone());
+        }
+        acknowledged += 1;
     }
-    Ok(json_no_cache(&json!({ "acknowledged": open_pages.len() })))
+    Ok(json_no_cache(&json!({ "acknowledged": acknowledged })))
 }
 
 /// `GET /on-call-page/seen/:recordType/:recordId`: open observer pages for the caller about the
@@ -241,19 +285,13 @@ pub(super) async fn get_seen_status(
 
     let logs = state
         .oncall_store
-        .list_user_on_call_logs(&project_id)
+        .list_pages_of_person_about(&project_id, kind, &rid, &user_id)
         .await?;
     let mut seen_at: Option<DateTime<Utc>> = None;
     let mut open_observer_pages: Vec<Value> = Vec::new();
     let mut listed_run_ids: HashSet<String> = HashSet::new();
 
     for l in logs {
-        if l.record_kind != kind
-            || !l.record_id.eq_ignore_ascii_case(&rid)
-            || !l.user_id.eq_ignore_ascii_case(&user_id)
-        {
-            continue;
-        }
         if l.seen_at.is_some() && seen_at.is_none() {
             seen_at = l.seen_at;
         }
@@ -505,230 +543,4 @@ pub(super) async fn readiness_user(
     let val = json!(person);
     put_cached_readiness(&state, cache_key, now, val.clone());
     Ok(json_no_cache(&val))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SendSetupReminderRequest {
-    #[serde(default)]
-    user_id: Option<String>,
-    #[serde(default)]
-    user_ids: Option<Vec<String>>,
-}
-
-pub(super) fn setup_reminder_throttle_key(project_id: &str, user_id: &str) -> String {
-    format!(
-        "{SETUP_REMINDER_THROTTLE_NAMESPACE}-{}:{}",
-        project_id.to_lowercase(),
-        user_id.to_lowercase()
-    )
-}
-
-/// Atomically claims the 24-hour setup-reminder window for `(project_id, user_id)` in Valkey
-/// (falling back to the in-process throttle map). Returns `Some(token)` if claimed, `None` if
-/// already reminded within the window.
-pub(super) async fn claim_setup_reminder_window(
-    state: &IncidentsDomainState,
-    project_id: &str,
-    user_id: &str,
-    now: DateTime<Utc>,
-    last_sent_hint: Option<DateTime<Utc>>,
-) -> Option<String> {
-    let key = setup_reminder_throttle_key(project_id, user_id);
-    if last_sent_hint.is_some_and(|last| (now - last).num_seconds() < SETUP_REMINDER_COOLDOWN_SECS)
-    {
-        return None;
-    }
-    let token = Uuid::new_v4().to_string();
-    {
-        let mut local = state.setup_reminder_throttle.write();
-        if let Some((claimed_at, _)) = local.get(&key) {
-            if (now - *claimed_at).num_seconds() < SETUP_REMINDER_COOLDOWN_SECS {
-                return None;
-            }
-        }
-        local.insert(key.clone(), (now, token.clone()));
-    }
-    if let Some(atomic) = state.atomic_cache_backend() {
-        let ttl = StdDuration::from_secs(SETUP_REMINDER_COOLDOWN_SECS as u64);
-        match atomic.set_if_absent(&key, token.clone(), ttl).await {
-            Ok(true) => {}
-            Ok(false) => {
-                return None;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, key = %key, "setup reminder Valkey claim failed; using local throttle");
-            }
-        }
-    }
-    Some(token)
-}
-
-/// Releases a previously claimed setup-reminder window after a failed delivery so the responder
-/// is not silenced for 24 hours over an SMTP error (`OnCallSetupReminderService.releaseReminderWindow`).
-pub(super) async fn release_setup_reminder_window(
-    state: &IncidentsDomainState,
-    project_id: &str,
-    user_id: &str,
-    token: &str,
-) {
-    let key = setup_reminder_throttle_key(project_id, user_id);
-    {
-        let mut local = state.setup_reminder_throttle.write();
-        if local.get(&key).is_some_and(|(_, t)| t == token) {
-            local.remove(&key);
-        }
-    }
-    if let Some(atomic) = state.atomic_cache_backend() {
-        if let Err(err) = atomic.delete_if_value(&key, token).await {
-            tracing::warn!(error = %err, key = %key, "could not release setup reminder Valkey claim");
-        }
-    }
-}
-
-pub(super) async fn readiness_send_setup_reminder(
-    State(state): State<Arc<IncidentsDomainState>>,
-    headers: HeaderMap,
-    Json(body): Json<SendSetupReminderRequest>,
-) -> Result<Response, DomainError> {
-    let props = resolve_auth(&state, &headers).await?;
-    assert_credentials_present(&props)?;
-    state.assert_product_enabled(None, "OnCall").await?;
-    let (project_id, _caller_id) = assert_authenticated_project_member(&props)?;
-    assert_credential_can_write(&props)?;
-    if !holds_any_permission(&props, &project_id, ACT_ON_MEMBER_PERMS) {
-        return Err(DomainError::NotAuthorized(NOT_AUTHORIZED.to_string()));
-    }
-    let now = state.clock.now();
-
-    // Node's batch contract: `{ userIds: [...] }` -> per-user outcomes without mutating readiness profiles.
-    if let Some(raw_ids) = body.user_ids {
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut target_ids: Vec<String> = Vec::new();
-        for raw in raw_ids {
-            let parsed = parse_uuid(&raw, "Invalid user ID.")?;
-            if seen.insert(parsed.clone()) {
-                target_ids.push(parsed);
-            }
-        }
-        if target_ids.is_empty() {
-            return Err(DomainError::BadData(
-                "Select at least one responder to send a setup reminder to.".to_string(),
-            ));
-        }
-        if target_ids.len() > SETUP_REMINDER_MAX_RECIPIENTS {
-            return Err(DomainError::BadData(format!(
-                "A setup reminder can be sent to at most {SETUP_REMINDER_MAX_RECIPIENTS} responders at a time. Received {}. Send the rest in a second batch.",
-                target_ids.len()
-            )));
-        }
-
-        let mut results = Vec::with_capacity(target_ids.len());
-        let mut sent_count = 0usize;
-        let mut skipped_count = 0usize;
-        let mut failed_count = 0usize;
-
-        for target_uid in target_ids {
-            let Some(prof) = state
-                .oncall_store
-                .get_user_readiness(&project_id, &target_uid)
-                .await?
-            else {
-                skipped_count += 1;
-                results.push(json!({
-                    "userId": target_uid,
-                    "outcome": "SkippedNotAMember",
-                    "message": "Has not joined this project yet - no reminder was sent.",
-                }));
-                continue;
-            };
-            let Some(token) = claim_setup_reminder_window(
-                &state,
-                &project_id,
-                &target_uid,
-                now,
-                prof.last_setup_reminder_sent_at,
-            )
-            .await
-            else {
-                skipped_count += 1;
-                results.push(json!({
-                    "userId": target_uid,
-                    "outcome": "SkippedAlreadyReminded",
-                    "message": "A setup reminder was already sent to this user within the last 24 hours.",
-                }));
-                continue;
-            };
-            match state
-                .notification_dispatcher
-                .dispatch_setup_reminder(&project_id, &target_uid)
-                .await
-            {
-                Ok(()) => {
-                    sent_count += 1;
-                    results.push(json!({
-                        "userId": target_uid,
-                        "outcome": "Sent",
-                        "message": "Setup reminder sent.",
-                    }));
-                }
-                Err(err) => {
-                    release_setup_reminder_window(&state, &project_id, &target_uid, &token).await;
-                    failed_count += 1;
-                    results.push(json!({
-                        "userId": target_uid,
-                        "outcome": "Failed",
-                        "message": err.to_string(),
-                    }));
-                }
-            }
-        }
-
-        return Ok(json_no_cache(&json!({
-            "results": results,
-            "sentCount": sent_count,
-            "skippedCount": skipped_count,
-            "failedCount": failed_count,
-        })));
-    }
-
-    // Single-user contract: `{ userId: "..." }` -> Valkey/in-process 24h throttle without mutating readiness profile.
-    let raw_uid = body
-        .user_id
-        .ok_or_else(|| DomainError::BadData("userId or userIds is required.".to_string()))?;
-    let target_uid = parse_uuid(&raw_uid, "Invalid user ID.")?;
-    let prof = state
-        .oncall_store
-        .get_user_readiness(&project_id, &target_uid)
-        .await?
-        .ok_or_else(|| DomainError::NotFound("User readiness profile not found.".to_string()))?;
-
-    let Some(token) = claim_setup_reminder_window(
-        &state,
-        &project_id,
-        &target_uid,
-        now,
-        prof.last_setup_reminder_sent_at,
-    )
-    .await
-    else {
-        return Err(DomainError::TooManyRequests(
-            "A setup reminder was already sent to this user recently.".to_string(),
-        ));
-    };
-
-    if let Err(err) = state
-        .notification_dispatcher
-        .dispatch_setup_reminder(&project_id, &target_uid)
-        .await
-    {
-        release_setup_reminder_window(&state, &project_id, &target_uid, &token).await;
-        return Err(err);
-    }
-
-    Ok(json_no_cache(&json!({
-        "sent": true,
-        "userId": target_uid,
-        "sentAt": now,
-    })))
 }

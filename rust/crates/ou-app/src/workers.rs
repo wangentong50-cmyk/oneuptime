@@ -57,6 +57,7 @@ use ou_domain_platform::security_case_step_checks::{
     SecurityCaseStepCheckExecutor, CHECK_RESPONSE_STEPS_JOB, CHECK_RESPONSE_STEPS_NOW_JOB,
 };
 use ou_frontend_host::spa::ProductBrandingProvider;
+use ou_jobs::PgJobQueue;
 use ou_model_hooks::record_entries::RecordFeeds;
 use ou_model_hooks::DashboardUrl;
 use ou_monitor::edge::KnownKeys;
@@ -104,7 +105,7 @@ use sqlx::PgPool;
 use tokio::task::JoinHandle;
 
 use crate::accepted_batches::AcceptedBatchRoutes;
-use crate::datastores::Datastores;
+use crate::datastores::{session_pool, Datastores};
 use crate::enterprise::EnterpriseBranding;
 use crate::features::{Composition, SharedWiring, WiringParts};
 use crate::{auth, core_domain, health};
@@ -128,11 +129,9 @@ use monitor_and_video::{
     MonitorRawIngestConsumers, NetworkDeviceStalePollsExecutor,
 };
 
-/// Lease key for `ServerAlerts:Standby` (`InstanceHealthLock`).
-const SERVER_ALERTS_LEASE_KEY: &str = "mutex:instance-health-server-alerts";
-
-/// Lease TTL for `ServerAlerts:Standby` (15 minutes, matching Node's `INSTANCE_HEALTH_LEASE_TTL_IN_SECONDS`).
-const SERVER_ALERTS_LEASE_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long one look of `ServerAlerts:Standby` may take (15 minutes, Node's
+/// `INSTANCE_HEALTH_JOB_TIMEOUT_IN_MINUTES`).
+const SERVER_ALERTS_STANDBY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Name of the queue-driven master-admin alert job that standby backs up.
 const SERVER_ALERTS_TELL_MASTER_ADMINS: &str = "ServerAlerts:TellMasterAdmins";
@@ -270,7 +269,8 @@ async fn build_monitor_stack(inputs: MonitorStackInputs<'_>) -> MonitorStack {
         pool.clone(),
         Arc::new(CoreStatusWriter::new(core_state)),
         MonitorRecords::new(pool.clone(), composition.database.service(), env)
-            .with_run_feed(composition.database.on_call_run_feed()),
+            .with_run_feed(composition.database.on_call_run_feed())
+            .with_waiting_records(PgJobQueue::new(pool.clone())),
         Arc::clone(&lock),
     )
     .with_clickhouse(composition.datastores.clickhouse.clone())
@@ -285,7 +285,7 @@ async fn build_monitor_stack(inputs: MonitorStackInputs<'_>) -> MonitorStack {
         evaluator = evaluator.with_realtime_emitter(emitter);
     }
     if let Some(valkey) = &composition.datastores.cache {
-        evaluator = evaluator.with_valkey(valkey.client().clone());
+        evaluator = evaluator.with_valkey(valkey.as_ref().clone());
     }
     let telemetry_evaluator = Arc::new(TelemetryMonitorEvaluator::new(
         pool.clone(),
@@ -421,7 +421,11 @@ fn register_core_and_security_executors(
         deps,
         crate::data_observability_desk::watched_table_billing(env, &composition.database),
     );
-    ou_domain_security::register_executors(executors, deps);
+    ou_domain_security::register_executors_with_code_tasks(
+        executors,
+        deps,
+        Arc::clone(&shared.code_tasks),
+    );
     ou_domain_platform::data_security::ai::executor::register_executors_with_code_tasks(
         executors,
         deps,
@@ -478,7 +482,6 @@ struct AiCodeExecutorsInput<'a> {
     cache: &'a Arc<dyn CacheBackend>,
     deps: &'a ExecutorDeps,
     server_products: &'a ServerProducts,
-    signing_key: &'a TokenSigningKey,
     shared: &'a SharedWiring,
     external_mcp: &'a ou_ai::external_mcp::toolkit::ExternalMcpAccess,
 }
@@ -494,7 +497,6 @@ async fn register_ai_and_code_executors(
         cache,
         deps,
         server_products,
-        signing_key,
         shared,
         external_mcp,
     } = input;
@@ -559,21 +561,9 @@ async fn register_ai_and_code_executors(
     for warning in &egress_warnings {
         tracing::warn!(key = %warning.key, "{}", warning.message);
     }
-    let chat_importer: Option<Arc<dyn ChatSpanImporter>> = match composition.otlp_service() {
-        Some(otlp) => Some(Arc::new(OtlpChatImporter::shared(otlp))),
-        None => match crate::ingest::build_chat_import_otlp_service(composition, signing_key) {
-            Ok(otlp) => Some(Arc::new(OtlpChatImporter::draining(
-                otlp,
-                composition.datastores.clickhouse.clone(),
-            ))),
-            Err(error) => {
-                tracing::warn!(
-                    "AI connections: company AI tools' conversations cannot be imported here: {error}"
-                );
-                None
-            }
-        },
-    };
+    let chat_importer = composition
+        .otlp_service()
+        .map(|otlp| Arc::new(OtlpChatImporter::new(otlp)) as Arc<dyn ChatSpanImporter>);
     let llm_reads: Arc<dyn DomainJobExecutor> = Arc::new(LlmConnectionReadsExecutor {
         pool: pool.clone(),
         service: composition.database.service(),
@@ -664,7 +654,7 @@ pub(crate) async fn start_with(
     let env = &composition.env;
     let parts = WiringParts::of_composition(composition, signing_key, auth);
     let pool = composition.datastores.postgres.clone();
-    let queue = PgQueueBackend::new(pool.clone());
+    let queue = PgQueueBackend::new(pool.clone()).hearing_on(session_pool(env));
     let mut config = WorkerConfig::from_env(env);
     config.ee_enabled = composition.edition.is_enterprise();
     let mut warnings = std::mem::take(&mut config.warnings);
@@ -768,7 +758,6 @@ pub(crate) async fn start_with(
             cache: &cache,
             deps: &deps,
             server_products: &server_products,
-            signing_key,
             shared,
             external_mcp: &external_mcp,
         },
@@ -806,6 +795,11 @@ pub(crate) async fn start_with(
         composition.datastores.clickhouse.clone(),
         server_products.clone(),
     );
+    crate::written_behind::register_executors(
+        &mut executors,
+        composition.datastores.clickhouse.clone(),
+        composition.database.metrics_behind(),
+    );
     crate::enterprise::register_worker_jobs(
         composition.edition.module(),
         &mut executors,
@@ -821,6 +815,10 @@ pub(crate) async fn start_with(
         ));
     }
     runtime.init_catalog(executors).await.map_err(not_started)?;
+    let message_jobs = vec![
+        Arc::clone(&monitors.incoming_request_job),
+        Arc::clone(&monitors.incoming_email_job),
+    ];
     ou_monitor::ingest_jobs::register(
         &runtime,
         &[
@@ -841,12 +839,19 @@ pub(crate) async fn start_with(
             evaluator: monitors.evaluator,
             server_monitor_job: monitors.server_monitor_job_concrete,
             incoming_email_job: monitors.incoming_email_job_concrete,
+            message_jobs,
         },
     );
     register_telemetry_monitor_evaluation(&runtime, monitors.telemetry_evaluator);
     workflow_executor.register_on(&runtime);
     runbook_executor.register_on(&runtime);
     register_queue_consumers(&runtime, &deps);
+    // What custom probes report of the databases they read (#17693).
+    ou_domain_platform::probe_data_queues::register_probe_data_queues(
+        &runtime,
+        &deps,
+        crate::data_observability_desk::watched_table_billing(env, &composition.database),
+    );
 
     let ai_clickhouse =
         crate::features::ai_clickhouse_query_client(env, &composition.datastores.clickhouse);
@@ -882,12 +887,10 @@ pub(crate) async fn start_with(
 
     let standby_store = Arc::new(CacheServerAlertsCheckStore::new(Arc::clone(&cache)));
     let dictionary_for_standby = Arc::clone(runtime.dictionary());
-    let lock_for_standby = Arc::clone(&lock);
     runtime
         .start_server_alerts_standby(standby_store, Utc::now(), move || {
             let dictionary = Arc::clone(&dictionary_for_standby);
-            let lock = Arc::clone(&lock_for_standby);
-            async move { run_standby_server_alerts(&dictionary, lock.as_ref()).await }
+            async move { run_standby_server_alerts(&dictionary).await }
         })
         .map_err(not_started)?;
 
@@ -1032,19 +1035,27 @@ fn executor_deps_watching(
     .with_enterprise_features(enterprise_features)
     .with_installation_health(installation_health)
     .with_mail_service(mail_service)
-    .with_on_call_policy_starter(Arc::new(FollowUpPaging::new(
-        composition.datastores.postgres.clone(),
-        composition.database.service(),
-        RecordFeeds::new(
-            DashboardUrl::from_env(&composition.env),
-            Arc::new(composition.database.workspace_messaging()),
-        ),
-        composition.database.on_call_run_feed(),
-    )))
+    .with_on_call_policy_starter(Arc::new(
+        FollowUpPaging::new(
+            composition.datastores.postgres.clone(),
+            composition.database.service(),
+            RecordFeeds::new(
+                DashboardUrl::from_env(&composition.env),
+                Arc::new(composition.database.workspace_messaging()),
+            ),
+            composition.database.on_call_run_feed(),
+        )
+        .with_run_starter(composition.database.run_starter()),
+    ))
     .with_workspace_messaging(Arc::new(composition.database.workspace_messaging()))
     .with_trial_gate(composition.database.trial_gate())
+    .with_auto_import_rules(Arc::new(
+        ou_domain_core::network_import::rule_monitors::RuleMonitors::new(
+            composition.datastores.postgres.clone(),
+        ),
+    ))
     // What a cloud connection's read reads of its cloud's metrics goes through the process's
-    // own ingest where it runs Telemetry (#14927).
+    // own ingest (#14927), as what a probe collects (#18216).
     .with_telemetry_importer(Arc::new(
         crate::telemetry_import::ServerTelemetryImporter::new(
             composition.otlp_service(),
@@ -1092,39 +1103,26 @@ impl BrandingSource for EnterpriseBranding {
     }
 }
 
-/// Runs `ServerAlerts:TellMasterAdmins` in-process under the lease when the
-/// queue tier has stalled; returns an error if the job handler is missing so
-/// the dead-man's-switch timestamp is not falsely stamped.
-async fn run_standby_server_alerts(
-    dictionary: &JobDictionary,
-    lock: &dyn DistributedLock,
-) -> Result<(), String> {
+/// Runs `ServerAlerts:TellMasterAdmins` in-process when the queue tier has
+/// stalled, under the lease that job takes itself; returns an error if the
+/// job handler is missing so the dead-man's-switch timestamp is not falsely
+/// stamped.
+async fn run_standby_server_alerts(dictionary: &JobDictionary) -> Result<(), String> {
     let Some(handler) = dictionary.get_handler(SERVER_ALERTS_TELL_MASTER_ADMINS) else {
         return Err(format!(
             "{SERVER_ALERTS_TELL_MASTER_ADMINS} is not ported to Rust yet"
         ));
     };
-    let lease = lock
-        .acquire(SERVER_ALERTS_LEASE_KEY, SERVER_ALERTS_LEASE_TTL)
-        .await
-        .map_err(|err| format!("could not acquire standby lease: {err}"))?;
-    let Some(lease) = lease else {
-        return Ok(());
-    };
     let ctx = WorkerJobContext::new(
         SERVER_ALERTS_TELL_MASTER_ADMINS,
         QueueName::Worker,
         json!({}),
-        JobDeadline::with_timeout(SERVER_ALERTS_LEASE_TTL),
+        JobDeadline::with_timeout(SERVER_ALERTS_STANDBY_TIMEOUT),
     );
-    let outcome = match caught(handler.run(ctx)).await {
+    match caught(handler.run(ctx)).await {
         Ok(ran) => ran.map_err(|err| err.to_string()),
         Err(panicked) => Err(panicked.to_string()),
-    };
-    if let Err(err) = lock.release(&lease).await {
-        tracing::warn!(%err, "Could not release ServerAlerts:Standby lease");
     }
-    outcome
 }
 
 /// Why the background jobs did not start, for the boot step, which is
@@ -1261,7 +1259,6 @@ mod job_time_limits;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ou_cache::LocalCacheBackend;
     use ou_workers::cron::WorkerJobHandler;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1277,34 +1274,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standby_server_alerts_and_not_started_cover_missing_busy_and_live_paths(
+    async fn standby_server_alerts_and_not_started_cover_missing_and_live_paths(
     ) -> Result<(), Box<dyn std::error::Error>> {
         crate::test_logged();
         let err_msg = not_started(WorkerError::Queue("down".into()));
         assert!(err_msg.contains("the background jobs cannot start"));
 
         let dict = JobDictionary::new();
-        let lock = LocalCacheBackend::new(16);
         // Missing handler returns Err
-        let missing = run_standby_server_alerts(&dict, &lock).await;
+        let missing = run_standby_server_alerts(&dict).await;
         assert!(missing.is_err());
 
-        // Registered handler skips when lease is already held, then runs once lease is released
         let ran = Arc::new(AtomicUsize::new(0));
         dict.register_handler(
             SERVER_ALERTS_TELL_MASTER_ADMINS,
             Some(5_000),
             Arc::new(CountingHandler(Arc::clone(&ran))),
         );
-        let held = lock
-            .acquire(SERVER_ALERTS_LEASE_KEY, SERVER_ALERTS_LEASE_TTL)
-            .await?
-            .ok_or("expected lease")?;
-        run_standby_server_alerts(&dict, &lock).await?;
-        assert_eq!(ran.load(Ordering::SeqCst), 0);
-        lock.release(&held).await?;
-
-        run_standby_server_alerts(&dict, &lock).await?;
+        run_standby_server_alerts(&dict).await?;
         assert_eq!(ran.load(Ordering::SeqCst), 1);
         Ok(())
     }

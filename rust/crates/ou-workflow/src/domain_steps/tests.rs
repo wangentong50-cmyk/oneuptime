@@ -500,7 +500,7 @@ async fn page_users_and_policy_steps_work_with_fallback_store() {
         .await
         .unwrap_or_else(|e| ComponentRunOutcome::ok("err", json!({ "e": e.to_string() })));
     assert_eq!(u_out.execute_port, "success");
-    assert!(u_out.return_values["alert-id"].is_string());
+    assert!(u_out.return_values["alert-id"].as_str().is_some());
 
     let policy_args = json!({
         "on-call-policies": [policy_id],
@@ -729,7 +729,7 @@ async fn ask(
     harness.remaining_ms = remaining_ms;
     let ran = run_ai_generate_text(&object(args), Some(model), &mut harness.context()).await?;
     let asked = model.asked.lock().pop().map(|(request, _)| request);
-    Ok((ran, asked, harness.logs))
+    Ok((ran, asked, harness.logs.to_vec()))
 }
 
 #[tokio::test]
@@ -1009,6 +1009,7 @@ async fn page_on_call_policy_surfaces_create_one_error_without_pushing_started_i
             _principal: &RunPrincipal,
             _query: &Map<String, Value>,
             _data: &Map<String, Value>,
+            _skip: usize,
             _limit: usize,
         ) -> Result<usize, WorkflowError> {
             Ok(0)
@@ -1018,6 +1019,7 @@ async fn page_on_call_policy_surfaces_create_one_error_without_pushing_started_i
             _table_name: &str,
             _principal: &RunPrincipal,
             _query: &Map<String, Value>,
+            _skip: usize,
             _limit: usize,
         ) -> Result<usize, WorkflowError> {
             Ok(0)

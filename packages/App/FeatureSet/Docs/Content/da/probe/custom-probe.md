@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## Opdater en sonde
 
 En sonde kører udgivelsen fra det image, den blev startet fra. For at opdatere den skal du starte den igen med samme sonde-ID og nøgle fra imaget af den udgivelse, OneUptime kører, `oneuptime/probe:{{PROBE_IMAGE_TAG}}`. Imaget `oneuptime/probe:release` er altid den nyeste udgivelse, som kan være nyere end en selvhostet OneUptime.
@@ -636,7 +647,7 @@ En sonde laver kun udgående forbindelser, medmindre du slår en lytter til elle
 
 I en container kan en port kun nås fra andre maskiner med værtsnetværk, eller når du publicerer den.
 
-Syslog-modtageren videresender højst `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` beskeder i minuttet, `600` som standard. Derover videresender den stadig de beskeder, den læser som netværksbegivenheder, op til lige så mange igen, kasserer resten og logger, hvor mange den kasserede.
+Syslog-modtageren videresender højst `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` beskeder i minuttet, `600` som standard. Derover videresender den stadig beskederne fra en enhed, der har sendt mindre end en tiendedel af det, op til lige så mange igen, og dem, den læser som netværksbegivenheder, op til lige så mange igen. Den kasserer resten og logger, hvor mange den kasserede, og hvilken adresse der sendte flest.
 
 Så længe OneUptime ikke kan nås, også når sonden starter før OneUptime, gemmer sonden de SNMP-traps, syslog-beskeder og flowposter, der kommer ind, og sender dem, når OneUptime svarer, de ældste først. Den gemmer op til 2.000 traps, 5.000 beskeder og 15.000 flowposter, færre når de er store; derudover kasserer den de ældste og logger hvor mange. De ligger kun i sondens hukommelse, så de går tabt, når sonden genstartes.
 
@@ -653,11 +664,11 @@ Når sonden når OneUptime igen, kan du læse det samme på dens side uden en sh
 :::steps
 #### Læs miljøblokken, der udskrives ved start
 
-Hver sonde udskriver én JSON-blok ved opstart med den OneUptime-URL, den bruger, dens frist for forespørgsler, dens proxyindstillinger, de DNS-resolvere, den har arvet, Node/OS-versionen, og om TLS-verifikation er slået fra. Dens side viser den under **Opstartsindstillinger**. Tag blokken med, hver gang du rapporterer et problem.
+Hver sonde udskriver sine indstillinger ved opstart på en linje, der begynder med `Settings of this probe`: den OneUptime-URL, den bruger, dens frist for forespørgsler, dens proxyindstillinger, de DNS-resolvere, den har arvet, dens version og det operativsystem, den kører på. Dens side viser dem under **Opstartsindstillinger**. Tag dem med, hver gang du rapporterer et problem.
 
 #### Find fejlrapporten
 
-Hver mislykket forespørgsel til OneUptime logger en blok med `stalledAt` og `whatThisMeans`. `stalledAt` er den fase, forespørgslen aldrig kom forbi:
+Hver mislykket forespørgsel til OneUptime logger en linje med `stalledAt` og hvad det betyder. `stalledAt` er den fase, forespørgslen aldrig kom forbi:
 
 | `stalledAt` | Hvad det betyder |
 | --- | --- |
@@ -668,8 +679,6 @@ Hver mislykket forespørgsel til OneUptime logger en blok med `stalledAt` og `wh
 | `WaitingForServerResponse` | Forespørgslen blev leveret, og serveren sendte intet tilbage. **Sondens netværk er i orden**: tjek OneUptime-serveren, dens load balancer og dens reverse proxy. |
 | `ResponseBody` | Serveren begyndte at svare og gik i stå undervejs. |
 | `Unknown` | Sonden kunne ikke se, hvor forespørgslen gik i stå. Forbindelsens selvtest nedenfor er det næste, du skal læse. |
-
-Den samme blok rapporterer også `deadlineOverrunInMs`. Tog en frist på 45000ms meget længere end 45000ms i virkelig tid, var selve sondeprocessen blokeret: tjek `probeProcess.eventLoopMaxDriftInMs` i blokken, før du undersøger netværket.
 
 #### Læs forbindelsens selvtest
 

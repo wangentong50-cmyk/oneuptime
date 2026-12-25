@@ -8,10 +8,15 @@
 //!   `Docker`, `Host`, `Podman`, `Docker Swarm`, `Proxmox`, `OpenStack`, `VMware`,
 //!   `XCP-ng`, `Ceph`, `Storage Array`, `IoT Device`).
 
+use crate::criteria::words::compared::{
+    number_found, percentile_of_filter, reduced, window_found, Condition, NumberStyle,
+};
+use crate::criteria::words::forecast::forecast_found;
 use crate::criteria::{
     convert_to_number, filter_type, heartbeat_minutes, js_number, judged_on_the_check,
     minutes_between, text_at, time_server, JudgedMonitor, NotJudged,
 };
+use crate::history::CheckJudgement;
 use crate::infra_scoping::aggregation_bucket_seconds;
 use crate::json::{items, truthy};
 use crate::metric_eval::{
@@ -23,6 +28,7 @@ use crate::server_process_watch::{
     ProcessPresence,
 };
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use ou_monitor_text::evaluation_sentence::SentenceValue;
 pub use ou_monitor_text::monitor_types::{
     is_metric_backed_monitor_type, METRIC_BACKED_MONITOR_TYPES,
 };
@@ -266,6 +272,7 @@ pub fn judge_extended_filter(
     filter: &Map<String, Value>,
 ) -> Result<Option<String>, NotJudged> {
     judge_extended_filter_with_in_effect(monitor, response, filter, false)
+        .map(CheckJudgement::finding)
 }
 
 /// Same as [`judge_extended_filter`] while propagating whether the enclosing criteria is
@@ -276,43 +283,45 @@ pub(crate) fn judge_extended_filter_with_in_effect(
     response: &Value,
     filter: &Map<String, Value>,
     criteria_already_in_effect: bool,
-) -> Result<Option<String>, NotJudged> {
+) -> Result<CheckJudgement, NotJudged> {
     judged_on_the_check(filter)?;
 
-    match monitor.monitor_type {
-        monitor_type::CUSTOM_JS_CODE => Ok(judge_custom_code_filter(response, filter)),
-        monitor_type::SYNTHETIC_MONITOR => Ok(judge_synthetic_filter(response, filter)),
-        monitor_type::DNS => Ok(judge_dns_filter(response, filter)),
-        monitor_type::DNSSEC => Ok(judge_dnssec_filter(response, filter)),
-        monitor_type::NTP => Ok(judge_ntp_filter(response, filter)),
-        monitor_type::DOMAIN => Ok(judge_domain_filter(response, filter, monitor.now)),
-        monitor_type::SQL_QUERY => Ok(judge_sql_filter(response, filter)),
-        monitor_type::DATABASE => Ok(judge_database_filter(response, filter)),
-        monitor_type::EXTERNAL_STATUS_PAGE => {
-            Ok(judge_external_status_page_filter(response, filter))
+    let finding = match monitor.monitor_type {
+        // These can ask what is normal, which may not be known.
+        monitor_type::LOGS => return Ok(judge_log_filter(response, filter)),
+        monitor_type::TRACES => return Ok(judge_trace_filter(response, filter)),
+        monitor_type::EXCEPTIONS => return Ok(judge_exception_filter(response, filter)),
+        mt if is_metric_backed_monitor_type(mt) => {
+            return Ok(judge_metric_filter(
+                mt,
+                response,
+                filter,
+                criteria_already_in_effect,
+            ));
         }
-        monitor_type::SERVER => Ok(judge_server_filter(response, filter, monitor.now)),
-        monitor_type::INCOMING_EMAIL => {
-            Ok(judge_incoming_email_filter(response, filter, monitor.now))
+        monitor_type::CUSTOM_JS_CODE => judge_custom_code_filter(response, filter),
+        monitor_type::SYNTHETIC_MONITOR => judge_synthetic_filter(response, filter),
+        monitor_type::DNS => judge_dns_filter(response, filter),
+        monitor_type::DNSSEC => judge_dnssec_filter(response, filter),
+        monitor_type::NTP => judge_ntp_filter(response, filter),
+        monitor_type::DOMAIN => judge_domain_filter(response, filter, monitor.now),
+        monitor_type::SQL_QUERY => judge_sql_filter(response, filter),
+        monitor_type::DATABASE => judge_database_filter(response, filter),
+        monitor_type::EXTERNAL_STATUS_PAGE => judge_external_status_page_filter(response, filter),
+        monitor_type::SERVER => judge_server_filter(response, filter, monitor.now),
+        monitor_type::INCOMING_EMAIL => judge_incoming_email_filter(response, filter, monitor.now),
+        monitor_type::NETWORK_DEVICE => judge_network_device_filter(response, filter),
+        monitor_type::PROBE_STATUS => judge_probe_status_filter(response, filter),
+        monitor_type::PROFILES => judge_profile_filter(response, filter),
+        monitor_type::SECURITY_EVENTS => judge_security_events_filter(response, filter),
+        monitor_type::LLM => judge_llm_filter(response, filter),
+        other => {
+            return Err(NotJudged(format!(
+                "checks of {other} monitors are judged by criteria not ported yet"
+            )));
         }
-        monitor_type::NETWORK_DEVICE => Ok(judge_network_device_filter(response, filter)),
-        monitor_type::PROBE_STATUS => Ok(judge_probe_status_filter(response, filter)),
-        monitor_type::LOGS => Ok(judge_log_filter(response, filter)),
-        monitor_type::TRACES => Ok(judge_trace_filter(response, filter)),
-        monitor_type::EXCEPTIONS => Ok(judge_exception_filter(response, filter)),
-        monitor_type::PROFILES => Ok(judge_profile_filter(response, filter)),
-        monitor_type::SECURITY_EVENTS => Ok(judge_security_events_filter(response, filter)),
-        monitor_type::LLM => Ok(judge_llm_filter(response, filter)),
-        mt if is_metric_backed_monitor_type(mt) => Ok(judge_metric_filter(
-            mt,
-            response,
-            filter,
-            criteria_already_in_effect,
-        )),
-        other => Err(NotJudged(format!(
-            "checks of {other} monitors are judged by criteria not ported yet"
-        ))),
-    }
+    };
+    Ok(finding.into())
 }
 
 // ============================================================================
@@ -1262,21 +1271,24 @@ fn judge_external_status_page_filter(
     }
 }
 
+mod optics;
+
 mod anomalies;
 mod infra_and_network;
 mod snmp_table_rows;
 mod snmp_value;
 mod telemetry;
 
-pub(crate) use anomalies::{interfaces_with_utilization, judge_interface_anomaly};
+pub(crate) use anomalies::{interfaces_with_utilization, judge_interface_anomaly, unread};
 use anomalies::{judge_count_anomaly, judge_exception_anomaly, judge_metric_anomaly, Counted};
 use infra_and_network::*;
+pub(crate) use infra_and_network::{
+    behind_probe_count, device_says_nothing_of, interface_matches_scope, is_check_of_trap,
+    is_only_missed,
+};
 pub use infra_and_network::{
     compute_disk_usage_percent, find_disk_metric, normalize_disk_path, normalize_snmp_oid,
     to_agent_disk_path,
-};
-pub(crate) use infra_and_network::{
-    device_says_nothing_of, interface_matches_scope, is_check_of_trap, is_only_missed,
 };
 use snmp_table_rows::judge_snmp_table_filter;
 pub(crate) use snmp_table_rows::walked_table;

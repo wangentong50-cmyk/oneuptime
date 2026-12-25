@@ -12,9 +12,10 @@
 //!   keeps the run heartbeat alive while waiting, captures `revertWatch` and Cloud undo commands,
 //!   and records approval-only commands when an individual change cannot run unattended. A change
 //!   whose rollback could not run unattended does not run either ([`rollback_rules`]);
-//! - `roll_back_change` (cluster rounds with ClickHouse): builds and proposes or runs a
+//! - `roll_back_change` (rounds on clusters, with ClickHouse): builds and proposes or runs a
 //!   deterministic `kubectl rollout undo` from a recorded `ChangeEventV1` row.
 
+mod openstack_reach;
 mod rollback_rules;
 mod validation_and_exec;
 
@@ -24,11 +25,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use ou_resource_policy::cloud_catalog::{
     get_cloud_undo_command, is_cloud_change_operation, is_same_cloud_resource_id,
-    parse_cloud_command, read_cloud_replaced_value, CloudProvider, CloudUndoResult,
+    parse_cloud_command, read_cloud_replaced_value, CloudUndoResult,
 };
+use ou_resource_policy::openstack::describe_openstack_change_reach_counts;
 use ou_resource_policy::{render_resource_display_command, tokenize_resource_command};
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
@@ -37,32 +39,32 @@ use uuid::Uuid;
 
 use crate::insight_scan::change_rollback::{
     build_kubernetes_rollback_command, describe_kubernetes_rollback,
-    find_later_change_of_deployment, parse_change_row, read_kubernetes_rollback_target,
-    KubernetesRollbackResolution,
 };
 use crate::investigation_engine::{RunTool, RunToolOutcome};
 use crate::llm::LLMToolDefinition;
-use crate::recent_changes::{RecordedChange, CHANGE_GROUP_WINDOW_MINUTES};
 use crate::toolbox::ClickHouseQueryClient;
 
 use super::agent_job::{self, AgentJob};
 use super::command_plan::{
     CommandPlan, CommandStepType, CommandTier, PlanCommand, PlanExecutionStatus, PolicyVerdict,
-    DEFAULT_COMMAND_TIMEOUT_MS, MAX_PLAN_COMMANDS,
+    MAX_PLAN_COMMANDS,
 };
 use super::command_policy::is_riskier_change_now;
 use super::git_ops_inspector;
 use super::mcp_fix_runner::asks_two_people_to_approve;
 use super::resource_type::AiResourceType;
+use super::rollout_undo::rollout_to_undo;
 use super::suggestion::Suggestion;
 use super::target_access::{
     KubernetesAgentPosture, LinkedCloudResourceInfo, ResourceAiAgentPosture, TargetRemediationMode,
 };
+use openstack_reach::READ_THE_REACH_YOURSELF;
 use rollback_rules::{
     has_riskier_rollback, RISKIER_ROLLBACK_NEEDS_TWO_PEOPLE, ROLLBACK_ON_A_RESOURCE,
     ROLLBACK_ON_RUNNERS_AND_CLUSTERS,
 };
 
+pub(crate) use openstack_reach::is_evacuation;
 pub(super) use rollback_rules::undo_of_cloud_change;
 
 /// Heartbeat touch interval while waiting for a command job to finish.
@@ -159,12 +161,13 @@ pub struct CommandToolkitConfig {
     pub held_resources: Vec<(String, String)>,
     /// Resources skipped because their hourly breaker tripped.
     pub breaker_tripped_resources: Vec<String>,
-    /// Whether this is a cluster-level round (enables `roll_back_change`).
-    pub is_cluster_round: bool,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct ToolkitState {
+    /// The rollbacks that `roll_back_change` recorded for a person to approve: the first steps of
+    /// the plan, whatever `propose_remediation_commands` proposes before or after.
+    rollbacks: Vec<PlanCommand>,
     pub(super) proposed_commands: Vec<PlanCommand>,
     pub(super) executed_commands: Vec<PlanCommand>,
     pub(super) commands_needing_approval: Vec<PlanCommand>,
@@ -172,6 +175,30 @@ pub(super) struct ToolkitState {
     pub(super) resources: HashMap<(AiResourceType, Uuid), ResourceTarget>,
     pub(super) revoked_clusters: HashSet<Uuid>,
     pub(super) revoked_resources: HashSet<(AiResourceType, Uuid)>,
+}
+
+impl ToolkitState {
+    /// The plan a person approves: the rollbacks, then what else was proposed, each once.
+    fn plan(&self) -> Vec<PlanCommand> {
+        let is_rollback = |command: &PlanCommand| {
+            let mut rollbacks = self.rollbacks.iter();
+            rollbacks.any(|rollback| is_same_change(rollback, command))
+        };
+        let others = self.proposed_commands.iter();
+        let others = others.filter(|command| !is_rollback(command));
+        let mut plan: Vec<PlanCommand> = self.rollbacks.iter().chain(others).cloned().collect();
+        for (at, command) in plan.iter_mut().enumerate() {
+            command.sequence = i64::try_from(at + 1).unwrap_or(1);
+        }
+        plan
+    }
+}
+
+/// Whether two commands do the same on the same cluster.
+fn is_same_change(one: &PlanCommand, other: &PlanCommand) -> bool {
+    one.step_type == other.step_type
+        && one.kubernetes_cluster_id == other.kubernetes_cluster_id
+        && one.command == other.command
 }
 
 /// Shared state and tool factory for one `RemediationExecution` command round.
@@ -222,10 +249,7 @@ impl RemediationCommandToolkit {
                 }));
             }
         }
-        if self.config.is_cluster_round
-            && !self.config.clusters.is_empty()
-            && self.config.clickhouse.is_some()
-        {
+        if !self.config.clusters.is_empty() && self.config.clickhouse.is_some() {
             tools.push(Arc::new(RollBackChangeTool {
                 toolkit: self.clone(),
             }));
@@ -243,9 +267,9 @@ impl RemediationCommandToolkit {
         }
     }
 
-    /// Snapshot of proposed commands (in `Suggest` mode).
+    /// The plan proposed so far (in `Suggest` mode), the rollbacks of recorded changes first.
     pub async fn proposed_commands(&self) -> Vec<PlanCommand> {
-        self.state.lock().await.proposed_commands.clone()
+        self.state.lock().await.plan()
     }
 
     /// Snapshot of commands that reached execution (in `FullAuto` mode).
@@ -277,15 +301,13 @@ impl RemediationCommandToolkit {
                 ));
             }
             cmd.policy_verdict = PolicyVerdict::RequiresApproval;
-            if cmd.resource_type == Some(AiResourceType::OpenStackCloud) {
-                if let Some(refusal) = self.inspect_openstack_reach(&mut cmd, false).await {
-                    return Err(refusal);
-                }
-            }
         } else if cmd.step_type == CommandStepType::Kubectl {
             cmd.policy_verdict = PolicyVerdict::RequiresApproval;
-            self.enrich_proposed_command(&mut cmd).await;
         }
+        // Whoever reads why it is refused is a person: nobody is there to read it another way.
+        self.enrich_proposed_command(&mut cmd)
+            .await
+            .map_err(|refusal| refusal.replace(READ_THE_REACH_YOURSELF, ""))?;
         let plan = CommandPlan {
             commands: vec![cmd.clone()],
             execution_status: Some(PlanExecutionStatus::NotStarted),
@@ -477,10 +499,15 @@ impl RemediationCommandToolkit {
         if raw_commands.is_empty() {
             return tool_error("commands must contain at least one command.".to_string());
         }
-        if raw_commands.len() > MAX_PLAN_COMMANDS {
-            return tool_error(format!(
-                "At most {MAX_PLAN_COMMANDS} commands may be proposed in a single plan."
-            ));
+        // A rollback that roll_back_change recorded is one of the plan's steps.
+        let rollbacks = self.state.lock().await.rollbacks.len();
+        let most = MAX_PLAN_COMMANDS.saturating_sub(rollbacks);
+        if raw_commands.len() > most {
+            return tool_error(if rollbacks == 0 {
+                format!("At most {MAX_PLAN_COMMANDS} commands may be proposed in a single plan.")
+            } else {
+                format!("A plan may contain at most {MAX_PLAN_COMMANDS} commands, and the rollback you recorded with roll_back_change is one of them — trim the rest to {most}.")
+            });
         }
 
         let mut validated = Vec::with_capacity(raw_commands.len());
@@ -489,23 +516,28 @@ impl RemediationCommandToolkit {
                 return tool_error(format!("commands[{idx}] must be an object."));
             };
             let seq = i64::try_from(idx + 1).unwrap_or(1);
-            match self.parse_and_validate_command(obj, seq, false, None).await {
-                Ok(mut cmd) => {
-                    // Best-effort GitOps inspection & OpenStack reach for proposed commands.
-                    self.enrich_proposed_command(&mut cmd).await;
-                    validated.push(cmd);
-                }
+            let mut cmd = match self.parse_and_validate_command(obj, seq, false, None).await {
+                Ok(cmd) => cmd,
                 Err(reason) => {
                     return tool_error(format!("Command #{seq} rejected: {reason}"));
                 }
+            };
+            if let Err(reason) = self.enrich_proposed_command(&mut cmd).await {
+                return tool_error(format!("Command #{seq} rejected: {reason}"));
             }
+            validated.push(cmd);
         }
 
-        let count = validated.len();
+        let plan = {
+            let mut state = self.state.lock().await;
+            state.proposed_commands = validated;
+            state.plan()
+        };
+        let count = plan.len();
         let mut summary_lines = vec![format!(
             "Recorded {count} command(s) for human approval (nothing has been executed yet):"
         )];
-        for cmd in &validated {
+        for cmd in &plan {
             summary_lines.push(format!(
                 "{}. [{}] `{}` (verdict: {})",
                 cmd.sequence,
@@ -514,8 +546,18 @@ impl RemediationCommandToolkit {
                 cmd.policy_verdict.as_str()
             ));
         }
-
-        self.state.lock().await.proposed_commands = validated;
+        let touched: Vec<String> = plan
+            .iter()
+            .filter_map(|cmd| {
+                let counts = describe_openstack_change_reach_counts(cmd.reach.as_ref()?);
+                Some(format!("- Command {}: {counts}", cmd.sequence))
+            })
+            .collect();
+        if !touched.is_empty() {
+            summary_lines.push("\nWhat the cloud's AI agent read these commands touch, which the person approving them is shown:".to_string());
+            summary_lines.extend(touched);
+            summary_lines.push("Use these numbers in your analysis, and no others.".to_string());
+        }
 
         RunToolOutcome {
             success: true,
@@ -614,14 +656,13 @@ impl RemediationCommandToolkit {
             gitops_inspection = inspection;
         }
 
-        // OpenStack reach inspection (dry-run before write).
-        if cmd.step_type == CommandStepType::ResourceCommand
-            && cmd.resource_type == Some(AiResourceType::OpenStackCloud)
-        {
-            if let Some(refusal) = self.inspect_openstack_reach(&mut cmd, true).await {
-                self.record_needing_approval(cmd).await;
-                return tool_error(refusal);
-            }
+        // What an OpenStack change touches, read before anything decides whether it runs, so the
+        // command carries it wherever it ends up: run, or proposed. What the agent says it would
+        // refuse is not kept.
+        if let Err(refusal) = self.inspect_openstack_reach(&mut cmd).await {
+            return tool_error(format!(
+                "{refusal} The command was neither run nor recorded."
+            ));
         }
 
         // Cloud managedAsCode refusal for unattended execution.
@@ -669,185 +710,109 @@ impl RemediationCommandToolkit {
         self.record_and_run(cmd, gitops_inspection).await
     }
 
-    /// Executes `roll_back_change` from a ClickHouse `ChangeEventV1` row.
+    /// Undoes the rollout that a recorded change made (`roll_back_change`): at once in a round
+    /// that runs without asking, else as the first step of the plan a person approves.
     pub(super) async fn roll_back_change(&self, arguments: &Map<String, Value>) -> RunToolOutcome {
-        let Some(change_id) = arguments
-            .get("changeId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return tool_error("changeId is required.".to_string());
+        let text = |name: &str| {
+            let given = arguments.get(name).and_then(Value::as_str);
+            given.map(str::trim).filter(|given| !given.is_empty())
         };
-        if Uuid::parse_str(change_id).is_err() {
+        let target = match rollout_to_undo(
+            self.config.clickhouse.as_deref(),
+            self.config.suggestion.project_id,
+            text("changeId").unwrap_or_default(),
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(refusal) => {
+                let why = refusal.for_ai();
+                return tool_error(format!("Nothing was rolled back: {why}"));
+            }
+        };
+        // The cluster it was rolled out on, by its id: on any other, a Deployment of the same
+        // name had no such rollout, and an undo would take back whatever it runs now.
+        let may_change = {
+            let state = self.state.lock().await;
+            Uuid::parse_str(&target.kubernetes_cluster_id)
+                .is_ok_and(|cluster_id| state.clusters.contains_key(&cluster_id))
+        };
+        if !may_change {
             return tool_error(format!(
-                "Invalid changeId \"{change_id}\": expected a UUID."
+                "Nothing was rolled back: the change was rolled out on a cluster this round may not change (kubernetesClusterId {}). Leave the rollback in your recommendations for a human.",
+                target.kubernetes_cluster_id
             ));
         }
-        let Some(clickhouse) = &self.config.clickhouse else {
-            return tool_error(
-                "Change event telemetry is not available on this server.".to_string(),
-            );
-        };
 
-        let change = match read_change_via_client(
-            clickhouse.as_ref(),
-            self.config.suggestion.project_id,
-            change_id,
-        )
-        .await
-        {
-            Ok(Some(change)) => change,
-            Ok(None) => {
-                return tool_error(format!(
-                    "No recorded change event found with id \"{change_id}\" in this project."
-                ));
-            }
-            Err(error) => {
-                return tool_error(format!(
-                    "Could not read recorded change \"{change_id}\": {error}"
-                ));
-            }
-        };
-
-        let rollout = if change.fields.kubernetes_deployment.is_some() {
-            change.clone()
-        } else if let Some(service_id) = change.service_id {
-            match read_sibling_rollout_via_client(
-                clickhouse.as_ref(),
-                self.config.suggestion.project_id,
-                service_id,
-                change.time,
-            )
-            .await
-            {
-                Ok(Some(found)) => found,
-                Ok(None) => change.clone(),
-                Err(error) => {
-                    return tool_error(format!(
-                        "Could not read sibling deployment rollouts for change \"{change_id}\": {error}"
-                    ));
-                }
-            }
-        } else {
-            change.clone()
-        };
-
-        let target = match read_kubernetes_rollback_target(&rollout) {
-            KubernetesRollbackResolution::Target(target) => target,
-            KubernetesRollbackResolution::Refusal(refusal) => return tool_error(refusal),
-        };
-
-        // Ensure no later change landed on the same deployment.
-        let now = Utc::now();
-        if let Ok(later_changes) = read_changes_since_via_client(
-            clickhouse.as_ref(),
-            self.config.suggestion.project_id,
-            rollout.time,
-            now,
-        )
-        .await
-        {
-            if let Some(later) = find_later_change_of_deployment(&target, &later_changes) {
-                let later_title = if later.title.trim().is_empty() {
-                    later.event_type.as_str()
-                } else {
-                    later.title.as_str()
-                };
-                let later_iso = later.time.to_rfc3339_opts(SecondsFormat::Millis, true);
-                return tool_error(format!(
-                    "Deployment {}/{} changed again after this change: \"{}\" at {later_iso}. kubectl rollout undo would undo that newer change instead. Inspect rollout history with run_kubectl first.",
-                    target.namespace, target.deployment_name, later_title
-                ));
-            }
-        }
-
-        // Match cluster target in this round.
-        let matched_cluster_id = {
-            let state = self.state.lock().await;
-            state
-                .clusters
-                .values()
-                .find(|c| {
-                    target
-                        .kubernetes_cluster_id
-                        .eq_ignore_ascii_case(&c.cluster_id.to_string())
-                        || target
-                            .change
-                            .fields
-                            .kubernetes_cluster_name
-                            .as_deref()
-                            .is_some_and(|cname| {
-                                cname.eq_ignore_ascii_case(&c.cluster_name)
-                                    || cname.eq_ignore_ascii_case(&c.cluster_identifier)
-                            })
-                        || state.clusters.len() == 1
-                })
-                .map(|c| c.cluster_id)
-        };
-        let Some(cluster_id) = matched_cluster_id else {
-            return tool_error(
-                "The recorded change's Kubernetes cluster is not an eligible target in this remediation round.".to_string(),
-            );
-        };
-
-        let command_text = build_kubernetes_rollback_command(&target);
-        let (default_rationale, default_effect) = describe_kubernetes_rollback(&target, None);
-        let rationale = arguments
-            .get("rationale")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(default_rationale);
-
-        let mut cmd_args = Map::new();
-        cmd_args.insert("stepType".to_string(), json!("Kubectl"));
-        cmd_args.insert(
-            "kubernetesClusterId".to_string(),
-            json!(cluster_id.to_string()),
-        );
-        cmd_args.insert("command".to_string(), json!(command_text));
-        cmd_args.insert("rationale".to_string(), json!(rationale));
-        cmd_args.insert("expectedEffect".to_string(), json!(default_effect));
-        cmd_args.insert("timeoutInMs".to_string(), json!(DEFAULT_COMMAND_TIMEOUT_MS));
-
+        let (rationale, expected_effect) = describe_kubernetes_rollback(&target, text("reason"));
+        let rollback = Map::from_iter([
+            ("stepType".to_string(), json!("Kubectl")),
+            (
+                "kubernetesClusterId".to_string(),
+                json!(target.kubernetes_cluster_id),
+            ),
+            (
+                "command".to_string(),
+                json!(build_kubernetes_rollback_command(&target)),
+            ),
+            ("rationale".to_string(), json!(rationale)),
+            ("expectedEffect".to_string(), json!(expected_effect)),
+        ]);
         match self.config.mode {
             ToolkitMode::FullAuto => {
-                self.execute_single_command(&cmd_args, Some(rollout.id))
+                self.execute_single_command(&rollback, Some(target.change.id))
                     .await
             }
-            ToolkitMode::Suggest => {
-                let seq = {
-                    let state = self.state.lock().await;
-                    i64::try_from(state.proposed_commands.len() + 1).unwrap_or(1)
-                };
-                if usize::try_from(seq).unwrap_or(usize::MAX) > MAX_PLAN_COMMANDS {
-                    return tool_error(format!(
-                        "At most {MAX_PLAN_COMMANDS} commands may be proposed in a single plan."
-                    ));
-                }
-                match self
-                    .parse_and_validate_command(&cmd_args, seq, false, Some(rollout.id))
-                    .await
-                {
-                    Ok(mut cmd) => {
-                        self.enrich_proposed_command(&mut cmd).await;
-                        let cmd_text = cmd.command.clone();
-                        self.state.lock().await.proposed_commands.push(cmd);
-                        RunToolOutcome {
-                            success: true,
-                            text: format!(
-                                "Recorded rollback command for human approval: `{cmd_text}` (rolling back change {change_id})."
-                            ),
-                            error_message: None,
-                            row_count: 1,
-                            citation_label: Some("Recorded change rollback".to_string()),
-                        }
-                    }
-                    Err(reason) => tool_error(reason),
-                }
-            }
+            ToolkitMode::Suggest => self.propose_rollback(&rollback, target.change.id).await,
+        }
+    }
+
+    /// Records `rollback`, of the change `change_id`, as the first step of the plan.
+    async fn propose_rollback(
+        &self,
+        rollback: &Map<String, Value>,
+        change_id: String,
+    ) -> RunToolOutcome {
+        if self.proposed_commands().await.len() >= MAX_PLAN_COMMANDS {
+            return tool_error(format!(
+                "Nothing was recorded: a plan may contain at most {MAX_PLAN_COMMANDS} commands, and yours has that many. Propose it again with propose_remediation_commands without a step the rollback makes needless, then call roll_back_change."
+            ));
+        }
+        let mut command = match self
+            .parse_and_validate_command(rollback, 1, false, Some(change_id))
+            .await
+        {
+            Ok(command) => command,
+            Err(reason) => return tool_error(format!("Nothing was recorded: {reason}")),
+        };
+        if let Err(refusal) = self.enrich_proposed_command(&mut command).await {
+            return tool_error(refusal);
+        }
+        // As every command of a plan that is proposed: it runs only once a person approves it.
+        command.policy_verdict = PolicyVerdict::RequiresApproval;
+        let put_back = command.git_ops.as_ref().filter(|git_ops| git_ops.puts_back);
+        let note = put_back.map(|git_ops| {
+            format!(
+                " Note: {} The lasting rollback is reverting that deploy where it is declared - say so in your analysis.",
+                git_ops.summary
+            )
+        });
+        let text = format!(
+            "Recorded \"{}\" as the first step of the plan for one-click human approval. Add any other fix with propose_remediation_commands — it goes after the rollback; do not repeat the rollback there. Then finish your analysis.{}",
+            command.command,
+            note.unwrap_or_default()
+        );
+        let mut state = self.state.lock().await;
+        state
+            .rollbacks
+            .retain(|recorded| !is_same_change(recorded, &command));
+        state.rollbacks.push(command);
+        RunToolOutcome {
+            success: true,
+            text,
+            error_message: None,
+            row_count: 1,
+            citation_label: Some("Recorded change rollback".to_string()),
         }
     }
 }
@@ -888,12 +853,7 @@ fn detect_cloud_command_managed_as_code(
     command: &str,
     linked: &[LinkedCloudResourceInfo],
 ) -> Option<String> {
-    let provider = match resource_type {
-        AiResourceType::AwsAccount => CloudProvider::Aws,
-        AiResourceType::AzureSubscription => CloudProvider::Azure,
-        AiResourceType::GoogleCloudProject => CloudProvider::Gcp,
-        _ => return None,
-    };
+    let provider = resource_type.cloud()?;
     let argv = tokenize_resource_command(command).ok()?;
     let parsed = parse_cloud_command(provider, &argv).ok()?;
     if !is_cloud_change_operation(parsed.operation) {
@@ -922,12 +882,7 @@ fn derive_cloud_undo_command(
     command: &str,
     output: &str,
 ) -> Option<String> {
-    let provider = match resource_type? {
-        AiResourceType::AwsAccount => CloudProvider::Aws,
-        AiResourceType::AzureSubscription => CloudProvider::Azure,
-        AiResourceType::GoogleCloudProject => CloudProvider::Gcp,
-        _ => return None,
-    };
+    let provider = resource_type?.cloud()?;
     let argv = tokenize_resource_command(command).ok()?;
     let parsed = parse_cloud_command(provider, &argv).ok()?;
     let replaced = read_cloud_replaced_value(output);
@@ -986,71 +941,6 @@ fn tool_error(message: String) -> RunToolOutcome {
         row_count: 0,
         citation_label: None,
     }
-}
-
-async fn read_change_via_client(
-    clickhouse: &dyn ClickHouseQueryClient,
-    project_id: Uuid,
-    change_id: &str,
-) -> Result<Option<RecordedChange>, String> {
-    let sql = format!(
-        "SELECT _id, time, eventType, title, primaryEntityId, attributes \
-         FROM ChangeEventV1 \
-         WHERE projectId = '{}' AND _id = '{}' LIMIT 1",
-        project_id,
-        change_id.replace('\'', "''")
-    );
-    let rows = clickhouse.query_json_rows(&sql).await?;
-    Ok(rows.first().and_then(parse_change_row))
-}
-
-async fn read_sibling_rollout_via_client(
-    clickhouse: &dyn ClickHouseQueryClient,
-    project_id: Uuid,
-    service_id: Uuid,
-    around: DateTime<Utc>,
-) -> Result<Option<RecordedChange>, String> {
-    let start = (around - ChronoDuration::minutes(CHANGE_GROUP_WINDOW_MINUTES))
-        .format("%Y-%m-%d %H:%M:%S%.3f");
-    let end = (around + ChronoDuration::minutes(CHANGE_GROUP_WINDOW_MINUTES))
-        .format("%Y-%m-%d %H:%M:%S%.3f");
-    let sql = format!(
-        "SELECT _id, time, eventType, title, primaryEntityId, attributes \
-         FROM ChangeEventV1 \
-         WHERE projectId = '{project_id}' AND primaryEntityId = '{service_id}' \
-           AND time >= '{start}' AND time <= '{end}' \
-         ORDER BY time ASC LIMIT 50"
-    );
-    let rows = clickhouse.query_json_rows(&sql).await?;
-    let mut rollouts: Vec<RecordedChange> = rows
-        .iter()
-        .filter_map(parse_change_row)
-        .filter(|r| r.fields.kubernetes_deployment.is_some())
-        .collect();
-    rollouts.sort_by_key(|r| (r.time - around).num_milliseconds().abs());
-    Ok(rollouts.into_iter().next())
-}
-
-async fn read_changes_since_via_client(
-    clickhouse: &dyn ClickHouseQueryClient,
-    project_id: Uuid,
-    since: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> Result<Vec<RecordedChange>, String> {
-    if now <= since {
-        return Ok(Vec::new());
-    }
-    let start = since.format("%Y-%m-%d %H:%M:%S%.3f");
-    let end = now.format("%Y-%m-%d %H:%M:%S%.3f");
-    let sql = format!(
-        "SELECT _id, time, eventType, title, primaryEntityId, attributes \
-         FROM ChangeEventV1 \
-         WHERE projectId = '{project_id}' \
-           AND time >= '{start}' AND time <= '{end}' \
-         ORDER BY time ASC LIMIT 200"
-    );
-    let rows = clickhouse.query_json_rows(&sql).await?;
-    Ok(rows.iter().filter_map(parse_change_row).collect())
 }
 
 // -----------------------------------------------------------------------------
@@ -1142,20 +1032,23 @@ impl RunTool for RollBackChangeTool {
     fn definition(&self) -> LLMToolDefinition {
         LLMToolDefinition {
             name: "roll_back_change".to_string(),
-            description: "Roll back a recorded Kubernetes Deployment rollout change by its changeId (builds a deterministic kubectl rollout undo command and proposes or runs it under the round's safety gates).".to_string(),
+            description: format!("Roll back a Kubernetes rollout OneUptime recorded, by its changeId from the Recent changes section. OneUptime builds the exact kubectl rollout undo from the Deployment, namespace and cluster the change names - you do not write it - and refuses when the change names no Deployment on a cluster this round may change, or when the Deployment changed again after it (an undo would then undo the later change). {} Use it when the evidence says that change caused the signal.", match self.toolkit.config.mode {
+                ToolkitMode::FullAuto => "It then runs like a change you execute with execute_remediation_command: the same policy, mode, breaker and limit on commands apply.",
+                ToolkitMode::Suggest => "It is recorded as the FIRST step of the plan for one-click human approval; propose_remediation_commands adds the rest of your plan after it (do not repeat the rollback there).",
+            }),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "changeId": {
                         "type": "string",
-                        "description": "UUID of the recorded ChangeEventV1 to roll back."
+                        "description": "The change's id (changeId in the Recent changes section)."
                     },
-                    "rationale": {
+                    "reason": {
                         "type": "string",
-                        "description": "Why rolling back this change addresses the incident or alert."
+                        "description": "Why rolling this change back fixes the signal, in one or two sentences — shown to humans after OneUptime's own description of the change."
                     }
                 },
-                "required": ["changeId"]
+                "required": ["changeId", "reason"]
             }),
         }
     }
@@ -1215,6 +1108,10 @@ fn command_item_schema(about_rollbacks: &str) -> Value {
     })
 }
 
+#[cfg(test)]
+mod change_rollback_tests;
+#[cfg(test)]
+mod test_round;
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;

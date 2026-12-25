@@ -32,6 +32,7 @@ pub mod assets;
 pub mod auth;
 pub mod balance_recharges;
 pub mod boot;
+pub mod cache_copy;
 pub mod call_transcripts;
 pub mod cloud_live_reads;
 pub mod code_task_telemetry;
@@ -56,6 +57,7 @@ pub mod identity;
 pub mod import_query;
 pub mod incidents;
 pub mod ingest;
+pub mod kept_keys;
 pub mod keys;
 pub mod licensing;
 pub mod mail;
@@ -77,17 +79,21 @@ mod test_server;
 mod trial_features;
 pub mod workers;
 pub mod workflow;
+mod written_behind;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use ou_config::{AppConfig, EnvSource};
+use ou_admin::process_registry;
+use ou_config::{AppConfig, DatastoreConfig, EnvSource};
+use ou_db_ch::ReleaseTables;
 use ou_model_hooks::resource_rules::{install_new_resource_rules, NewResourceRules};
 use ou_model_hooks::DashboardUrl;
 use ou_notifications::custom_channel::webhook_allowlist_warning;
 use ou_runtime::{build_runtime_router, RuntimeState};
+use sqlx::postgres::PgPoolOptions;
 
 pub use boot::{BootPolicy, BootProgress, BootStep};
 pub use datastores::Datastores;
@@ -185,8 +191,12 @@ pub struct ServerInputs<'a> {
     pub boot_steps: Vec<BootStep>,
     /// How a boot step that fails is tried again.
     pub boot_policy: BootPolicy,
-    /// How long to wait for Valkey as the server starts, as Node's boot waits.
+    /// How long Valkey may take to answer as the server starts: it goes on without one that
+    /// takes longer.
     pub datastore_wait: Duration,
+    /// Whether ClickHouse's tables are this release's: until they are, nothing is written to
+    /// them, or read. Whoever brings them there says so.
+    pub clickhouse_tables: ReleaseTables,
     /// How often the datastores are checked for `/status/ready`.
     pub health_interval: Duration,
     /// The Enterprise Edition's module, which an Enterprise build of the
@@ -202,11 +212,27 @@ pub struct ServerInputs<'a> {
 
 /// The pending migrations, run as this server's start runs them (`ServerInputs::migrations`).
 pub use ou_admin::health_actions::MigrationsRunner;
-/// Says that this process is a server process, which keeps its record in
-/// Valkey for Health > Processes (#14998): the `oneuptime` binary says so.
-/// And, as it ends on an error, how: its boot failed or it crashed, with the
-/// error's first line.
-pub use ou_admin::process_registry::{record_fatal_end, record_this_process, FatalEnd};
+/// Says that this process is a server process, which keeps its record for
+/// Health > Processes (#14998): the `oneuptime` binary says so. And how one
+/// ends on an error ([`record_fatal_end`]).
+pub use ou_admin::process_registry::{record_this_process, FatalEnd};
+
+/// Says that this server process ends on `error`, and how: its boot failed or
+/// it crashed. The record goes to the Valkey `env` names, or, without one, to
+/// PostgreSQL ([`process_registry::record_fatal_end`]).
+pub async fn record_fatal_end(
+    env: &EnvSource,
+    role: &str,
+    version: &str,
+    end: FatalEnd,
+    error: &str,
+) {
+    let postgres = datastores::postgres_options(&DatastoreConfig::from_env(env).postgres);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with(postgres);
+    process_registry::record_fatal_end(env, &pool, role, version, end, error).await;
+}
 
 impl std::fmt::Debug for ServerInputs<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -232,7 +258,9 @@ pub struct AppServer {
 /// Node read them as its modules loaded (#14400): the requests of one mail
 /// config in flight at once (`MAIL_HTTP_MAX_IN_FLIGHT_PER_CONFIG`), and how
 /// long a shared cache generation read from Valkey is gone by
-/// (`CACHE_GENERATIONS_SHARED_READ_TTL_MS`). What is wrong with the core
+/// (`CACHE_GENERATIONS_SHARED_READ_TTL_MS`); and with which settings it sends,
+/// which what it learns of its email, SMS, calls and pushes is marked with
+/// (#17970). What is wrong with the core
 /// routes' own settings, and with the private servers webhooks may reach, is
 /// said here too, once, though each part of the server that needs them reads
 /// them ([`core_domain::setting_warnings`], [`webhook_allowlist_warning`]).
@@ -250,6 +278,7 @@ pub fn apply_process_settings(env: &EnvSource) {
         usize::try_from(in_flight).unwrap_or(default),
     );
     ou_cache::generations::apply_env_settings(env, &mut warnings);
+    ou_notifications::sending_settings::send_with_environment(env);
     warnings.extend(core_domain::setting_warnings(env));
     warnings.extend(webhook_allowlist_warning(env));
     for warning in &warnings {
@@ -264,7 +293,8 @@ pub fn apply_process_settings(env: &EnvSource) {
 pub async fn compose(inputs: ServerInputs<'_>) -> Result<AppServer, AppError> {
     let edition = edition::decide(inputs.env, inputs.enterprise)?;
     apply_process_settings(inputs.env);
-    let datastores = Datastores::connect(inputs.env, inputs.datastore_wait).await?;
+    let mut datastores = Datastores::connect(inputs.env, inputs.datastore_wait).await?;
+    datastores.clickhouse = datastores.clickhouse.needing(inputs.clickhouse_tables);
     // How the server's own Slack and Microsoft Teams apps fare, as the code
     // that uses them tells it, is written down for OneUptime Health (#12944).
     ou_notifications::workspace_app_recorder::start_recording_outcomes(
@@ -304,7 +334,10 @@ pub async fn compose(inputs: ServerInputs<'_>) -> Result<AppServer, AppError> {
         inputs.config.product_name.clone(),
     );
     health.watch(inputs.health_interval);
-    let runtime = inputs.runtime.with_ready_check(health.ready_check(&boot));
+    let runtime = inputs
+        .runtime
+        .with_ready_check(health.ready_check(&boot))
+        .with_goes_on_without(health.goes_on_without());
 
     // The app's routes wait for the boot, as Node's StartupGate holds them;
     // the datastore checks and the runtime info answer meanwhile.

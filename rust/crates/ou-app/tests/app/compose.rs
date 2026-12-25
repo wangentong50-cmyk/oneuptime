@@ -618,6 +618,7 @@ async fn the_all_role_mounts_what_has_real_stores_on_its_stack() -> TestResult {
             name: "Member".into(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: String::new(),
             password_salt: None,
@@ -675,6 +676,7 @@ async fn the_all_role_mounts_what_has_real_stores_on_its_stack() -> TestResult {
             name: "Admin".into(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: String::new(),
             password_salt: None,
@@ -729,9 +731,10 @@ async fn the_all_role_mounts_what_has_real_stores_on_its_stack() -> TestResult {
     .await?;
     assert_eq!(md_files.status, 200, "{}", md_files.body);
     let md_json = md_files.json()?;
-    assert_eq!(md_json["files"][0]["token"], "ab12cd34");
     assert_eq!(md_json["files"][0]["name"], "shot.png");
-    assert_eq!(md_json["files"][0]["contentType"], "image/png");
+    assert_eq!(md_json["files"][0]["mimeType"], "image/png");
+    let shown_by = json!(["/file/image/access-token/ab12cd34"]);
+    assert_eq!(md_json["files"][0]["urls"], shown_by);
     assert_eq!(md_json["leftOut"], json!([]));
 
     assert_eq!(accounts.header("x-content-type-options"), "nosniff");
@@ -745,6 +748,10 @@ async fn the_all_role_mounts_what_has_real_stores_on_its_stack() -> TestResult {
     assert_eq!(patched.status, 405);
     let unknown_method = send(router, request(Method::PATCH, "/accounts/register", &own)?).await?;
     assert_eq!(unknown_method.status, 404);
+    assert_eq!(
+        unknown_method.json()?,
+        json!({ "message": "Page not found - /accounts/register" })
+    );
     let font = get(
         router,
         "/oneuptime-assets/fonts/inter/inter-latin.0123456789.woff2",
@@ -956,6 +963,9 @@ async fn the_all_role_mounts_what_has_real_stores_on_its_stack() -> TestResult {
     assert_eq!(telemetry_queue.status, 200, "{}", telemetry_queue.body);
     let sm_upload = post_json(router, "/source-maps/v1/upload", &json!({}), &unknown_token).await?;
     assert_eq!(sm_upload.status, 401, "{}", sm_upload.body);
+    // MQTT over WebSocket is there, and wants a WebSocket.
+    let mqtt = get(router, "/mqtt", &[]).await?;
+    assert_eq!(mqtt.status, 400, "{}", mqtt.body);
     // The live updates' socket opens a session, as engine.io's polling does.
     let socket = get(router, "/realtime/socket/?EIO=4&transport=polling", &[]).await?;
     assert_eq!(socket.status, 200, "{}", socket.body);
@@ -1153,7 +1163,7 @@ async fn what_lacks_a_store_or_a_file_is_not_mounted() -> TestResult {
     // root, as Node's App does before any feature set; the workers' own path
     // is the Workers feature set's.
     let ingest = compose(
-        &services.env(&[("APP_ROLE", "ingest")]),
+        &services.env(&[("APP_ROLE", "ingest"), ("MQTT_INGEST_ENABLED", "false")]),
         files.path(),
         Vec::new(),
     )
@@ -1167,6 +1177,10 @@ async fn what_lacks_a_store_or_a_file_is_not_mounted() -> TestResult {
     assert!(size.json()?["queueSize"].is_u64(), "{}", size.body);
     let workers_size = get(&ingest.router, "/worker/metrics/queue-size", &[]).await?;
     assert_eq!(workers_size.status, 404, "{}", workers_size.body);
+    // MQTT is switched off here, over WebSocket too.
+    let mqtt = get(&ingest.router, "/mqtt", &[]).await?;
+    assert_eq!(mqtt.status, 404, "{}", mqtt.body);
+    assert_eq!(mqtt.json()?, json!({"message": "Page not found - /mqtt"}));
     Ok(())
 }
 
@@ -1362,6 +1376,7 @@ async fn a_datastore_the_role_cannot_use_stops_it() -> TestResult {
         boot_steps: Vec::new(),
         boot_policy: BootPolicy::default(),
         datastore_wait: Duration::from_millis(10),
+        clickhouse_tables: Default::default(),
         health_interval: Duration::from_secs(5),
         enterprise: None,
         migrations: None,
@@ -1416,6 +1431,7 @@ async fn billing_enabled_mounts_all_telemetry_ingest_routers_and_enforces_payg_a
             longest_retry: Duration::from_millis(20),
         },
         datastore_wait: Duration::from_secs(5),
+        clickhouse_tables: Default::default(),
         health_interval: Duration::from_millis(50),
         enterprise: None,
         migrations: None,

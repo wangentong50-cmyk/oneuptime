@@ -2,6 +2,7 @@
 //! what every one of them may read, and nothing that an owner or a label keeps from one.
 
 use super::*;
+use crate::shared_tool_reads::{install_shared_tool_reader, SharedRead, SharedToolReader};
 use ou_db_pg::{PgServiceConfig, SqlxPgExecutor, UserPermission, UserTenantAccessPermission};
 use std::sync::Mutex;
 
@@ -31,6 +32,54 @@ impl ClickHouseQueryClient for Telemetry {
         Ok(vec![
             json!({ "time": "2026-12-18 10:00:00", "body": "pool exhausted" }),
         ])
+    }
+}
+
+/// Answers a shared read of incidents with those that whoever it is asked as may read, and one of
+/// logs with the services they are left out of. The server's own reader is `ou-mcp`'s, which
+/// tests what it answers.
+#[derive(Debug)]
+struct Incidents;
+
+#[async_trait]
+impl SharedToolReader for Incidents {
+    async fn read(&self, read: SharedRead<'_>) -> Result<ToolExecutionOutcome, String> {
+        if read.tool_name == "search_logs" {
+            let left_out = read
+                .props
+                .audience()
+                .map(|audience| &audience.telemetry_blocked_ids);
+            return Ok(ToolExecutionOutcome {
+                success: true,
+                text: json!({ "leftOut": left_out }).to_string(),
+                row_count: Some(0),
+                error_message: None,
+                details: None,
+            });
+        }
+        let query = Map::from_iter([("projectId".to_string(), json!(read.project_id))]);
+        let select = Map::from_iter([("title".to_string(), json!(true))]);
+        let found = read
+            .service
+            .find_by(
+                find_table("Incident").ok_or("no incidents")?,
+                query,
+                Some(&select),
+                None,
+                0,
+                10,
+                read.props,
+                false,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(ToolExecutionOutcome {
+            success: true,
+            text: json!(found.rows).to_string(),
+            row_count: Some(found.rows.len()),
+            error_message: None,
+            details: None,
+        })
     }
 }
 
@@ -153,14 +202,22 @@ async fn the_tools_of_a_run_tell_only_what_every_reader_of_its_report_may_read()
     assert!(told.contains("salaries"), "{told}");
 
     // The private incident it investigates, whose readers they are, and no other private one.
+    install_shared_tool_reader(Arc::new(Incidents));
     let told = answer(others.clone(), "query_incidents", json!({})).await?;
     assert!(told.contains("Checkout is slow"), "{told}");
     assert!(told.contains("Login fails"), "{told}");
     assert!(!told.contains("A laptop is lost"), "{told}");
 
-    // The logs of a service set apart are left out in the question the store is asked.
-    answer(others, "search_logs", json!({})).await?;
-    answer(InteractionProps::root(), "search_logs", json!({})).await?;
+    // The logs of a service set apart are left out for them, and for nobody else.
+    let told = answer(others.clone(), "search_logs", json!({})).await?;
+    assert_eq!(told, json!({ "leftOut": [SET_APART_SERVICE] }).to_string());
+    let told = answer(InteractionProps::root(), "search_logs", json!({})).await?;
+    assert_eq!(told, json!({ "leftOut": null }).to_string());
+
+    // Its security events are left out in the question the store is asked.
+    let alice = json!({ "values": ["alice"] });
+    answer(others, "security_entity_activity", alice.clone()).await?;
+    answer(InteractionProps::root(), "security_entity_activity", alice).await?;
     let asked = telemetry
         .asked
         .lock()

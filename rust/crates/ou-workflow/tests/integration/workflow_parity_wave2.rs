@@ -33,10 +33,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use base64::Engine as _;
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use http_body_util::BodyExt;
+use ou_base_api::{MarkdownFile, MarkdownFiles};
 use ou_cache::LocalCacheBackend;
+use ou_config::js_json::{JsObject, JsValue};
 use ou_config::EnvSource;
 use ou_db_pg::InteractionProps;
 use ou_http_kit::SsrfPolicy;
@@ -69,13 +70,16 @@ use ou_workflow::run_as::grant_from_workflow_run_as;
 use ou_workflow::scheduler::{
     WorkflowScheduler, WORKFLOW_SCHEDULE_JOB_NAME, WORKFLOW_TIMEOUT_JOB_NAME,
 };
-use ou_workflow::step_trace::{deserialize_step_trace, serialize_step_trace};
+use ou_workflow::step_trace::{
+    deserialize_step_trace, serialize_step_trace, WorkflowStepTrace, WorkflowStepTraceEntry,
+};
 use ou_workflow::types::{
     ExecuteWorkflowRequest, WorkflowDefinition, WorkflowEdge, WorkflowError, WorkflowGraph,
-    WorkflowLogRecord, WorkflowNode, WorkflowRunAs, WorkflowStatus, WorkflowStepTraceEntry,
-    WorkflowVariable, WorkflowVariableType,
+    WorkflowLogRecord, WorkflowNode, WorkflowRunAs, WorkflowStatus, WorkflowVariable,
+    WorkflowVariableType,
 };
 use ou_workflow::worker_executor::WorkflowJobExecutor;
+use ou_workflow::StepLog;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use tower::ServiceExt;
@@ -110,7 +114,7 @@ fn exec_req(workflow_id: String) -> ExecuteWorkflowRequest {
     ExecuteWorkflowRequest {
         workflow_id,
         workflow_log_id: None,
-        data: json!({}),
+        data: json!({}).into(),
         is_test_run: false,
         is_dry_run: false,
         call_chain: Vec::new(),
@@ -139,8 +143,8 @@ fn log_record(
         workflow_id: workflow_id.to_string(),
         workflow_status: status,
         logs: String::new(),
-        step_trace: Vec::new(),
-        trigger_values: json!({}),
+        step_trace: WorkflowStepTrace::default(),
+        trigger_values: json!({}).into(),
         resume_data: resume_at.map(|_| json!({})),
         resume_at,
         created_at,
@@ -648,7 +652,7 @@ async fn every_static_component_in_registry_is_implemented_by_live_backend() -> 
     struct NoChild;
     #[async_trait]
     impl ou_workflow::ChildWorkflowInvoker for NoChild {
-        async fn invoke_child(&self, _: &str, _: Value) -> Result<(), WorkflowError> {
+        async fn invoke_child(&self, _: &str, _: JsValue) -> Result<(), WorkflowError> {
             Ok(())
         }
     }
@@ -657,7 +661,7 @@ async fn every_static_component_in_registry_is_implemented_by_live_backend() -> 
         if desc.is_trigger {
             continue;
         }
-        let mut logs = Vec::new();
+        let mut logs = StepLog::default();
         let mut ctx = ComponentRunContext {
             project_id: &principal.project_id,
             workflow_id: &principal.workflow_id,
@@ -681,13 +685,13 @@ async fn every_static_component_in_registry_is_implemented_by_live_backend() -> 
             child_invoker: Arc::new(NoChild),
             logs: &mut logs,
         };
-        let result = registry.execute(&desc.id, &Map::new(), &mut ctx).await;
+        let result = registry.execute(&desc.id, &JsObject::new(), &mut ctx).await;
         match result {
             Ok(outcome) => {
                 let err_text = outcome
                     .return_values
                     .get("error")
-                    .and_then(Value::as_str)
+                    .and_then(JsValue::as_str)
                     .unwrap_or("");
                 assert!(
                     !err_text.contains("is not supported by LiveIntegrationBackend"),
@@ -996,13 +1000,10 @@ async fn record_step_rejects_unresolved_template_in_object_id_column() -> TestRe
         .find(|s| s.node_id == "find-1")
         .ok_or("missing find-1 trace")?;
     assert_eq!(step.execute_port, "error");
+    let why = step.executed_port_reason.as_deref().unwrap_or_default();
     assert!(
-        step.error_message
-            .as_deref()
-            .is_some_and(|e| e.contains("nothing filled it in"))
-            || log.logs.contains("nothing filled it in"),
-        "expected unresolved ID error, got error_message={:?}, logs={}",
-        step.error_message,
+        why.contains("nothing filled it in"),
+        "{why:?}: {}",
         log.logs
     );
     Ok(())
@@ -1177,8 +1178,7 @@ async fn live_integration_backend_executes_paging_ai_verify_files_and_external_t
     let user_id = Uuid::new_v4().to_string();
     let service_id = Uuid::new_v4().to_string();
     let runbook_id = Uuid::new_v4().to_string();
-    let incident_id = Uuid::new_v4().to_string();
-    let png_id = Uuid::new_v4().to_string();
+    let incident_id = Uuid::new_v4();
 
     models.seed_record(
         "Runbook",
@@ -1192,33 +1192,20 @@ async fn live_integration_backend_executes_paging_ai_verify_files_and_external_t
         })),
         false,
     );
-    let png_b64 = base64::engine::general_purpose::STANDARD
-        .encode([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00]);
-    models.seed_record(
-        "File",
-        &project_id,
-        &png_id,
-        json_map(json!({
-            "_id": png_id,
-            "projectId": project_id,
-            "name": "graph.png",
-            "fileType": "image/png",
-            "accessToken": "tok-graph",
-            "file": png_b64
-        })),
-        false,
-    );
-    models.seed_record(
-        "Incident",
-        &project_id,
-        &incident_id,
-        json_map(json!({
-            "_id": incident_id,
-            "projectId": project_id,
-            "description": "![g](/file/image/access-token/tok-graph)"
-        })),
-        false,
-    );
+    let graph = MarkdownFile {
+        name: "graph.png".to_string(),
+        mime_type: "image/png".to_string(),
+        size_in_bytes: 5,
+        base64: "aGVsbG8=".to_string(),
+        content_id: "image-graph".to_string(),
+        urls: vec!["/file/image/access-token/cafe0001".to_string()],
+        fields: vec!["description".to_string()],
+    };
+    let shown = MarkdownFiles {
+        files: vec![graph],
+        left_out: Vec::new(),
+    };
+    models.seed_markdown_files(incident_id, shown);
 
     let wf_id = Uuid::new_v4().to_string();
     store.upsert_workflow(WorkflowDefinition {

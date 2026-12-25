@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use fred::types::Value;
 use ou_testkit::{service_url, TestkitError, VALKEY_URL_VAR};
 use tokio::sync::mpsc::Receiver;
 
 use crate::{
-    AtomicCacheBackend, AttemptPace, CacheBackend, CacheError, DistributedLock, FailedSignInBound,
-    FailedSignInCount, LocalCacheBackend, LockLease, PacedAttempt, PubSubBackend, ServerCache,
-    ValkeyCacheBackend,
+    AtomicCacheBackend, AttemptPace, CacheBackend, CacheError, CacheScript, CacheStructures,
+    DistributedLock, FailedSignInBound, FailedSignInCount, KeptSets, LocalCacheBackend, LockLease,
+    PacedAttempt, PubSubBackend, ServerCache, ValkeyCacheBackend,
 };
 
 /// Why a cache could not be set up.
@@ -39,6 +40,32 @@ pub async fn each_server_cache() -> Result<Vec<Arc<dyn ServerCache>>, TestingErr
     Ok(caches)
 }
 
+/// A second cache can stand for the database in which a server without Valkey keeps some of its
+/// values ([`LocalCacheBackend::keeping_in`]).
+#[async_trait]
+impl KeptSets for LocalCacheBackend {
+    async fn add_members(
+        &self,
+        key: &str,
+        members: &[String],
+        ttl: Duration,
+    ) -> Result<(), CacheError> {
+        self.set_add_all_with_expiry(key, members, ttl).await
+    }
+
+    async fn has_member(&self, key: &str, member: &str) -> Result<bool, CacheError> {
+        self.set_contains(key, member).await
+    }
+
+    async fn remove_members(&self, key: &str, members: &[String]) -> Result<(), CacheError> {
+        self.set_remove(key, members).await
+    }
+
+    async fn members(&self, key: &str) -> Result<Vec<String>, CacheError> {
+        self.set_members(key).await
+    }
+}
+
 /// A Valkey that is set up and does not answer.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ValkeyAway;
@@ -58,6 +85,15 @@ impl CacheBackend for ValkeyAway {
     }
 
     async fn delete(&self, _key: &str) -> Result<(), CacheError> {
+        away()
+    }
+
+    async fn run_script(
+        &self,
+        _script: &CacheScript,
+        _keys: Vec<String>,
+        _args: Vec<String>,
+    ) -> Result<Value, CacheError> {
         away()
     }
 }

@@ -155,20 +155,6 @@ enum Records {
     /// The probes under `probes`: the project's, each a record of `Probe`, and the global ones,
     /// which every project reads (Node reads those as OneUptime).
     Probes,
-    /// The record the arguments name (the first of `args` that is an id): when the viewer may
-    /// not read it, it is not found.
-    Asked {
-        args: &'static [&'static str],
-        table: &'static str,
-        not_found: NotFound,
-    },
-}
-
-/// What a tool answers about a record the viewer may not read.
-#[derive(Debug, Clone, Copy)]
-enum NotFound {
-    /// This sentence, `{id}` the record's id, as Node's tool answered (`dataForLlm`).
-    Sentence(&'static str),
 }
 
 /// How one or more tools are held to what the viewer may read.
@@ -179,6 +165,9 @@ struct Holding {
     reads: &'static [Reads],
     /// The telemetry tables the tools read, each held to the viewer's resources.
     telemetry: &'static [&'static str],
+    /// Whether the telemetry is read through the analytics routes, which hold it to the viewer
+    /// themselves ([`crate::shared_tool_reads`]). Otherwise the tool's own query is.
+    held_by_the_routes: bool,
     records: &'static [Records],
 }
 
@@ -191,6 +180,7 @@ const fn rows_of(
         tools,
         reads,
         telemetry: &[],
+        held_by_the_routes: false,
         records,
     }
 }
@@ -204,7 +194,19 @@ const fn telemetry(
         tools,
         reads,
         telemetry: tables,
+        held_by_the_routes: false,
         records: &[],
+    }
+}
+
+const fn shared_telemetry(
+    tools: &'static [&'static str],
+    reads: &'static [Reads],
+    tables: &'static [&'static str],
+) -> Holding {
+    Holding {
+        held_by_the_routes: true,
+        ..telemetry(tools, reads, tables)
     }
 }
 
@@ -214,55 +216,27 @@ static HOLDINGS: &[Holding] = &[
         tools: &["lookup_context"],
         reads: &[Reads::AnyOf(PROJECT_READERS)],
         telemetry: &["LogItemV3", "MetricItemV3", "SpanItemV3", "ExceptionItemV3"],
+        held_by_the_routes: false,
         records: &[
             Records::List("services", "Service"),
             Records::List("monitors", "Monitor"),
         ],
     },
+    // The MCP server's reads ask for each record as the viewer reads it, so nothing of their
+    // answers is left to hold back here.
     rows_of(
-        &["query_incidents", "search_incidents"],
-        &[Reads::Table("Incident")],
-        &[Records::List("incidents", "Incident")],
-    ),
-    rows_of(
-        &["get_incident_timeline"],
-        &[Reads::Table("Incident")],
         &[
-            Records::Asked {
-                args: &["incidentId", "id"],
-                table: "Incident",
-                not_found: NotFound::Sentence("Incident {id} was not found in this project."),
-            },
-            Records::Kinds {
-                key: "timeline",
-                kind: "kind",
-                tables: &[
-                    ("stateChange", "IncidentStateTimeline"),
-                    ("feed", "IncidentFeed"),
-                ],
-            },
+            "query_incidents",
+            "search_incidents",
+            "get_incident_timeline",
         ],
+        &[Reads::Table("Incident")],
+        &[],
     ),
     rows_of(
-        &["query_alerts", "search_alerts"],
+        &["query_alerts", "search_alerts", "get_alert_timeline"],
         &[Reads::Table("Alert")],
-        &[Records::List("alerts", "Alert")],
-    ),
-    rows_of(
-        &["get_alert_timeline"],
-        &[Reads::Table("Alert")],
-        &[
-            Records::Asked {
-                args: &["alertId", "id"],
-                table: "Alert",
-                not_found: NotFound::Sentence("Alert {id} was not found in this project."),
-            },
-            Records::Kinds {
-                key: "timeline",
-                kind: "kind",
-                tables: &[("stateChange", "AlertStateTimeline"), ("feed", "AlertFeed")],
-            },
-        ],
+        &[],
     ),
     rows_of(
         &["query_monitors"],
@@ -359,11 +333,8 @@ static HOLDINGS: &[Holding] = &[
         &[Reads::Table("Runbook")],
         &[Records::List("rows", "Runbook")],
     ),
-    rows_of(
-        &["query_workflows"],
-        &[Reads::Table("Workflow")],
-        &[Records::List("rows", "Workflow")],
-    ),
+    // Reads as the viewer themselves and answers in words ([`crate::workflow_reads`]).
+    rows_of(&["query_workflows"], &[Reads::Table("Workflow")], &[]),
     rows_of(
         &["query_probes"],
         &[Reads::Table("Probe")],
@@ -459,20 +430,30 @@ static HOLDINGS: &[Holding] = &[
     rows_of(
         &["top_exceptions"],
         &[Reads::Table("TelemetryException")],
-        &[Records::List("exceptions", "TelemetryException")],
+        &[],
     ),
-    telemetry(
+    shared_telemetry(
         &["search_logs", "log_histogram"],
         &[Reads::Table("LogItemV3")],
         &["LogItemV3"],
     ),
-    telemetry(
-        &["query_metrics", "baseline_anomaly"],
+    shared_telemetry(
+        &["query_metrics"],
         &[Reads::Table("MetricItemV3")],
         &["MetricItemV3"],
     ),
     telemetry(
-        &["query_traces", "get_trace", "query_feature_flag_impact"],
+        &["baseline_anomaly"],
+        &[Reads::Table("MetricItemV3")],
+        &["MetricItemV3"],
+    ),
+    shared_telemetry(
+        &["query_traces", "get_trace"],
+        &[Reads::Table("SpanItemV3")],
+        &["SpanItemV3"],
+    ),
+    telemetry(
+        &["query_feature_flag_impact"],
         &[Reads::Table("SpanItemV3")],
         &["SpanItemV3"],
     ),
@@ -513,6 +494,7 @@ static HOLDINGS: &[Holding] = &[
         tools: &["recent_changes"],
         reads: &[Reads::Table("Monitor")],
         telemetry: &["ChangeEventV1"],
+        held_by_the_routes: false,
         records: &[Records::About {
             key: "monitorTransitions",
             field: "monitorId",
@@ -637,6 +619,7 @@ static AI_INVESTIGATION_HOLDING: Holding = Holding {
     tools: &["get_ai_investigation"],
     reads: &[Reads::Table("AIRun")],
     telemetry: &[],
+    held_by_the_routes: false,
     records: &[],
 };
 
@@ -848,12 +831,14 @@ async fn execute_held_for_viewer(
     if let Some(commits) = rt.code_commits {
         executor = executor.with_code_commits(commits);
     }
-    if !sees_everything(viewer) {
+    // A record's page is offered to a person, also to one who may read everything.
+    if !sees_everything(viewer) || tool_name == "find_dashboard_page" {
         let mut scoped_viewer = viewer.clone();
         scoped_viewer.tenant_id = Some(project.to_string());
         executor = executor.with_viewer_resource_access(Arc::clone(rt.service), scoped_viewer);
     }
     let needs_telemetry_scopes = !holding.telemetry.is_empty()
+        && !holding.held_by_the_routes
         && !(tool_name == "lookup_context"
             && args.get("type").and_then(Value::as_str) != Some("attributeKeys"));
     if needs_telemetry_scopes && !sees_everything(viewer) {
@@ -891,7 +876,7 @@ async fn execute_held_for_viewer(
     if !outcome.success || holding.records.is_empty() {
         return Ok(outcome);
     }
-    hold_records(rt.service, viewer, holding.records, args, outcome).await
+    hold_records(rt.service, viewer, holding.records, outcome).await
 }
 
 /// The incident or alert the subject of a run is or names itself, which its readers may read
@@ -1104,43 +1089,8 @@ async fn hold_records(
     service: &PgService,
     viewer: &InteractionProps,
     records: &[Records],
-    args: &Map<String, Value>,
     outcome: ToolExecutionOutcome,
 ) -> Result<ToolExecutionOutcome, String> {
-    // Check `Records::Asked` first so plain-text not-found answers from viewer-scoped PG tools
-    // (such as `get_incident_timeline` / `get_alert_timeline`) return cleanly without failing JSON parsing.
-    for held in records {
-        if let Records::Asked {
-            args: names,
-            table,
-            not_found,
-        } = *held
-        {
-            let Some(id) = names.iter().find_map(|name| {
-                args.get(*name)
-                    .and_then(Value::as_str)
-                    .and_then(|id| Uuid::parse_str(id.trim()).ok())
-            }) else {
-                continue;
-            };
-            if readable(service, viewer, table, &[id.to_string()])
-                .await?
-                .contains(&id)
-            {
-                continue;
-            }
-            match not_found {
-                NotFound::Sentence(sentence) => {
-                    return Ok(ToolExecutionOutcome {
-                        success: true,
-                        text: sentence.replace("{id}", &id.to_string()),
-                        row_count: Some(0),
-                        error_message: None,
-                    });
-                }
-            }
-        }
-    }
     let Ok(Value::Object(mut answer)) = serde_json::from_str::<Value>(&outcome.text) else {
         // An answer the records cannot be found in is not shown.
         return Err(EVIDENCE_NOT_LOADED_MESSAGE.to_string());
@@ -1241,7 +1191,6 @@ async fn hold_records(
                 })
                 .await?;
             }
-            Records::Asked { .. } => {}
         }
     }
     if let Some(count) = answer.get("count").and_then(Value::as_u64) {
@@ -1255,6 +1204,7 @@ async fn hold_records(
             .row_count
             .map(|count| count.saturating_sub(left_out)),
         error_message: None,
+        details: None,
     })
 }
 
@@ -1335,8 +1285,7 @@ mod tests {
                 let tables: Vec<&str> = match *records {
                     Records::List(_, table)
                     | Records::About { table, .. }
-                    | Records::InObject { table, .. }
-                    | Records::Asked { table, .. } => vec![table],
+                    | Records::InObject { table, .. } => vec![table],
                     Records::AboutWithNested { table, nested, .. } => std::iter::once(table)
                         .chain(nested.iter().map(|(_, _, _, t)| *t))
                         .collect(),
@@ -1541,7 +1490,6 @@ mod tests {
                 is_sso_sign_in_awaited: false,
             },
         );
-        let empty_args = Map::new();
 
         // 1. Freshness post-filter strips forbidden DataAsset from `"tables"`.
         let freshness_holding = holding("get_data_table_freshness").ok_or("freshness holding")?;
@@ -1549,7 +1497,6 @@ mod tests {
             &service,
             &viewer,
             freshness_holding.records,
-            &empty_args,
             ToolExecutionOutcome {
                 success: true,
                 text: json!({
@@ -1562,6 +1509,7 @@ mod tests {
                 .to_string(),
                 row_count: Some(2),
                 error_message: None,
+                details: None,
             },
         )
         .await?;
@@ -1579,7 +1527,6 @@ mod tests {
             &service,
             &viewer,
             lineage_holding.records,
-            &empty_args,
             ToolExecutionOutcome {
                 success: true,
                 text: json!({
@@ -1609,6 +1556,7 @@ mod tests {
                 .to_string(),
                 row_count: Some(2),
                 error_message: None,
+                details: None,
             },
         )
         .await?;
@@ -1624,7 +1572,6 @@ mod tests {
             &service,
             &viewer,
             draft_holding.records,
-            &empty_args,
             ToolExecutionOutcome {
                 success: true,
                 text: json!({
@@ -1644,6 +1591,7 @@ mod tests {
                 .to_string(),
                 row_count: Some(2),
                 error_message: None,
+                details: None,
             },
         )
         .await?;

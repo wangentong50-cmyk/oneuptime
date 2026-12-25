@@ -1,29 +1,19 @@
 //! FIFO BFS DAG workflow execution engine, durable suspension/resume, sub-workflow
 //! authority checks, approval resumption, and `Workflow:TimeoutJobs` cursor-paginated sweeper.
 //!
-//! The steps run, the order they run in, and why a run ends are Node's
-//! `RunWorkflow`: a run that ends early logs the sentence Node logs, as do a
-//! dry run, pinned outputs and a suspension. Not ported yet, so different
-//! from Node, are the run's record around that: Node writes every log line
-//! with a timestamp, cut to a maximum length, and logs each step as
-//! "Executing Component", "Component Args", "Component Logs", "Data Returned"
-//! and "Executing Port" lines; it opens a test run's log with who started it
-//! (a request here carries only their id); it keeps the step trace in the
-//! `WorkflowStepTrace` shape the dashboard reads (`StepTrace.ts`) and the
-//! resume state in its own shape. This engine logs a step's own lines and its
-//! failure, and keeps traces and resume state in the shapes in `types.rs`.
+//! The steps run, the order they run in, why a run ends, and what it says in its log and its trace
+//! are Node's `RunWorkflow`. A run's log has a line for all it does, with the time: each step it
+//! starts, what the step was given, wrote and returned, the output it left by, and why the run
+//! stopped. Its trace has the same step by step for the Steps view (`crate::step_trace`).
 //!
-//! A `{{...}}` reference in a step's setting that resolves to nothing is left
-//! as literal text, as in Node, and said out loud: a "Warning:" line in the
-//! run's log, and a warning on the step naming the setting and the reference,
-//! which marks the setting Did not resolve in the Steps view. A run started
-//! with `failOnUnresolvedReferences` fails that step instead
-//! (`RunWorkflow.logUnresolvedReferences`). The warning names the setting by
-//! its id where Node named it by its title, which needs the component
-//! catalogue this server does not have.
+//! A `{{...}}` reference in a step's setting that resolves to nothing is left as literal text and
+//! said out loud: a "Warning:" line in the run's log, and a warning on the step naming the setting
+//! and the reference, which marks the setting Did not resolve in the Steps view. A run started
+//! with `failOnUnresolvedReferences` fails that step instead.
 
 mod run;
 mod run_job;
+mod run_log;
 mod store;
 mod sweeper;
 
@@ -52,11 +42,11 @@ use crate::types::{
     DEFAULT_SCRIPT_TIMEOUT_MS, DEFAULT_WORKFLOW_TIMEOUT_MS, WORKFLOW_MAX_RESUME_DATA_BYTES,
 };
 use chrono::{DateTime, Utc};
+use ou_config::js_json::{self, JsObject, JsValue};
 use ou_db_pg::trial_features::{NothingHeldBack, TrialFeatureGate};
 use ou_http_kit::SsrfPolicy;
 use ou_runtime::app_metrics::automation;
 use ou_sandbox::{DnsLookup, HttpBridge, SandboxRunner};
-use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -392,7 +382,7 @@ impl WorkflowEngine {
                 request: ExecuteWorkflowRequest {
                     workflow_id: record.workflow_id.clone(),
                     workflow_log_id: Some(record.workflow_log_id.clone()),
-                    data: json!({}),
+                    data: JsObject::new().into(),
                     is_test_run: log.is_some_and(|log| log.is_test_run),
                     is_dry_run: false,
                     call_chain: Vec::new(),
@@ -419,18 +409,18 @@ impl WorkflowEngine {
 /// What a run's log keeps of what the run started with, to run it again
 /// (Node's `getRunAgainColumns`): nothing for a test of one step, or for
 /// values whose JSON is longer than `MAX_TRIGGER_VALUES_LENGTH`.
-pub(super) fn kept_trigger_values(req: &ExecuteWorkflowRequest) -> Value {
+pub(super) fn kept_trigger_values(req: &ExecuteWorkflowRequest) -> JsValue {
     if req.run_only_component_id.is_some() {
-        return Value::Null;
+        return JsValue::Null;
     }
     // `returnValues || {}`
     let values = if crate::js::is_truthy(&req.data) {
         req.data.clone()
     } else {
-        json!({})
+        JsObject::new().into()
     };
-    if crate::js::utf16_len(&crate::js::json_stringify(&values)) > MAX_TRIGGER_VALUES_LENGTH {
-        Value::Null
+    if crate::js::utf16_len(&js_json::stringify(&values)) > MAX_TRIGGER_VALUES_LENGTH {
+        JsValue::Null
     } else {
         values
     }

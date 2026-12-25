@@ -677,7 +677,7 @@ async fn wave14_hooks_helpers_carry_over_ack_episode_delete_and_record_cancel_pg
         .insert("acknowledgeAlertsToLink".to_string(), json!(true));
     let err_no_ack = svc.create_with(inc_tbl, cb_no_ack).await;
     assert!(
-        matches!(err_no_ack, Err(DbError::NotAuthorized(ref m)) if m.contains("acknowledge alerts")),
+        matches!(err_no_ack, Err(DbError::BadData(ref m)) if m.contains("permission to acknowledge")),
         "err_no_ack={err_no_ack:?}"
     );
 
@@ -2021,6 +2021,7 @@ async fn wave14_domain_jobs_rule_run_owner_reminders_monitor_pause_and_page_agai
     );
     let deadline = JobDeadline::none();
     let _ = send_unresolved_reminders(&race_exec, &deadline, ReminderRecordKind::Incident).await;
+    on_their_way::finish().await;
 
     // 3. domain_jobs.rs (L558, L767-774, L893-899, L1115, L1344, L1757-1763) + rule_run.rs (L477-490) with RejectModeHook!
     let mut rej_reg = PgHookRegistry::new();
@@ -2323,6 +2324,7 @@ async fn wave15_targeted_remaining_clusters_pg() -> TestResult {
         ReminderRecordKind::Incident,
     )
     .await;
+    on_their_way::finish().await;
     let sent_cnt: i32 = sqlx::query_scalar(
         r#"SELECT COALESCE("reminderNotificationSentCount", 0) FROM "Incident" WHERE "_id" = $1"#,
     )
@@ -2480,7 +2482,7 @@ async fn wave15_targeted_remaining_clusters_pg() -> TestResult {
     .bind(s.inc_sev_high)
     .execute(&pool)
     .await?;
-    let rules_opt = pg_oc
+    let rules = pg_oc
         .list_user_paging_rules_for_severity(
             &s.project_id.to_string(),
             &s.user1.to_string(),
@@ -2488,7 +2490,7 @@ async fn wave15_targeted_remaining_clusters_pg() -> TestResult {
             Some(&s.inc_sev_high.to_string()),
         )
         .await?;
-    assert!(rules_opt.is_some());
+    assert!(rules.has_rule);
 
     // 4. live_notifications/delivery.rs:290-305 (SimpleMessage.hbs) & 540-545 ("test-page" Push)!
     ProjectMembers::Postgres(pool.clone())
@@ -3002,7 +3004,8 @@ async fn wave16_pg_triggers_oncall_pending_page_again_and_record_on_call_pg() ->
                 OR NEW."statusMessage" LIKE '%opted out%'
                 OR NEW."statusMessage" LIKE '%No notification rules%'
                 OR NEW."statusMessage" LIKE '%notification rules executed%'
-                OR NEW."statusMessage" LIKE '%No verified notification%' THEN
+                OR NEW."statusMessage" LIKE '%notified via fallback%'
+                OR NEW."statusMessage" LIKE '%no verified notification method%' THEN
                RAISE EXCEPTION 'forced uocl update failure';
              END IF;
              RETURN NEW;
@@ -3676,6 +3679,7 @@ async fn wave16_pg_triggers_lifecycle_ai_holds_backfill_handoff_reminders_and_tr
     let ai_deps_1 = ReviewAiHoldsDeps {
         pool: &pool,
         service: &svc,
+        cache: &LocalCacheBackend::new(16),
         oncall_store: Arc::clone(&oncall_store),
         dispatcher: Arc::clone(&disp_rec),
         run_message_config: &run_msg_cfg,
@@ -3722,6 +3726,7 @@ async fn wave16_pg_triggers_lifecycle_ai_holds_backfill_handoff_reminders_and_tr
         ReviewAiHoldsDeps {
             pool: &pool,
             service: &svc,
+            cache: &LocalCacheBackend::new(16),
             oncall_store: Arc::clone(&oncall_store),
             dispatcher: Arc::clone(&disp_rec),
             run_message_config: &run_msg_cfg,
@@ -3887,6 +3892,7 @@ async fn wave16_pg_triggers_lifecycle_ai_holds_backfill_handoff_reminders_and_tr
         now,
     )
     .await?;
+    on_their_way::finish().await;
     assert_eq!(spoke.len(), 1);
     sqlx::query(r#"DROP TRIGGER IF EXISTS trg_w16_fail_timelog ON "OnCallDutyPolicyTimeLog""#)
         .execute(&pool)
@@ -4020,6 +4026,7 @@ async fn wave16_pg_triggers_lifecycle_ai_holds_backfill_handoff_reminders_and_tr
         ReminderRecordKind::Incident,
     )
     .await?;
+    on_their_way::finish().await;
     sqlx::query(r#"DROP TRIGGER IF EXISTS trg_w16_fail_rem_inc ON "Incident""#)
         .execute(&pool)
         .await?;

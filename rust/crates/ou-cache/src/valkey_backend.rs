@@ -1,7 +1,7 @@
 //! Valkey/Redis cache, atomic operations, Lua scripts, TLS, lock, and pub/sub backend.
 
 use super::local_backend::*;
-use super::outage::{follow_connection, OutOfDate, Outage};
+use super::outage::{follow_connection, LostConnections, OutOfDate, Outage};
 use super::*;
 use async_trait::async_trait;
 use failed_sign_ins::COUNT_FAILED_SIGN_IN_LUA;
@@ -11,15 +11,13 @@ use fred::socket2::TcpKeepalive;
 use fred::types::config::{Server, TlsConnector};
 use fred::types::scan::Scanner;
 use futures::TryStreamExt;
-use ou_http_kit::TrustRoots;
 use ou_runtime::app_metrics::cache::{
     count_shared_cache_lookups, count_valkey_reconnect, observe_valkey_connection, CacheOutcome,
 };
 use ou_runtime::faults::essential;
+use ou_tls::{Check, Connector, Identity, Options, Roots, TlsError};
 use paced_attempts::{millis, read_answer, START_PACED_ATTEMPT_LUA};
 use percent_encoding::percent_decode_str;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::pin;
@@ -67,6 +65,9 @@ pub const INCREMENT_IF_EXISTS_LUA: &str =
 /// returns `0` when `KEYS[1]` already equals `ARGV[1]`, otherwise sets `ARGV[1]` with
 /// `PX ARGV[2]` and returns `1`.
 pub const SET_STRING_IF_CHANGED_LUA: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return 0 else redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]) return 1 end";
+
+/// How often a server that starts looks whether Valkey is there.
+const LOOK_FOR_IT_EVERY: Duration = Duration::from_millis(50);
 
 pub(crate) struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -144,8 +145,63 @@ impl ValkeyCacheBackend {
         let client = client_builder(config.clone(), timeouts.connect, timeouts.command).build()?;
         let lost_connections = client.error_rx();
         client.init().await?;
+        let subscriber =
+            client_builder(config, timeouts.connect, None).build_subscriber_client()?;
+        subscriber.init().await?;
+        Ok(Self::following(client, subscriber, lost_connections, true))
+    }
+
+    /// As [`connect_with`](Self::connect_with), for a server that starts without Valkey too
+    /// (#17777): when Valkey has not answered after `at_most`, it is away as it is when a
+    /// connection is lost, and is used as soon as it is there.
+    ///
+    /// # Errors
+    ///
+    /// As [`connect_with_tls`](Self::connect_with_tls), but for a server it cannot reach.
+    pub async fn connect_or_go_on(
+        url: &str,
+        tls: &ValkeyTls,
+        timeouts: ValkeyTimeouts,
+        at_most: Duration,
+    ) -> Result<Self, CacheError> {
+        let mut config = valkey_config(url, tls)?;
+        // It is asked again for as long as it takes.
+        config.fail_fast = false;
+        let client = client_builder(config.clone(), timeouts.connect, timeouts.command).build()?;
+        let lost_connections = client.error_rx();
+        let connecting = client.connect();
+        let subscriber =
+            client_builder(config, timeouts.connect, None).build_subscriber_client()?;
+        drop(subscriber.connect());
+        let started = Instant::now();
+        while !(client.is_connected() && subscriber.is_connected()) && started.elapsed() < at_most {
+            if connecting.is_finished() {
+                // With an error that no other try would change.
+                connecting
+                    .await
+                    .map_err(|error| CacheError::Backend(error.to_string()))??;
+                break;
+            }
+            tokio::time::sleep(LOOK_FOR_IT_EVERY).await;
+        }
+        let is_there = client.is_connected();
+        Ok(Self::following(
+            client,
+            subscriber,
+            lost_connections,
+            is_there,
+        ))
+    }
+
+    /// The backend of `client` and `subscriber`, with the tasks that follow their connections.
+    fn following(
+        client: Client,
+        subscriber: SubscriberClient,
+        lost_connections: LostConnections,
+        is_there: bool,
+    ) -> Self {
         let out_of_date = Arc::new(OutOfDate::default());
-        let outage = Arc::new(Outage::default());
+        let outage = Arc::new(Outage::starting(is_there));
         let connection_task = tokio::spawn(essential(
             "Valkey's connection",
             follow_connection(
@@ -155,9 +211,6 @@ impl ValkeyCacheBackend {
                 lost_connections,
             ),
         ));
-        let subscriber =
-            client_builder(config, timeouts.connect, None).build_subscriber_client()?;
-        subscriber.init().await?;
         let (subscriber_resync, _) = broadcast::channel(16);
         let resub_client = subscriber.clone();
         let resub_notify = subscriber_resync.clone();
@@ -188,7 +241,7 @@ impl ValkeyCacheBackend {
                 let _ = resub_notify.send(());
             }
         }));
-        Ok(Self {
+        Self {
             client,
             subscriber,
             subscriber_resync,
@@ -196,13 +249,37 @@ impl ValkeyCacheBackend {
             out_of_date,
             outage,
             _connection_task: Arc::new(AbortOnDrop(connection_task)),
-        })
+        }
+    }
+
+    /// Whether Valkey is away: every command is refused.
+    pub fn is_away(&self) -> bool {
+        self.outage.is_now() || !self.client.is_connected()
+    }
+
+    /// Listens on `channel`: from the moment Valkey is there, when it is away.
+    async fn listen(&self, channel: &str) -> Result<(), CacheError> {
+        if self.subscriber.is_connected() {
+            return Ok(self.subscriber.subscribe(channel).await?);
+        }
+        let (subscriber, channel) = (self.subscriber.clone(), channel.to_string());
+        let resync = self.subscriber_resync.clone();
+        tokio::spawn(async move {
+            match subscriber.subscribe(channel.as_str()).await {
+                // What was published until now was not heard.
+                Ok(()) => drop(resync.send(())),
+                Err(error) => {
+                    tracing::warn!(%error, channel, "Could not listen to a channel of Valkey's");
+                }
+            }
+        });
+        Ok(())
     }
 
     /// An error while nothing may be asked about `key`: Valkey is not connected or does not
     /// answer, or what it holds there is out of date and about to be deleted.
     fn may_ask(&self, key: &str) -> Result<(), CacheError> {
-        if self.outage.is_now() || !self.client.is_connected() {
+        if self.is_away() {
             return Err(CacheError::Away(
                 "it is not connected, or does not answer".to_string(),
             ));
@@ -227,6 +304,17 @@ impl ValkeyCacheBackend {
         let answer = asked.await;
         record_redis_op(operation, started.elapsed(), &answer);
         Ok(answer?)
+    }
+
+    /// Runs `lua` on `key`.
+    pub(crate) async fn eval(
+        &self,
+        lua: &'static str,
+        key: &str,
+        args: Vec<String>,
+    ) -> Result<i64, CacheError> {
+        let asked = self.client.eval(lua, vec![key.to_string()], args);
+        self.answer("EVAL", key, asked).await
     }
 
     /// `changed`, a change to `key`: remembers, when it did not reach Valkey, that what `key`
@@ -1030,18 +1118,16 @@ pub(crate) fn client_builder(
     builder
 }
 
-/// The client configuration for `url`. fred gives a TLS URL a connector made with
-/// `ClientConfig::builder()`, which panics in a binary holding both of rustls' crypto
-/// providers (ring comes with reqwest) when none was installed: a TLS URL is read with
-/// its plaintext scheme instead, and connects through a client on aws-lc-rs named
-/// outright, made from `tls`.
+/// The client configuration for `url`. fred would give a TLS URL a connector that knows
+/// nothing of `tls`: such a URL is read with its plaintext scheme instead, and connects
+/// with one made from `tls`.
 pub(crate) fn valkey_config(url: &str, tls: &ValkeyTls) -> Result<Config, CacheError> {
     let Some(plaintext_url) = without_tls_scheme(url) else {
         return parse_plaintext_valkey_config(url);
     };
     let mut config = parse_plaintext_valkey_config(&plaintext_url)?;
     name_ipv6_servers_by_address(&mut config.server);
-    config.tls = Some(TlsConnector::from(tls_client_config(tls)?).into());
+    config.tls = Some(tls_connector(tls)?.into());
     Ok(config)
 }
 
@@ -1138,8 +1224,8 @@ pub(crate) fn parse_sentinel_node_param(value: &str) -> Result<Server, CacheErro
 }
 
 /// fred names a TLS server by its host, which keeps an IPv6 literal's brackets
-/// (`[fd00::5]`) and so is neither a DNS name nor an address to rustls: such a server is
-/// named by its address alone (`fd00::5`), the name Node checks its certificate against.
+/// (`[fd00::5]`): such a server is named by its address alone (`fd00::5`), the name Node
+/// checks its certificate against.
 pub(crate) fn name_ipv6_servers_by_address(servers: &mut ServerConfig) {
     let servers = match servers {
         ServerConfig::Centralized { server } => std::slice::from_mut(server),
@@ -1170,71 +1256,66 @@ pub(crate) fn without_tls_scheme(url: &str) -> Option<String> {
     Some(format!("{plaintext}://{rest}"))
 }
 
-/// A TLS client on aws-lc-rs, the workspace's provider, trusting and presenting what
-/// `tls` holds. OpenSSL, under Node, presents a client certificate only with its key.
-pub(crate) fn tls_client_config(
-    tls: &ValkeyTls,
-) -> Result<rustls::ClientConfig, fred::error::Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(trusted_roots(tls.ca.as_deref())?);
-    match (tls.cert.as_deref(), tls.key.as_deref()) {
-        (Some(cert), Some(key)) => {
-            Ok(config.with_client_auth_cert(client_certificates(cert)?, client_key(key)?)?)
-        }
-        _ => Ok(config.with_no_client_auth()),
-    }
+/// The connector of a TLS connection that trusts and presents what `tls` holds, and checks as
+/// the installation says, as Node's client did (#17957).
+fn tls_connector(tls: &ValkeyTls) -> Result<TlsConnector, fred::error::Error> {
+    let options = Options {
+        check: Check::of_process(),
+        identity: client_identity(tls)?,
+        ..Options::default()
+    };
+    let connector = Connector::new(&trusted_roots(tls.ca.as_deref())?, options)
+        .map_err(unusable_client_certificate)?;
+    Ok(native_tls::TlsConnector::from(connector).into())
 }
 
 /// The certificates `ca` holds when it is set, else this process's roots (the web
 /// PKI's and those of the file `NODE_EXTRA_CA_CERTS` names), as Node's `tls.connect`
 /// trusts them without a `ca`.
-pub(crate) fn trusted_roots(
-    ca: Option<&str>,
-) -> Result<Arc<rustls::RootCertStore>, fred::error::Error> {
+pub(crate) fn trusted_roots(ca: Option<&str>) -> Result<Roots, fred::error::Error> {
     let Some(pem) = ca else {
-        return Ok(TrustRoots::of_process().store());
+        return Ok(Roots::of_process());
     };
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(pem_certificates(pem));
+    let roots = Roots::of_pem(pem.as_bytes());
     if roots.is_empty() {
         return Err(tls_setting_error("VALKEY_TLS_CA holds no PEM certificate"));
     }
-    Ok(Arc::new(roots))
+    Ok(roots)
 }
 
-/// The client certificate chain in `pem`, leaf first.
-pub(crate) fn client_certificates(
-    pem: &str,
-) -> Result<Vec<CertificateDer<'static>>, fred::error::Error> {
-    let chain = pem_certificates(pem);
-    if chain.is_empty() {
+/// The client certificate chain and its key. Without both, OpenSSL, under Node, presents
+/// neither.
+pub(crate) fn client_identity(tls: &ValkeyTls) -> Result<Option<Identity>, fred::error::Error> {
+    let (Some(cert), Some(key)) = (&tls.cert, &tls.key) else {
+        return Ok(None);
+    };
+    if Roots::of_pem(cert.as_bytes()).is_empty() {
         return Err(tls_setting_error(
             "VALKEY_TLS_CERT holds no PEM certificate",
         ));
     }
-    Ok(chain)
+    if !key.contains("PRIVATE KEY-----") {
+        return Err(tls_setting_error("VALKEY_TLS_KEY holds no PEM private key"));
+    }
+    Identity::from_pem(cert.as_bytes(), key.as_bytes(), None)
+        .map(Some)
+        .map_err(unusable_client_certificate)
 }
 
-/// The first private key in `pem` (PKCS #8, PKCS #1 or SEC 1, as OpenSSL reads them).
-pub(crate) fn client_key(pem: &str) -> Result<PrivateKeyDer<'static>, fred::error::Error> {
-    PrivateKeyDer::from_pem_slice(pem.as_bytes())
-        .map_err(|_| tls_setting_error("VALKEY_TLS_KEY holds no PEM private key"))
-}
-
-/// The certificates in `pem`: sections of other kinds are skipped, as OpenSSL skips them
-/// for Node, and reading stops at a section that does not decode.
-pub(crate) fn pem_certificates(pem: &str) -> Vec<CertificateDer<'static>> {
-    CertificateDer::pem_slice_iter(pem.as_bytes())
-        .map_while(Result::ok)
-        .collect()
+fn unusable_client_certificate(error: TlsError) -> fred::error::Error {
+    let reason = match error {
+        TlsError::Setup(reason) => reason,
+        other => other.to_string(),
+    };
+    tls_setting_error(format!(
+        "VALKEY_TLS_CERT and VALKEY_TLS_KEY cannot be used: {reason}"
+    ))
 }
 
 /// An error naming a TLS setting that cannot be used, by its VALKEY_ name (which stands
 /// for its deprecated REDIS_ one too).
-pub(crate) fn tls_setting_error(details: &'static str) -> fred::error::Error {
-    fred::error::Error::new(ErrorKind::Tls, details)
+fn tls_setting_error(details: impl Into<String>) -> fred::error::Error {
+    fred::error::Error::new(ErrorKind::Tls, details.into())
 }
 
 #[async_trait]
@@ -1285,6 +1366,35 @@ impl CacheBackend for ValkeyCacheBackend {
             found.extend(keys.into_iter().filter_map(fred::types::Key::into_string));
         }
         Ok(found.into_iter().collect())
+    }
+
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<String>>, CacheError> {
+        Self::get_many(self, keys).await
+    }
+
+    async fn run_script(
+        &self,
+        script: &CacheScript,
+        keys: Vec<String>,
+        args: Vec<String>,
+    ) -> Result<Value, CacheError> {
+        for key in &keys {
+            self.may_ask(key)?;
+        }
+        let started = Instant::now();
+        // By its name first: it is sent whole only where Valkey has not run it yet.
+        let mut answer: Result<Value, _> = self
+            .client
+            .evalsha(script.sha1(), keys.clone(), args.clone())
+            .await;
+        if answer
+            .as_ref()
+            .is_err_and(|error| error.details().contains("NOSCRIPT"))
+        {
+            answer = self.client.eval(script.lua(), keys, args).await;
+        }
+        record_redis_op("EVALSHA", started.elapsed(), &answer);
+        Ok(answer?)
     }
 
     fn as_valkey(&self) -> Option<&ValkeyCacheBackend> {
@@ -1492,7 +1602,7 @@ impl PubSubBackend for ValkeyCacheBackend {
     ) -> Result<tokio::sync::mpsc::Receiver<String>, CacheError> {
         let mut msg_rx = self.subscriber.message_rx();
         let target = channel.to_string();
-        self.subscriber.subscribe(channel).await?;
+        self.listen(channel).await?;
         let (tx, mpsc_rx) = tokio::sync::mpsc::channel(256);
         tokio::spawn(async move {
             loop {
@@ -1530,7 +1640,7 @@ impl PubSubBackend for ValkeyCacheBackend {
         let mut msg_rx = self.subscriber.message_rx();
         let mut resync_rx = self.subscriber_resync.subscribe();
         let target = channel.to_string();
-        self.subscriber.subscribe(channel).await?;
+        self.listen(channel).await?;
         let (tx, mpsc_rx) = tokio::sync::mpsc::channel(256);
         tokio::spawn(async move {
             loop {

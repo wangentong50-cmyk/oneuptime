@@ -23,7 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Utc};
 use ou_crypto::timing_safe_equal;
 use ou_model_hooks::runner::reports_to_be_in;
 use ou_security::{ComponentKeyKind, WrongKeyRefusal};
@@ -73,7 +73,7 @@ pub(super) fn record_legacy_agent_if_needed(
 pub(super) fn wrong_agent_keys_refusal(refusal: &WrongKeyRefusal) -> Response {
     json_error_with_retry_after(
         StatusCode::TOO_MANY_REQUESTS,
-        json!({ "message": ComponentKeyKind::Agent.refusal_message() }),
+        error_body(ComponentKeyKind::Agent.refusal_message()),
         refusal.retry_after_seconds,
     )
 }
@@ -521,18 +521,6 @@ pub(super) async fn handle_runner_heartbeat(
             rec.host_info = hi.clone();
         }
         rec.takes_code_fixes = takes_code_fixes;
-
-        // Global runners may upload bounded diagnostic log lines.
-        if rec.is_global_runner {
-            if let Some(lines) = body.get("logLines").and_then(Value::as_array) {
-                rec.diagnostic_log_lines = lines
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .take(MAX_GLOBAL_RUNNER_LOG_LINES)
-                    .map(ToOwned::to_owned)
-                    .collect();
-            }
-        }
     });
 
     if let Some(ref store) = state.pg_store {
@@ -553,6 +541,11 @@ pub(super) async fn handle_runner_heartbeat(
     state
         .engine
         .record_runner_heartbeat(runner.id, now, RunnerConnectionStatus::Connected);
+
+    // What a project's own Runner logs is its project's, and is not kept, whatever it sends.
+    if runner.is_global_runner {
+        state.keep_lines_of_global_runner(&body, now);
+    }
 
     // Answered from the Runner as it was authenticated, as Node's
     // getHeartbeatAnswer answers from the authenticated row: a heartbeat
@@ -861,22 +854,6 @@ pub(super) fn empty_claim_response(waited: bool) -> Response {
     }
 }
 
-/// Returns `true` when an online agent has been silent for at least
-/// `AI_AGENT_TAKEOVER_AFTER_SILENT_SECONDS` (40s), allowing a restarted instance to take over
-/// seamlessly without `previousAgentKey`.
-pub(super) fn is_silent_takeover_allowed(
-    last_alive: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> bool {
-    match last_alive {
-        None => true,
-        Some(ts) => {
-            now.signed_duration_since(ts)
-                >= ChronoDuration::seconds(AI_AGENT_TAKEOVER_AFTER_SILENT_SECONDS as i64)
-        }
-    }
-}
-
 struct PreparedClaimPayload {
     script: String,
     payload: Value,
@@ -1024,23 +1001,11 @@ async fn prepare_claimed_job_variables(
         None
     };
 
-    let mut records = if let Some(ref store) = state.pg_store {
-        store
-            .load_runbook_variables(job.project_id, runbook_id, &references)
-            .await
-            .map_err(variables_unread)?
-    } else {
-        Vec::new()
-    };
-    let existing_ids: HashSet<Uuid> = records.iter().map(|r| r.id).collect();
-    for mem_rec in state
+    let records = state
         .engine
-        .get_runbook_variables_for_project(job.project_id)
-    {
-        if !existing_ids.contains(&mem_rec.id) {
-            records.push(mem_rec);
-        }
-    }
+        .read_named_variables(job.project_id, runbook_id, &references)
+        .await
+        .map_err(variables_unread)?;
 
     let access = if runner.is_global_runner {
         RunbookVariableAccess::GlobalRunner

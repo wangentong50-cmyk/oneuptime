@@ -425,11 +425,12 @@ fn on_call_policies_are_counted_once_each() {
 #[test]
 fn status_page_subscribers_are_told_as_the_switch_says() {
     let skipped = "Skipped for this test.";
-    let decide = |data: Value| {
+    let decided = |data: Value, is_told_by_note: bool| {
         let mut data = row(data);
-        decide_subscribers(&mut data, "notify", "status", skipped);
+        decide_subscribers(&mut data, "notify", "status", skipped, is_told_by_note);
         data
     };
+    let decide = |data: Value| decided(data, false);
     assert_eq!(
         decide(json!({"notify": false})),
         row(
@@ -444,6 +445,19 @@ fn status_page_subscribers_are_told_as_the_switch_says() {
         decide(json!({"notify": "yes"})),
         row(json!({"notify": "yes"}))
     );
+
+    // Its public note is the one message they get, when they are told at all.
+    assert_eq!(
+        decided(json!({"notify": true}), true),
+        row(json!({
+            "notify": true,
+            "status": "Success",
+            "subscriberNotificationStatusMessage": "Subscribers are notified by the public note posted with this state change, so they get one message instead of two.",
+        }))
+    );
+    for says in [json!({"notify": false}), json!({})] {
+        assert_eq!(decided(says.clone(), true), decided(says, false));
+    }
 }
 
 #[test]
@@ -469,28 +483,6 @@ fn a_write_with_an_api_key_by_no_person_is_made_for_the_key() {
     let mut props = InteractionProps::root();
     written_by_api_key(&mut props, &by);
     assert_eq!(props.api_key_name.map(|name| name.len()), Some(100));
-}
-
-#[test]
-fn a_state_change_follows_on_for_whoever_made_it() {
-    let mut by = InteractionProps::for_user("u", Some("p"));
-    by.api_key_id = Some("k".to_string());
-    by.api_key_name = Some("CI".to_string());
-    by.mcp_oauth_grant_id = Some("g".to_string());
-    by.mcp_client_name = Some("Agent".to_string());
-    by.workflow_id = Some("w".to_string());
-    by.workflow_name = Some("Flow".to_string());
-    let props = follow_on_props(&by);
-    assert!(props.is_root);
-    assert_eq!(props.tenant_id, None);
-    assert_eq!(props.user_id.as_deref(), Some("u"));
-    assert_eq!(props.user_type, by.user_type);
-    assert_eq!(props.api_key_id.as_deref(), Some("k"));
-    assert_eq!(props.api_key_name.as_deref(), Some("CI"));
-    assert_eq!(props.mcp_oauth_grant_id.as_deref(), Some("g"));
-    assert_eq!(props.mcp_client_name.as_deref(), Some("Agent"));
-    assert_eq!(props.workflow_id.as_deref(), Some("w"));
-    assert_eq!(props.workflow_name.as_deref(), Some("Flow"));
 }
 
 #[test]

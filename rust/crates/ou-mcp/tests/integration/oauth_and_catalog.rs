@@ -625,37 +625,6 @@ async fn schema_ir_catalog_toolsets_core_budget_policies_and_column_retry(
     assert!(no_del.iter().all(|t| t.operation != McpOperation::Delete));
     assert!(no_del.iter().any(|t| t.name == "create_incident"));
 
-    // 10-attempt restricted-column stripping read retry
-    let (val, stripped) = execute_read_with_column_retry(
-        vec![
-            "a".to_string(),
-            "secret1".to_string(),
-            "secret2".to_string(),
-        ],
-        |cols| async move {
-            if cols.contains(&"secret1".to_string()) {
-                return Err(BackendReadError::RestrictedColumn("secret1".to_string()));
-            }
-            if cols.contains(&"secret2".to_string()) {
-                return Err(BackendReadError::RestrictedColumn("secret2".to_string()));
-            }
-            Ok(json!({ "cols": cols }))
-        },
-    )
-    .await?;
-    assert_eq!(stripped, vec!["secret1".to_string(), "secret2".to_string()]);
-    assert_eq!(val["cols"], json!(["a"]));
-
-    // Exhausting >10 restricted columns returns clean error
-    let many_cols: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
-    let too_many = execute_read_with_column_retry(many_cols, |cols| async move {
-        Err(BackendReadError::RestrictedColumn(
-            cols.first().cloned().unwrap_or_default(),
-        ))
-    })
-    .await;
-    assert!(too_many.is_err());
-
     Ok(())
 }
 
@@ -676,7 +645,7 @@ fn context(project: Option<&str>, permissions: &[&str], can_write: bool) -> Tool
 #[test]
 fn the_catalog_names_tools_as_node_does() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(
-        sanitize_tool_suffix("On-Call  Policy__Schedule!"),
+        tool_name_form("On-Call  Policy__Schedule!"),
         "on_call_policy_schedule"
     );
     let catalog = McpCatalog::default();
@@ -709,46 +678,6 @@ fn the_catalog_names_tools_as_node_does() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// One instance of the retry, run through every path it has.
-async fn read_with(
-    select: &[&str],
-    answers: Vec<Result<Value, BackendReadError>>,
-) -> Result<(Value, Vec<String>), String> {
-    let answers = std::sync::Mutex::new(answers.into_iter());
-    let select = select.iter().map(|c| (*c).to_string()).collect();
-    execute_read_with_column_retry(select, |_| {
-        let next = answers.lock().ok().and_then(|mut a| a.next());
-        async move { next.unwrap_or_else(|| Err(BackendReadError::Other("no answer".into()))) }
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_read_strips_restricted_columns_until_it_is_answered(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let restricted = |c: &str| Err(BackendReadError::RestrictedColumn(c.to_string()));
-    assert_eq!(
-        read_with(&["a", "b"], vec![restricted("b"), Ok(json!({"a": 1}))]).await,
-        Ok((json!({"a": 1}), vec!["b".to_string()]))
-    );
-    assert_eq!(
-        read_with(&["a"], vec![restricted("z")]).await,
-        Err("Backend rejected column 'z' which was not in select list".to_string())
-    );
-    assert_eq!(
-        read_with(&["a"], vec![Err(BackendReadError::Other("down".into()))]).await,
-        Err("down".to_string())
-    );
-    let columns: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
-    let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
-    let answers = columns.iter().map(|c| restricted(c)).collect();
-    assert_eq!(
-        read_with(&refs, answers).await,
-        Err("Read query failed after stripping 10 restricted columns".to_string())
-    );
-    Ok(())
-}
-
 /// The in-memory backend the server runs tools on until they reach OneUptime's API: each tool's
 /// refusals, and the reads and writes it makes of what it holds.
 #[tokio::test]
@@ -763,9 +692,7 @@ async fn the_in_memory_backend_answers_and_refuses_each_tool(
         let (catalog, backend) = (&catalog, &backend);
         async move {
             let tool = catalog.find_tool(name).ok_or("no tool")?;
-            let result = backend
-                .execute_tool(catalog, tool, &args(arguments), &ctx)
-                .await;
+            let result = backend.execute_tool(tool, &args(arguments), &ctx).await;
             Ok::<_, Box<dyn std::error::Error>>(result)
         }
     };
@@ -790,59 +717,16 @@ async fn the_in_memory_backend_answers_and_refuses_each_tool(
         Err("projectId required".to_string())
     );
 
-    // The helpers.
-    let listed = run("oneuptime_list_resources", json!({}), owner.clone()).await??;
-    assert!(listed["postgresTables"]
-        .as_array()
-        .is_some_and(|t| !t.is_empty()));
-    // Telemetry is listed apart, with the tools that read it.
-    assert!(listed["telemetryTables"]
-        .as_array()
-        .is_some_and(|t| !t.is_empty()));
-    assert_eq!(
-        run("oneuptime_describe_resource", json!({}), owner.clone()).await?,
-        Err(
-            "Unknown resource undefined. Use oneuptime_list_resources to see the resources."
-                .to_string()
-        )
-    );
-    assert_eq!(
-        run(
-            "oneuptime_describe_resource",
-            json!({"tableName": "Nope"}),
-            owner.clone()
-        )
-        .await?,
-        Err(
-            "Unknown resource \"Nope\". Use oneuptime_list_resources to see the resources."
-                .to_string()
-        )
-    );
-    for (table, kind) in [("Incident", "postgres"), ("LogItemV3", "clickhouse")] {
-        let described = run(
-            "oneuptime_describe_resource",
-            json!({ "tableName": table }),
-            owner.clone(),
-        )
-        .await??;
-        assert_eq!(described["kind"], json!(kind), "{table}");
-        assert!(described["columns"]
-            .as_array()
-            .is_some_and(|c| !c.is_empty()));
-    }
-
     // Creates, reads, lists, updates and deletes, and what each needs.
+    let [plain, gone] = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
+    let not_found = "API request failed: 404 - Incident not found.";
     assert_eq!(
-        run("create_incident", json!({}), owner.clone()).await?,
-        Err("data object is required".to_string())
+        run("get_incident", json!({ "id": gone }), owner.clone()).await?,
+        Err(not_found.to_string())
     );
+    backend.seed_record("proj-1", "Incident", &plain, json!("not an object"));
     assert_eq!(
-        run("get_incident", json!({"id": "missing"}), owner.clone()).await?,
-        Err("Incident 'missing' not found".to_string())
-    );
-    backend.seed_record("proj-1", "Incident", "plain", json!("not an object"));
-    assert_eq!(
-        run("get_incident", json!({"id": "plain"}), owner.clone()).await??["data"],
+        run("get_incident", json!({ "id": plain }), owner.clone()).await??["data"],
         json!("not an object")
     );
     let page = run(
@@ -852,22 +736,31 @@ async fn the_in_memory_backend_answers_and_refuses_each_tool(
     )
     .await??;
     assert_eq!(
-        (page["count"].clone(), page["limit"].clone()),
+        (page["totalCount"].clone(), page["limit"].clone()),
         (json!(1), json!(1))
     );
     for (name, arguments, refusal) in [
-        ("update_incident", json!({}), "id is required"),
         (
-            "update_incident",
-            json!({"id": "plain"}),
-            "data object is required",
+            "create_incident",
+            json!({}),
+            "At least one data field is required for create operation",
         ),
         (
             "update_incident",
-            json!({"id": "gone", "data": {}}),
-            "Incident 'gone' not found",
+            json!({ "id": plain }),
+            "At least one data field is required for update operation",
         ),
-        ("delete_incident", json!({}), "id is required"),
+        (
+            "update_incident",
+            json!({ "id": gone, "data": { "title": "Checkout is down" } }),
+            not_found,
+        ),
+        ("delete_incident", json!({ "id": gone }), not_found),
+        (
+            "delete_incident",
+            json!({}),
+            "ID is required for delete operation",
+        ),
     ] {
         assert_eq!(
             run(name, arguments, owner.clone()).await?,

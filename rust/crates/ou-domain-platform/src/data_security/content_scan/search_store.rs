@@ -21,6 +21,7 @@ use ou_data_classifier::field_classifier::ModelRecognitions;
 use ou_data_classifier::field_collector::{FieldCollector, FieldCollectorLimits};
 use ou_data_classifier::field_value::FieldValue;
 use ou_data_classifier::fingerprint::FingerprintAccumulator;
+use ou_data_classifier::index_mapping::{MappedFields, MappingRules};
 use ou_data_classifier::js::JsString;
 use ou_data_classifier::json::JsonValue;
 use ou_data_classifier::ner_model::{
@@ -33,6 +34,7 @@ use ou_data_classifier::unplaced_fields::{
     UnplacedField, MAX_UNPLACED_FIELDS_PER_SCAN, MAX_UNPLACED_LOCATION_LENGTH,
 };
 use ou_domain_core::cloud_savings::cloud::URI_COMPONENT;
+use ou_http_kit::{trusting_only, trusting_process_roots};
 use percent_encoding::utf8_percent_encode;
 use reqwest::{Certificate, Client};
 use serde_json::{json, Map, Value};
@@ -87,6 +89,12 @@ const EXCLUDED_FROM_SOURCE_TYPES: [&str; 5] = [
     "knn_vector",
     "rank_features",
 ];
+
+const MAPPING_RULES: MappingRules<'static> = MappingRules {
+    skipped: &SKIPPED_SEARCH_TYPES,
+    left_out: &EXCLUDED_FROM_SOURCE_TYPES,
+    longest_address: MAX_SEARCH_URL_LENGTH,
+};
 
 fn push_warning(warnings: &mut Vec<String>, msg: String) {
     if warnings.len() < MAX_WARNINGS && !warnings.contains(&msg) {
@@ -350,54 +358,6 @@ fn group_indices(indices: &[ListedIndex], data_streams: &[ListedDataStream]) -> 
 
     groups.sort_by(|a, b| a.name.cmp(&b.name));
     groups
-}
-
-fn read_mapping_fields(body: Option<&Value>) -> Vec<(String, String)> {
-    fn walk(props: &Value, prefix: &str, depth: usize, out: &mut Vec<(String, String)>) {
-        if depth > 12 {
-            return;
-        }
-        let Some(map) = props.as_object() else {
-            return;
-        };
-        for (name, def) in map {
-            let Some(def_obj) = def.as_object() else {
-                continue;
-            };
-            let path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}.{name}")
-            };
-            if let Some(sub) = def_obj.get("properties") {
-                walk(sub, &path, depth + 1, out);
-                continue;
-            }
-            let ty = def_obj
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("object")
-                .to_string();
-            out.push((path, ty));
-        }
-    }
-    let mut fields = Vec::new();
-    let Some(root) = body.and_then(Value::as_object) else {
-        return fields;
-    };
-    if let Some((_, index_val)) = root.iter().next() {
-        if let Some(mut mappings) = index_val.get("mappings").and_then(Value::as_object) {
-            if !mappings.contains_key("properties") && mappings.len() == 1 {
-                if let Some(inner) = mappings.values().next().and_then(Value::as_object) {
-                    mappings = inner;
-                }
-            }
-            if let Some(props) = mappings.get("properties") {
-                walk(props, "", 0, &mut fields);
-            }
-        }
-    }
-    fields
 }
 
 fn encode_search_target(target: &str) -> String {
@@ -809,7 +769,16 @@ async fn build_search_http_client(
     }
     let is_https = connection.base_url.starts_with("https://");
 
-    let mut builder = ou_http_kit::trusting_process_roots(Client::builder())
+    let builder = match &connection.tls {
+        // Its own CA alone, as Node's client given one.
+        ClusterTls::Ca(pem) if is_https => {
+            Certificate::from_pem(pem.as_bytes())
+                .map_err(|e| format!("Could not read the connection: {}", clean(&e.to_string())))?;
+            trusting_only(Client::builder(), pem.as_bytes())
+        }
+        _ => trusting_process_roots(Client::builder()),
+    };
+    let mut builder = builder
         .redirect(reqwest::redirect::Policy::none())
         .timeout(STATEMENT_TIMEOUT);
     let bare_host = host.trim_matches(['[', ']']);
@@ -821,19 +790,8 @@ async fn build_search_http_client(
             .collect();
         builder = builder.resolve_to_addrs(host, &addrs);
     }
-    if is_https {
-        match &connection.tls {
-            ClusterTls::Default => {}
-            ClusterTls::Unverified => {
-                builder = builder.danger_accept_invalid_certs(true);
-            }
-            ClusterTls::Ca(pem) => {
-                let cert = Certificate::from_pem(pem.as_bytes()).map_err(|e| {
-                    format!("Could not read the connection: {}", clean(&e.to_string()))
-                })?;
-                builder = builder.add_root_certificate(cert);
-            }
-        }
+    if is_https && matches!(connection.tls, ClusterTls::Unverified) {
+        builder = builder.danger_accept_invalid_certs(true);
     }
     builder.build().map_err(|e| {
         format!(
@@ -1008,7 +966,7 @@ async fn sample_single_search_group(
     let clean = |err: &str| sanitize_error_message(err, ctx.secrets);
     let deadline = ctx.setup.limits.deadline;
 
-    let mapped: Vec<(String, String)> = match search_get(
+    let mapped = match search_get(
         ctx.http,
         &format!(
             "{}/{}/_mapping",
@@ -1021,8 +979,8 @@ async fn sample_single_search_group(
     .await
     {
         Ok((code, body)) if (200..300).contains(&code) => {
-            let parsed = serde_json::from_str::<Value>(&body).ok();
-            read_mapping_fields(parsed.as_ref())
+            let mapping = serde_json::from_str::<Value>(&body).unwrap_or_default();
+            MappedFields::read(&mapping, MAPPING_RULES)
         }
         Err(SearchGetError::Timeout(e)) => {
             acc.consecutive_failures += 1;
@@ -1033,25 +991,14 @@ async fn sample_single_search_group(
             );
             return;
         }
-        _ => Vec::new(),
+        _ => MappedFields::default(),
     };
 
-    let readable_field_count = mapped
-        .iter()
-        .filter(|(_, ty)| !SKIPPED_SEARCH_TYPES.contains(&ty.as_str()))
-        .count();
-    let sort_field = group.timestamp_field.clone().or_else(|| {
-        mapped
-            .iter()
-            .any(|(path, ty)| path == "@timestamp" && matches!(ty.as_str(), "date" | "date_nanos"))
-            .then(|| "@timestamp".to_string())
-    });
-    let excluded_fields: Vec<String> = mapped
-        .iter()
-        .filter(|(_, ty)| EXCLUDED_FROM_SOURCE_TYPES.contains(&ty.as_str()))
-        .map(|(path, _)| path.clone())
-        .collect();
-    let width = readable_field_count.clamp(1, MAX_FIELDS_PER_INDEX).max(1);
+    let sort_field = group
+        .timestamp_field
+        .clone()
+        .or_else(|| mapped.has_timestamp.then(|| "@timestamp".to_string()));
+    let width = mapped.readable.clamp(1, MAX_FIELDS_PER_INDEX);
     let wanted = ctx
         .setup
         .limits
@@ -1076,7 +1023,7 @@ async fn sample_single_search_group(
             sources.len(),
             size,
             sort_field.as_deref(),
-            &excluded_fields,
+            &mapped.left_out,
         );
         match search_get(
             ctx.http,
@@ -1104,7 +1051,7 @@ async fn sample_single_search_group(
                     0,
                     SEARCH_PAGE_SIZE.min(wanted),
                     None,
-                    &excluded_fields,
+                    &mapped.left_out,
                 );
                 match search_get(
                     ctx.http,
@@ -1455,6 +1402,7 @@ mod tests {
     use ou_data_classifier::recognized_entity::{RecognizedDataType, RecognizedEntity};
     use ou_data_classifier::shadow_count::{compile_shadow_detectors, ShadowDraft};
     use ou_data_classifier::{Scanner, ScannerOptions};
+    use ou_tls::testing::{Certificate as SignedBy, Server, Speaks, TestError, Wanted};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1722,35 +1670,6 @@ mod tests {
         assert_eq!(groups[1].name, "orders-*");
         assert_eq!(groups[1].target, "orders-2026.01");
 
-        // read_mapping_fields: legacy ES6 wrapper, nested properties, depth > 12 cutoff, default type
-        let mut deep = json!({"leaf": {"type": "keyword"}});
-        for i in 0..14 {
-            deep = json!({format!("l{i}"): {"properties": deep}});
-        }
-        let mapping = json!({
-            "orders-2026.01": {
-                "mappings": {
-                    "_doc": {
-                        "properties": {
-                            "user": {
-                                "properties": {
-                                    "email": {"type": "keyword"},
-                                    "meta": {}
-                                }
-                            },
-                            "bad": "ignored",
-                            "deep": {"properties": deep}
-                        }
-                    }
-                }
-            }
-        });
-        let fields = read_mapping_fields(Some(&mapping));
-        assert!(fields.contains(&("user.email".to_string(), "keyword".to_string())));
-        assert!(fields.contains(&("user.meta".to_string(), "object".to_string())));
-        assert!(!fields.iter().any(|(p, _)| p.ends_with(".leaf")));
-        assert!(read_mapping_fields(None).is_empty());
-
         // build_search_path: normal, with excludes, and over MAX_SEARCH_URL_LENGTH
         let p1 = build_search_path("idx,idx2", 10, 50, Some("@timestamp"), &["vec".to_string()]);
         assert!(p1.contains("_source_excludes=vec"));
@@ -1961,6 +1880,31 @@ mod tests {
         assert!(build_search_http_client(&good_ca, &LocalhostGuard, &[])
             .await
             .is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn every_ca_of_a_cluster_s_connection_is_trusted() -> Result<(), TestError> {
+        let ca = |name| SignedBy::self_signed(Wanted::authority(name));
+        let (first, second, other) = (ca("First CA")?, ca("Second CA")?, ca("Other CA")?);
+        let bundle = format!("{}{}", first.pem()?, second.pem()?);
+        let good = Wanted {
+            names: &["localhost"],
+            ..Wanted::default()
+        };
+        for (signer, is_taken) in [(first, true), (second, true), (other, false)] {
+            let context = Speaks::Tls13.server(&signer.sign(good)?, None)?;
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let server = Server::answering(context, answer).await?;
+            let connection = SearchConnection {
+                base_url: format!("https://localhost:{}", server.port()),
+                authorization: None,
+                tls: ClusterTls::Ca(bundle.clone()),
+            };
+            let client = build_search_http_client(&connection, &LocalhostGuard, &[]).await?;
+            let read = client.get(&connection.base_url).send().await;
+            assert_eq!(read.is_ok(), is_taken, "{read:?}");
+        }
         Ok(())
     }
 

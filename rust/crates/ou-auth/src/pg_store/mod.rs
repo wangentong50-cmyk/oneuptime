@@ -101,8 +101,8 @@ const READER_SIGNED_OUT: &str = "User logged out";
 /// Who a row OneUptime writes on its own is created by (`RecordActorType.System`).
 const SYSTEM_ACTOR: &str = "System";
 
-const USER_COLUMNS: &str = r#""_id", "email", "name", "timezone", "clockFormat", "profilePictureId",
-    "password", "passwordSalt", "isPasswordGenerated", "isEmailVerified", "isBlocked",
+const USER_COLUMNS: &str = r#""_id", "email", "name", "timezone", "clockFormat", "language",
+    "profilePictureId", "password", "passwordSalt", "isPasswordGenerated", "isEmailVerified", "isBlocked",
     "isMasterAdmin", "enableTwoFactorAuth", "resetPasswordToken", "resetPasswordExpires",
     "magicLinkToken", "magicLinkExpires""#;
 
@@ -312,17 +312,21 @@ impl PgIdentityStore {
 
     /// `value` as Node reads an encrypted column: decrypted when it is
     /// ciphertext (falling back to `previous_encryption_secret` during key
-    /// rotation), as written when it was kept before its column was.
-    fn decrypt(&self, value: String) -> String {
+    /// rotation), as written when it was kept before its column was. `None`
+    /// when neither secret decrypts it, which can also give an empty text.
+    fn decrypted(&self, value: String) -> Option<String> {
         if !value.starts_with(ou_crypto::ENCRYPTED_VALUE_PREFIX) {
-            return value;
+            return Some(value);
         }
-        ou_crypto::decrypt_with_rotation(
-            &value,
-            &self.encryption_secret,
-            self.previous_encryption_secret.as_deref(),
-        )
-        .unwrap_or_default()
+        let previous = self.previous_encryption_secret.as_deref();
+        ou_crypto::decrypt_with_rotation(&value, &self.encryption_secret, previous)
+            .ok()
+            .filter(|text| !text.is_empty())
+    }
+
+    /// [`Self::decrypted`], empty for what cannot be.
+    fn decrypt(&self, value: String) -> String {
+        self.decrypted(value).unwrap_or_default()
     }
 }
 

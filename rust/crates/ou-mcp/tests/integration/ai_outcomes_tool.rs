@@ -23,8 +23,8 @@ use ou_domain_incidents::state::{
     AiActivityLogEntry, IncidentsDomainState, IncidentsSharedParts, IncidentsStore, ManualClock,
     ReferenceAiDraftProvider, ReferenceTranscriptProvider, UndeliveredNotificationDispatcher,
 };
+use ou_mcp::api_calls::suggestion_for_status;
 use ou_mcp::closed_loop_tools::GET_AI_OUTCOMES_TOOL_NAME;
-use ou_mcp::telemetry_tools::suggestion_for_status;
 use ou_mcp::*;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -476,7 +476,7 @@ async fn what_node_refused_is_refused() -> TestResult {
         )
         .await?;
     assert!(failed);
-    assert_eq!(answer, refused(422, CANNOT_READ));
+    assert_eq!(answer, refused(403, CANNOT_READ));
     let (failed, answer) = w
         .call(
             &w.keys.incidents,
@@ -484,7 +484,7 @@ async fn what_node_refused_is_refused() -> TestResult {
         )
         .await?;
     assert!(failed);
-    assert_eq!(answer, refused(422, CANNOT_READ));
+    assert_eq!(answer, refused(403, CANNOT_READ));
 
     let both = "Pass both 'part' and 'outcome' to drill into AI outcome records, or omit both for the 12-week summary.";
     for arguments in [json!({ "part": "leaks" }), json!({ "outcome": "fixed" })] {

@@ -6,19 +6,30 @@
 //! kind of record. Eve is no member.
 
 use async_trait::async_trait;
+use axum::body::{to_bytes, Body};
+use axum::http::{Method, Request, StatusCode};
 use chrono::{DateTime, Duration, Utc};
+use ou_base_api::{InMemoryAuthResolver, ProjectAuthState, UserSessionClaims, HEADER_PROJECT_ID};
+use ou_cache::redis_semaphore::Semaphore;
 use ou_cache::{CacheBackend, LocalCacheBackend};
 use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
+use ou_db_pg::workspace_messaging::WorkspaceMessagingRelay;
 use ou_db_pg::{
     find_table, InteractionProps, PgHookRegistry, PgService, PgServiceConfig, SqlxPgExecutor,
-    UserPermission, UserTenantAccessPermission, UserType,
+    UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission, UserType,
 };
-use ou_domain_incidents::escalation::{EscalationEngine, PAGING_LEVEL_MESSAGE_START};
-use ou_domain_incidents::hooks::{register_model_hooks, IncidentsHookDeps};
+use ou_domain_incidents::escalation::{
+    EscalationEngine, TriggeredRecordKind, PAGING_LEVEL_MESSAGE_START,
+};
+use ou_domain_incidents::hooks::{
+    register_model_hooks, IncidentAnalyticsMilestone, IncidentsHookDeps, MeasuredRecordKind,
+    MeasurementAndAnalyticsSink,
+};
 use ou_domain_incidents::live_notifications::LiveNotificationDispatcher;
 use ou_domain_incidents::on_their_way;
 use ou_domain_incidents::paging_feed::PagingFeed;
-use ou_domain_incidents::pg::PgOnCallStore;
+use ou_domain_incidents::pg::{PgIncidentsStore, PgOnCallStore};
+use ou_domain_incidents::policy_runs::chat_people::PolicyChannels;
 use ou_domain_incidents::policy_runs::execute_pending::{execute_pending_runs, ExecutePendingDeps};
 use ou_domain_incidents::policy_runs::in_flight::level_in_flight;
 use ou_domain_incidents::policy_runs::page_again::{
@@ -26,6 +37,9 @@ use ou_domain_incidents::policy_runs::page_again::{
 };
 use ou_domain_incidents::policy_runs::run_message::RunMessageConfig;
 use ou_domain_incidents::policy_runs::run_starter::{RunStarter, RunStarterRelay, RunTeller};
+use ou_domain_incidents::policy_runs::schedule_roster::{
+    ScheduleChangeTeller, ScheduleChangeTellerRelay,
+};
 use ou_domain_incidents::policy_runs::user_on_call_pending::{
     execute_pending_user_on_call_logs, UserOnCallPendingDeps,
 };
@@ -33,8 +47,10 @@ use ou_domain_incidents::schedule_math::{
     LayerConfig, RestrictionTimes, RotationInterval, RotationUnit, UserOverrideRecord,
 };
 use ou_domain_incidents::state::{
-    EscalationRuleRecord, NotificationDispatcher, OnCallPolicyRecord, OnCallScheduleRecord,
-    OnCallStore, StoredScheduleLayer, StoredScheduleLayerUser, StoredUserOverride, SystemClock,
+    EscalationRuleRecord, IncidentsDomainState, IncidentsSharedParts, NotificationDispatcher,
+    OnCallPolicyRecord, OnCallScheduleRecord, OnCallStore, ReferenceAiDraftProvider,
+    ReferenceTranscriptProvider, StoredScheduleLayer, StoredScheduleLayerUser, StoredUserOverride,
+    SystemClock,
 };
 use ou_domain_incidents::twilio::InMemoryTwilioAccounts;
 use ou_http_kit::{AllowlistEntry, SsrfPolicy};
@@ -50,16 +66,22 @@ use ou_notifications::email_settings::{
 };
 use ou_notifications::email_store::PgEmailStore;
 use ou_notifications::email_templates::EmailRenderSettings;
+use ou_notifications::messaging_push::ExpoPushClient;
 use ou_testkit::TestPgDatabase;
+use ou_workers::catalog::DomainExecutorRegistry;
+use ou_workers::cron::WorkerJobContext;
+use ou_workers::execution::JobDeadline;
+use ou_workers::user_notifications::UserNotificationService;
 use ou_workers::ExecutorDeps;
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration as StdDuration;
 use tokio::sync::RwLock;
+use tower::ServiceExt as _;
 use uuid::Uuid;
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -85,6 +107,9 @@ const PEOPLE: [(Uuid, &str, &str); 6] = [
     (FAY, "Fay Wray", "fay"),
 ];
 
+/// The server's encryption secret.
+pub(crate) const SECRET: &str = "test-secret";
+
 /// How long a test waits for what happens behind a request: far longer than it takes, far less
 /// than the minute the job that pages overdue runs waits.
 const SOON: StdDuration = StdDuration::from_secs(20);
@@ -105,6 +130,20 @@ impl Kind {
         Self::IncidentEpisode,
         Self::AlertEpisode,
     ];
+
+    pub(crate) const fn record_kind(self) -> TriggeredRecordKind {
+        match self {
+            Self::Incident => TriggeredRecordKind::Incident,
+            Self::Alert => TriggeredRecordKind::Alert,
+            Self::IncidentEpisode => TriggeredRecordKind::IncidentEpisode,
+            Self::AlertEpisode => TriggeredRecordKind::AlertEpisode,
+        }
+    }
+
+    /// What the paths of the API call this kind of record.
+    pub(crate) fn slug(self) -> &'static str {
+        self.record_kind().as_slug()
+    }
 
     pub(crate) const fn table(self) -> &'static str {
         match self {
@@ -135,7 +174,7 @@ impl Kind {
         }
     }
 
-    const fn is_of_alerts(self) -> bool {
+    pub(crate) const fn is_of_alerts(self) -> bool {
         matches!(self, Self::Alert | Self::AlertEpisode)
     }
 
@@ -144,6 +183,14 @@ impl Kind {
             "alertSeverityId"
         } else {
             "incidentSeverityId"
+        }
+    }
+
+    pub(crate) const fn state_column(self) -> &'static str {
+        if self.is_of_alerts() {
+            "currentAlertStateId"
+        } else {
+            "currentIncidentStateId"
         }
     }
 
@@ -172,6 +219,23 @@ impl Kind {
             Self::Alert => "When alert on-call policy is executed",
             Self::IncidentEpisode => "When incident episode on-call policy is executed",
             Self::AlertEpisode => "When alert episode on-call policy is executed",
+        }
+    }
+
+    /// The kind of episode its records are put in.
+    pub(crate) const fn episode(self) -> Self {
+        match self {
+            Self::Incident | Self::IncidentEpisode => Self::IncidentEpisode,
+            Self::Alert | Self::AlertEpisode => Self::AlertEpisode,
+        }
+    }
+
+    /// The table that says which episodes a record of its kind is in, and the column that names
+    /// the record.
+    pub(crate) const fn membership(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Incident | Self::IncidentEpisode => ("IncidentEpisodeMember", "incidentId"),
+            Self::Alert | Self::AlertEpisode => ("AlertEpisodeMember", "alertId"),
         }
     }
 
@@ -222,7 +286,18 @@ pub(crate) struct Mailbox {
     pub(crate) mail_service: Arc<RwLock<()>>,
     /// How many messages the mail service was handed and has not answered yet.
     in_hand: Arc<AtomicUsize>,
+    /// Held for writing, the mail service takes each message and does not say so.
+    pub(crate) receipts: Arc<RwLock<()>>,
+    /// While it is set, the mail service takes no message and answers this.
+    refusal: Arc<Mutex<Option<Refusal>>>,
+    refused: Arc<AtomicUsize>,
+    /// Whose emails alone it does not take, by the part of the address before the "@", and what
+    /// it answers.
+    refused_people: Arc<Mutex<HashMap<String, fn() -> EmailError>>>,
 }
+
+/// What a mail service says when it does not take a message.
+pub(crate) type Refusal = fn() -> EmailError;
 
 impl Mailbox {
     /// Whom each email went to, by the part of the address before the "@", and its subject.
@@ -237,14 +312,63 @@ impl Mailbox {
             .collect()
     }
 
+    /// Every email, as it was sent.
+    pub(crate) fn letters(&self) -> Vec<EmailMessage> {
+        self.sent.lock().clone()
+    }
+
+    /// Forgets the emails that were sent so far.
+    pub(crate) fn empty(&self) {
+        self.sent.lock().clear();
+    }
+
     /// How many messages the mail service was handed and has not answered yet.
     pub(crate) fn in_hand(&self) -> usize {
         self.in_hand.load(Ordering::SeqCst)
     }
 
+    /// Has the mail service refuse every message with `refusal`, or take them again.
+    pub(crate) fn refuse(&self, refusal: Option<Refusal>) {
+        *self.refusal.lock() = refusal;
+    }
+
+    /// How many messages it refused.
+    pub(crate) fn refused(&self) -> usize {
+        self.refused.load(Ordering::SeqCst)
+    }
+
+    /// Has the mail service refuse the emails to `person` with `refusal`, or take them again.
+    pub(crate) fn refuse_to(&self, person: &str, refusal: Option<fn() -> EmailError>) {
+        let mut refused = self.refused_people.lock();
+        refused.remove(person);
+        refused.extend(refusal.map(|refusal| (person.to_string(), refusal)));
+    }
+
+    fn refusal_to(&self, address: &str) -> Option<fn() -> EmailError> {
+        let person = address.split('@').next()?;
+        self.refused_people.lock().get(person).copied()
+    }
+
+    /// What the emails to `person` say.
+    pub(crate) fn read_by(&self, person: &str) -> Vec<String> {
+        let sent = self.sent.lock();
+        let theirs = sent
+            .iter()
+            .filter(|mail| mail.to.split('@').next() == Some(person));
+        theirs.map(|mail| mail.html.clone()).collect()
+    }
+
     /// Whom each email went to.
     pub(crate) fn people(&self) -> Vec<String> {
         self.sent().into_iter().map(|(person, _)| person).collect()
+    }
+
+    /// The text of each email that went to `person`.
+    pub(crate) fn texts_for(&self, person: &str) -> Vec<String> {
+        let to = format!("{person}@");
+        let sent = self.sent.lock();
+        let theirs = sent.iter().filter(|mail| mail.to.starts_with(&to));
+        theirs.map(|mail| mail.html.clone()).collect()
     }
 }
 
@@ -261,7 +385,16 @@ impl MailTransport for Post {
         self.0.in_hand.fetch_add(1, Ordering::SeqCst);
         let _answers = self.0.mail_service.read().await;
         self.0.in_hand.fetch_sub(1, Ordering::SeqCst);
+        let refusal = *self.0.refusal.lock();
+        if let Some(refusal) = refusal {
+            self.0.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(refusal());
+        }
+        if let Some(refusal) = self.0.refusal_to(&message.to) {
+            return Err(refusal());
+        }
         self.0.sent.lock().push(message.clone());
+        let _receipt = self.0.receipts.read().await;
         Ok(Some("mock-msg-id".to_string()))
     }
 }
@@ -279,6 +412,48 @@ impl MailTransports for Mailbox {
     fn server_sendgrid(&self, _config: &SendGridConfig) -> Box<dyn MailTransport> {
         Box::new(Post(self.clone()))
     }
+}
+
+/// The records whose metrics - how long they took to be acknowledged among them - were written
+/// anew.
+#[derive(Debug, Default)]
+pub(crate) struct Measured {
+    records: Mutex<Vec<Uuid>>,
+    /// None is measured while a test holds it.
+    pub(crate) held: tokio::sync::Mutex<()>,
+}
+
+impl Measured {
+    /// Those since it was last asked.
+    pub(crate) fn take(&self) -> Vec<Uuid> {
+        std::mem::take(&mut *self.records.lock())
+    }
+}
+
+#[async_trait]
+impl MeasurementAndAnalyticsSink for Measured {
+    async fn refresh_measurements_and_metrics(
+        &self,
+        _: &PgService,
+        _: MeasuredRecordKind,
+        _: Uuid,
+        records: &[Uuid],
+    ) {
+        let _turn = self.held.lock().await;
+        self.records.lock().extend(records);
+    }
+
+    async fn record_incident_severity_change(&self, _: Uuid, _: Uuid, _: Uuid) {}
+
+    async fn record_incident_milestone_metric(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: IncidentAnalyticsMilestone,
+    ) {
+    }
+
+    async fn tombstone_deleted_records(&self, _: MeasuredRecordKind, _: Uuid, _: &[Uuid]) {}
 }
 
 fn mail_service(service: &Arc<PgService>, mail: &Mailbox) -> Arc<MailService> {
@@ -323,6 +498,18 @@ pub(crate) struct Run {
     pub(crate) message: String,
 }
 
+/// A person's page, as the on-call logs show it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Page {
+    /// The person's first name.
+    pub(crate) person: String,
+    pub(crate) status: String,
+    pub(crate) message: String,
+    /// The first name of whoever answered it; "?" for a page that says when it was answered and
+    /// not by whom.
+    pub(crate) answered_by: Option<String>,
+}
+
 pub(crate) struct OnCallWorld {
     _db: TestPgDatabase,
     pub(crate) pool: PgPool,
@@ -335,9 +522,16 @@ pub(crate) struct OnCallWorld {
     /// What the job that runs people's rules sends with.
     pub(crate) live: Arc<LiveNotificationDispatcher>,
     pub(crate) starter: Arc<RunStarter>,
+    pub(crate) measured: Arc<Measured>,
     /// What the crates below this one tell of the runs they write.
     pub(crate) run_feed: OnCallRunFeedRelay,
-    run_messages: RunMessageConfig,
+    /// The project's chats: a test that fills it sees what they are told.
+    pub(crate) chats: WorkspaceMessagingRelay,
+    pub(crate) run_messages: RunMessageConfig,
+    /// What the hooks tell a change of who is on call through, once a test fills it.
+    schedule_changes: ScheduleChangeTellerRelay,
+    /// The same, for the server's requests.
+    schedule_change_teller: OnceLock<Arc<ScheduleChangeTeller>>,
 }
 
 /// Whom a level of a policy names, and how many minutes it waits for one of them.
@@ -372,7 +566,7 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
-async fn run_sql(pool: &PgPool, sql: String) -> TestResult {
+pub(crate) async fn run_sql(pool: &PgPool, sql: String) -> TestResult {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(pool)
         .await?;
@@ -448,7 +642,7 @@ async fn seed(pool: &PgPool) -> TestResult {
 impl OnCallWorld {
     /// `None` when there is no database to test on.
     pub(crate) async fn new() -> TestResult<Option<Self>> {
-        Self::with_pagers_pool(PgPool::clone).await
+        Self::made_with(PgPool::clone, None).await
     }
 
     /// [`Self::new`], with what starts pages reading and writing through the connections that
@@ -456,20 +650,58 @@ impl OnCallWorld {
     pub(crate) async fn with_pagers_pool(
         pool_of: impl FnOnce(&PgPool) -> PgPool,
     ) -> TestResult<Option<Self>> {
+        Self::made_with(pool_of, None).await
+    }
+
+    /// [`Self::new`], with `expo` for the pushes to phones.
+    pub(crate) async fn with_phones(expo: ExpoPushClient) -> TestResult<Option<Self>> {
+        Self::made_with(PgPool::clone, Some(expo)).await
+    }
+
+    async fn made_with(
+        pool_of: impl FnOnce(&PgPool) -> PgPool,
+        expo: Option<ExpoPushClient>,
+    ) -> TestResult<Option<Self>> {
         let Some((db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
             return Ok(None);
         };
+        let pagers = pool_of(&pool);
+        let pools = (db, pool.clone(), pagers, pool);
+        Ok(Some(Self::on_with(pools, expo).await?))
+    }
+
+    /// One on `db`, a fresh one, which it asks over `pool`, what starts pages over `pagers`, and
+    /// the service that sends the emails over `mails`.
+    pub(crate) async fn on(
+        db: TestPgDatabase,
+        pool: PgPool,
+        pagers: PgPool,
+        mails: PgPool,
+    ) -> TestResult<Self> {
+        Self::on_with((db, pool, pagers, mails), None).await
+    }
+
+    /// [`Self::on`], with `expo` for the pushes to phones.
+    async fn on_with(
+        (db, pool, pagers, mails): (TestPgDatabase, PgPool, PgPool, PgPool),
+        expo: Option<ExpoPushClient>,
+    ) -> TestResult<Self> {
         seed(&pool).await?;
         let dashboard = DashboardUrl::new(true, "oneuptime.example.com");
         let cache = Arc::new(LocalCacheBackend::new(500));
         let starter_relay = RunStarterRelay::default();
         let run_feed = OnCallRunFeedRelay::default();
+        let measured = Arc::new(Measured::default());
+        let chats = WorkspaceMessagingRelay::new();
+        let dashboard_url = dashboard.clone();
+        let schedule_changes = ScheduleChangeTellerRelay::default();
         let mut hooks = PgHookRegistry::new();
         register_base_model_hooks(
             &mut hooks,
             &ModelHookDeps::default()
                 .with_postgres(pool.clone())
                 .with_dashboard_url(dashboard.clone())
+                .with_workspace_messaging(chats.clone())
                 .with_on_call_run_feed(run_feed.clone()),
         )?;
         register_model_hooks(
@@ -477,44 +709,65 @@ impl OnCallWorld {
             &IncidentsHookDeps::new(false)
                 .with_postgres(pool.clone())
                 .with_dashboard_url(dashboard.clone())
+                .with_schedule_change_teller(schedule_changes.clone())
+                .with_workspace_messaging(chats.clone())
                 .with_run_starter(starter_relay.clone())
+                .with_measurement_and_analytics_sink(
+                    Arc::clone(&measured) as Arc<dyn MeasurementAndAnalyticsSink>
+                )
                 .with_cache(Arc::clone(&cache) as Arc<dyn CacheBackend>),
         )?;
-        let service = Arc::new(PgService::new(
-            Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
-            PgServiceConfig {
-                hooks,
-                ..PgServiceConfig::default()
-            },
-        ));
+        let service_on = |pool: PgPool| {
+            Arc::new(PgService::new(
+                Arc::new(SqlxPgExecutor::new(pool, None)),
+                PgServiceConfig {
+                    hooks: hooks.clone(),
+                    ..PgServiceConfig::default()
+                },
+            ))
+        };
+        let (service, email_records) = (service_on(pool.clone()), service_on(mails));
         let feed = PagingFeed::new(pool.clone(), Arc::clone(&service), dashboard)
             .with_cache(Arc::clone(&cache) as Arc<dyn CacheBackend>);
+        let feed = feed.with_workspace_messaging(Arc::new(chats.clone()));
         let mail = Mailbox::default();
         let dispatcher_on = |pool: PgPool| {
-            Arc::new(
-                LiveNotificationDispatcher::new(
-                    pool,
-                    Some(mail_service(&service, &mail)),
-                    Arc::new(InMemoryTwilioAccounts::new()),
-                    "test-secret",
-                    None,
-                )
-                .with_paging_feed(feed.clone())
-                .with_webhook_ssrf_policy(SsrfPolicy {
-                    allow_private_networks: true,
-                    allowlist: vec![AllowlistEntry::ExactHost("127.0.0.1".to_string())],
-                    ..SsrfPolicy::default()
-                }),
+            let dispatcher = LiveNotificationDispatcher::new(
+                pool,
+                Some(mail_service(&email_records, &mail)),
+                Arc::new(InMemoryTwilioAccounts::new()),
+                SECRET,
+                None,
             )
+            .with_cache(Arc::clone(&cache) as Arc<dyn CacheBackend>)
+            .with_paging_feed(feed.clone())
+            .with_public_base_url("https://oneuptime.example.com")
+            .with_webhook_ssrf_policy(SsrfPolicy {
+                allow_private_networks: true,
+                allowlist: vec![AllowlistEntry::ExactHost("127.0.0.1".to_string())],
+                ..SsrfPolicy::default()
+            });
+            Arc::new(match &expo {
+                Some(expo) => dispatcher.with_expo_push_client(expo.clone()),
+                None => dispatcher,
+            })
         };
         let live = dispatcher_on(pool.clone());
-        let pager = dispatcher_on(pool_of(&pool));
-        let store: Arc<dyn OnCallStore> = Arc::new(
-            PgOnCallStore::new(pool.clone(), "test-secret", None).with_paging_feed(feed.clone()),
-        );
+        let pager = dispatcher_on(pagers);
+        let store: Arc<dyn OnCallStore> =
+            Arc::new(PgOnCallStore::new(pool.clone(), SECRET, None).with_paging_feed(feed.clone()));
         let run_messages = RunMessageConfig::default();
+        let run_messages = RunMessageConfig {
+            dashboard_url,
+            ..run_messages
+        };
+        let run_messages = RunMessageConfig {
+            messaging: Some(Arc::new(chats.clone())),
+            ..run_messages
+        };
         let starter = Arc::new(RunStarter::new(
             pool.clone(),
+            Arc::clone(&service),
             Arc::clone(&cache) as Arc<dyn CacheBackend>,
             Arc::clone(&store),
             Arc::clone(&pager) as Arc<dyn NotificationDispatcher>,
@@ -532,13 +785,17 @@ impl OnCallWorld {
             pager,
             live,
             starter,
+            measured,
             run_feed,
+            chats,
             run_messages,
+            schedule_changes,
+            schedule_change_teller: OnceLock::new(),
         };
         for (person, ..) in PEOPLE {
             world.notify(person, 0).await?;
         }
-        Ok(Some(world))
+        Ok(world)
     }
 
     /// Has `person` emailed `after_minutes` after a page of theirs, about every kind of record.
@@ -724,6 +981,117 @@ impl OnCallWorld {
         Ok(())
     }
 
+    /// The state the server's requests run on. Whoever is a member is an owner of the project.
+    pub(crate) fn state(&self) -> Arc<IncidentsDomainState> {
+        let members = Arc::new(InMemoryAuthResolver::new(SECRET));
+        members.add_project(ProjectAuthState {
+            project_id: PROJECT.to_string(),
+            is_blocked: false,
+            current_plan: None,
+            is_subscription_unpaid: false,
+            requires_sso: false,
+        });
+        for (person, ..) in PEOPLE.into_iter().filter(|(person, ..)| *person != EVE) {
+            members.set_user_global_permissions(
+                person.to_string(),
+                UserGlobalAccessPermission {
+                    project_ids: vec![PROJECT.to_string()],
+                    global_permissions: vec!["CurrentUser".to_string(), "User".to_string()],
+                },
+            );
+            members.set_user_tenant_permissions(
+                person.to_string(),
+                PROJECT.to_string(),
+                UserTenantAccessPermission {
+                    permissions: vec![UserPermission::allow("ProjectOwner")],
+                    is_sso_sign_in_awaited: false,
+                },
+                Vec::new(),
+            );
+        }
+        let state = IncidentsDomainState::new(
+            members,
+            Arc::new(PgIncidentsStore::new(self.pool.clone())),
+            Arc::clone(&self.store),
+            Arc::new(ReferenceAiDraftProvider),
+            Arc::new(ReferenceTranscriptProvider::default()),
+            Arc::clone(&self.live) as Arc<dyn NotificationDispatcher>,
+            SECRET,
+            Arc::new(SystemClock),
+            IncidentsSharedParts {
+                cache: Arc::clone(&self.cache) as Arc<dyn CacheBackend>,
+                ..IncidentsSharedParts::in_process()
+            },
+        );
+        state.set_record_service(Arc::clone(&self.service));
+        if let Some(teller) = self.schedule_change_teller.get() {
+            state.set_schedule_change_teller(Arc::clone(teller));
+        }
+        state
+    }
+
+    /// Has whoever changes who is on call tell the people of it at once, as the server does,
+    /// through what the jobs of `workers` tell them.
+    pub(crate) fn tell_schedule_changes(&self, workers: &ExecutorDeps) {
+        let teller = self.schedule_change_teller.get_or_init(|| {
+            Arc::new(ScheduleChangeTeller::new(
+                self.pool.clone(),
+                UserNotificationService::from_executor_deps(workers),
+                Semaphore::in_process(),
+                PolicyChannels::from_executor_deps(workers),
+            ))
+        });
+        self.schedule_changes.fill(Arc::clone(teller));
+    }
+
+    /// What the server answers `person`, signed in, who asks for `path`.
+    pub(crate) async fn request(
+        &self,
+        person: Uuid,
+        method: Method,
+        path: &str,
+    ) -> TestResult<Value> {
+        match self.send(person, method, path, None).await? {
+            (StatusCode::OK, answer) => Ok(answer),
+            (status, answer) => Err(format!("{path}: {status} {answer}").into()),
+        }
+    }
+
+    /// What the server answers `person`, signed in, who sends `body` to `path`, and its status.
+    pub(crate) async fn send(
+        &self,
+        person: Uuid,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> TestResult<(StatusCode, Value)> {
+        let token = InMemoryAuthResolver::new(SECRET).sign_user_jwt(&UserSessionClaims {
+            user_id: person.to_string(),
+            session_id: None,
+            is_master_admin: false,
+            exp: None,
+        })?;
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HEADER_PROJECT_ID, PROJECT.to_string())
+            .header("authorization", format!("Bearer {token}"));
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))?,
+            None => request.body(Body::empty())?,
+        };
+        let answer = ou_domain_incidents::build_router(self.state())
+            .oneshot(request)
+            .await?;
+        let status = answer.status();
+        let body = to_bytes(answer.into_body(), usize::MAX).await?;
+        let answer = serde_json::from_slice(&body)
+            .map_err(|_| format!("{path}: {status} {}", String::from_utf8_lossy(&body)))?;
+        Ok((status, answer))
+    }
+
     /// The engine the server's requests page, pass on and answer with.
     pub(crate) fn engine(&self) -> EscalationEngine {
         EscalationEngine::new(
@@ -731,6 +1099,7 @@ impl OnCallWorld {
             Arc::clone(&self.pager) as Arc<dyn NotificationDispatcher>,
             Arc::new(SystemClock),
         )
+        .with_cache(Arc::clone(&self.cache) as Arc<dyn CacheBackend>)
     }
 
     /// What the workers' jobs run on. Their emails are kept with those of the pages.
@@ -741,6 +1110,7 @@ impl OnCallWorld {
             Arc::clone(&self.cache) as Arc<dyn CacheBackend>,
         )
         .with_mail_service(mail_service(&self.service, &self.mail))
+        .with_workspace_messaging(Arc::new(self.chats.clone()))
     }
 
     /// What the emails to `person` ("ada") say, as HTML.
@@ -750,6 +1120,56 @@ impl OnCallWorld {
             .iter()
             .filter(|mail| mail.to.split('@').next() == Some(person));
         theirs.map(|mail| mail.html.clone()).collect()
+    }
+
+    /// Has each of `people` emailed at once when a policy pages them from now on, and when it no
+    /// longer does.
+    pub(crate) async fn hear_of_policies(&self, people: &[Uuid]) -> TestResult {
+        for person in people {
+            let settings = format!(
+                r#"INSERT INTO "UserNotificationEmailRollupSetting" ("version", "projectId", "userId", "isEnabled")
+                   VALUES (1, '{PROJECT}', '{person}', false);
+                   INSERT INTO "UserNotificationSetting" ("version", "projectId", "userId", "eventType", "alertByEmail")
+                   VALUES (1, '{PROJECT}', '{person}', 'When user is added to on-call policy', true),
+                          (1, '{PROJECT}', '{person}', 'When user is removed from on-call policy', true);"#
+            );
+            run_sql(&self.pool, settings).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs the jobs that wait to tell people which policies page them, and what those queue, as
+    /// the workers do: whom they emailed what.
+    pub(crate) async fn told_of_policies(&self) -> TestResult<Vec<(String, String)>> {
+        let mut registry = DomainExecutorRegistry::ported_only();
+        ou_domain_incidents::register_executors(&mut registry, &self.workers());
+        let before = self.mail.sent().len();
+        loop {
+            let waiting: Vec<Value> = sqlx::query_scalar(
+                r#"DELETE FROM "ou_jobs" WHERE "payload"->>'jobName' LIKE 'OnCallDutyPolicy:Tell%'
+                   RETURNING "payload""#,
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            if waiting.is_empty() {
+                break;
+            }
+            for payload in waiting {
+                let job = registry
+                    .extra_jobs()
+                    .iter()
+                    .copied()
+                    .find(|job| payload.get("jobName") == Some(&json!(job.name)))
+                    .ok_or("no such job")?;
+                assert!(registry.runs(job));
+                let context =
+                    WorkerJobContext::new(job.name, job.queue, payload, JobDeadline::none());
+                registry.resolve(job).execute(job, &context).await?;
+            }
+        }
+        let mut sent = self.mail.sent().split_off(before);
+        sent.sort();
+        Ok(sent)
     }
 
     /// An on-call rule of the project: it pages `policies` about `kind`'s records of `severity`.
@@ -864,6 +1284,76 @@ impl OnCallWorld {
         .await
     }
 
+    /// Opens an episode of `records`, incidents or alerts, that names `policies`.
+    pub(crate) async fn open_episode_of(
+        &self,
+        member: Kind,
+        records: &[Uuid],
+        policies: &[Uuid],
+    ) -> TestResult<Uuid> {
+        let (table, record_column) = member.membership();
+        let kind = member.episode();
+        let episode = self.open(kind, Severity::Critical, policies).await?;
+        let (_, episode_column, _) = kind.state_timeline();
+        for record in records {
+            let row = json!({
+                "projectId": PROJECT,
+                episode_column: episode,
+                record_column: record,
+            });
+            self.create_row(table, row).await?;
+        }
+        Ok(episode)
+    }
+
+    /// The state the record is in.
+    pub(crate) async fn state_of(&self, kind: Kind, record: Uuid) -> TestResult<Option<Uuid>> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"SELECT "{}" FROM "{}" WHERE "_id" = $1"#,
+            kind.state_column(),
+            kind.table()
+        )))
+        .bind(record)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Whom each move of the record to `state` is credited to.
+    pub(crate) async fn moved_by(
+        &self,
+        kind: Kind,
+        record: Uuid,
+        state: State,
+    ) -> TestResult<Vec<Option<Uuid>>> {
+        let (table, record_column, state_column) = kind.state_timeline();
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"SELECT "createdByUserId" FROM "{table}"
+               WHERE "{record_column}" = $1 AND "{state_column}" = $2 AND "deletedAt" IS NULL"#
+        )))
+        .bind(record)
+        .bind(kind.state(state))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The first notification that went to `person` about the record.
+    pub(crate) async fn notification_of(
+        &self,
+        kind: Kind,
+        record: Uuid,
+        person: Uuid,
+    ) -> TestResult<Uuid> {
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"SELECT "_id" FROM "UserOnCallLogTimeline"
+               WHERE "{}" = $1 AND "userId" = $2 ORDER BY "createdAt" LIMIT 1"#,
+            kind.triggered_by()
+        )))
+        .bind(record)
+        .bind(person)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Moves the record to `state`, as a request with `props` does.
     pub(crate) async fn move_to(
         &self,
@@ -973,6 +1463,35 @@ impl OnCallWorld {
                 })
             })
             .collect()
+    }
+
+    /// The pages of the people the record's runs paged, by name.
+    pub(crate) async fn pages(&self, kind: Kind, record: Uuid) -> TestResult<Vec<Page>> {
+        let rows: Vec<(String, String, String, Option<String>)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                r#"SELECT split_part(person."name", ' ', 1), page."status",
+                          COALESCE(page."statusMessage", ''),
+                          COALESCE(split_part(answered."name", ' ', 1),
+                              CASE WHEN page."acknowledgedAt" IS NOT NULL THEN '?' END)
+                   FROM "UserOnCallLog" page
+                   JOIN "User" person ON person."_id" = page."userId"
+                   LEFT JOIN "User" answered ON answered."_id" = page."acknowledgedByUserId"
+                   WHERE page."{}" = $1 AND page."deletedAt" IS NULL
+                   ORDER BY person."name", page."createdAt""#,
+                kind.triggered_by()
+            )))
+            .bind(record)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(person, status, message, answered_by)| Page {
+                person,
+                status,
+                message,
+                answered_by,
+            })
+            .collect())
     }
 
     /// Every notification that was sent about the record, the first sent first.
@@ -1116,6 +1635,15 @@ impl OnCallWorld {
         if at > Utc::now() + Duration::minutes(1) {
             self.levels_paged().await?;
         }
+        self.run_job_whatever_is_under_way(at, has_passed).await
+    }
+
+    /// The same, also while a level is under way whose job could not finish it.
+    pub(crate) async fn run_job_whatever_is_under_way(
+        &self,
+        at: DateTime<Utc>,
+        has_passed: &(dyn Fn() -> bool + Send + Sync),
+    ) -> TestResult {
         execute_pending_runs(
             ExecutePendingDeps {
                 pool: &self.pool,

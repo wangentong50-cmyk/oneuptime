@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ou_config::EnvSource;
-use ou_http_kit::{node_tls_config, CertificateCheck};
+use ou_http_kit::{node_tls_config, through_the_outbound_proxy, CertificateCheck};
 use reqwest::{redirect, Client, RequestBuilder};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -176,10 +176,9 @@ impl ProviderAnswer {
 /// The client the providers' APIs are asked with: through the outbound proxy, trusting this
 /// process's roots, as every other request of the server is, and never redirected.
 fn client() -> Result<Client, String> {
-    let tls = node_tls_config(CertificateCheck::Required)
+    let tls = node_tls_config(CertificateCheck::of_process())
         .map_err(|err| format!("The DNS provider's HTTP client could not be set up: {err}"))?;
-    Client::builder()
-        .use_preconfigured_tls(tls)
+    through_the_outbound_proxy(tls.onto(Client::builder()))
         .redirect(redirect::Policy::none())
         .timeout(REQUEST_TIMEOUT)
         .build()

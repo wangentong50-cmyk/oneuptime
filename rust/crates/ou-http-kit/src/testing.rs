@@ -14,10 +14,11 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 /// Why a test's setup failed.
 pub type TestError = Box<dyn std::error::Error + Send + Sync>;
@@ -68,6 +69,34 @@ impl TestCa {
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(vec![leaf.der().clone()], leaf_key)?)
+    }
+}
+
+/// An address of this machine whose port never answers, as that of a machine that is down: the
+/// queue of its listener is full, and Linux drops what more people send. It is another one than
+/// 127.0.0.1, so a server there can have the same port.
+#[derive(Debug)]
+pub struct SilentAddress {
+    address: SocketAddr,
+    _full: (TcpListener, TcpStream),
+}
+
+impl SilentAddress {
+    /// The one with this port.
+    pub async fn on(port: u16) -> std::io::Result<Self> {
+        let socket = TcpSocket::new_v4()?;
+        socket.bind(SocketAddr::from(([127, 0, 0, 2], port)))?;
+        let listener = socket.listen(0)?;
+        let address = listener.local_addr()?;
+        let queued = TcpStream::connect(address).await?;
+        Ok(Self {
+            address,
+            _full: (listener, queued),
+        })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 }
 
@@ -128,12 +157,35 @@ pub fn is_behind_a_proxy() -> bool {
 ///
 /// `no_proxy` is the child's `NO_PROXY`.
 pub async fn run_behind_a_proxy(test: &str, no_proxy: &str) -> Result<Vec<String>, TestError> {
+    let settings = [
+        ("HTTPS_PROXY", THE_PROXY),
+        ("HTTP_PROXY", THE_PROXY),
+        ("NO_PROXY", no_proxy),
+    ];
+    let (asked, _) = run_behind_a_proxy_set_as(test, &settings).await?;
+    Ok(asked)
+}
+
+/// Stands for the proxy's address in the settings of [`run_behind_a_proxy_set_as`].
+pub const THE_PROXY: &str = "the proxy";
+
+/// The same with `settings` as the child's, which name the proxy as [`THE_PROXY`]. What the child
+/// printed comes back too.
+pub async fn run_behind_a_proxy_set_as(
+    test: &str,
+    settings: &[(&'static str, &str)],
+) -> Result<(Vec<String>, String), TestError> {
     let proxy = TcpListener::bind("127.0.0.1:0").await?;
     // `localhost` is a name to look up that needs no DNS server.
-    let address = OsString::from(format!(
+    let address = format!(
         "http://us%40er:p%40ss%3Aword@localhost:{}",
         proxy.local_addr()?.port()
-    ));
+    );
+    let mut set: Vec<(&str, OsString)> = vec![(BEHIND_A_PROXY, "yes".into())];
+    for (name, value) in settings {
+        let is_the_proxy = *value == THE_PROXY;
+        set.push((name, if is_the_proxy { &address } else { *value }.into()));
+    }
     let asked = Arc::new(Mutex::new(Vec::new()));
     let heard = Arc::clone(&asked);
     let serving = tokio::spawn(async move {
@@ -141,27 +193,21 @@ pub async fn run_behind_a_proxy(test: &str, no_proxy: &str) -> Result<Vec<String
             let _ = answer_as_a_proxy(&mut connection, &heard).await;
         }
     });
-    let ran = run_again(
-        test,
-        &[
-            (BEHIND_A_PROXY, "yes".into()),
-            ("HTTPS_PROXY", address.clone()),
-            ("HTTP_PROXY", address),
-            ("NO_PROXY", no_proxy.into()),
-        ],
-        &[
-            "https_proxy",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "no_proxy",
-        ],
-    )
-    .await;
+    let unset = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
+    let ran = run_again(test, &set, &unset).await;
     serving.abort();
-    ran?;
+    let printed = ran?;
     let asked = std::mem::take(&mut *asked.lock());
-    Ok(asked)
+    Ok((asked, printed))
 }
 
 /// Reads the one request of a connection to the proxy, keeps what it asks for in `asked`, and

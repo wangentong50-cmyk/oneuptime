@@ -25,13 +25,14 @@ use crate::escalation::{EscalationEngine, RunPlace};
 use crate::paging_feed::RunFeedNews;
 use crate::pg::pg_err;
 use crate::policy_runs::execute_pending::{
-    read_record_lifecycle_state, PendingRecordKind, RecordLifecycleState,
+    announce_run_ended, read_record_lifecycle_state, PendingRecordKind, RecordLifecycleState,
 };
 use crate::policy_runs::run_message::{refresh_in_background, RunMessageConfig};
 use crate::policy_runs::runs::hand_started_run_to_escalation;
 use crate::policy_runs::stuck::StuckIn;
 use crate::state::{DomainError, ManualClock, NotificationDispatcher, OnCallStore};
 use chrono::{DateTime, Duration, Utc};
+use ou_cache::CacheBackend;
 use ou_db_pg::{DbError, InteractionProps, PgService};
 use ou_delivery_ledger::timing::{self, PageStartMoment};
 use ou_runtime::app_metrics::notification::PageStartKind;
@@ -346,6 +347,8 @@ pub struct ReviewAiHoldsDeps<'a> {
     pub pool: &'a PgPool,
     /// `PgService` used to create `IncidentStateTimeline` / `AlertStateTimeline` through hooks.
     pub service: &'a PgService,
+    /// Where a run's level is marked while it is paged.
+    pub cache: &'a dyn CacheBackend,
     /// On-call store for advancing escalation rules on hand-off, and telling the record's feed
     /// a held run started paging.
     pub oncall_store: Arc<dyn OnCallStore>,
@@ -553,12 +556,15 @@ async fn read_ai_hold_record_state(
             None => (None, None, None),
         };
 
+    // A second look at the incident, after an alert opened on its infrastructure, neither ends a
+    // page's hold nor lengthens it.
     let run_sql = format!(
         r#"SELECT "status", "completedAt", "updatedAt"
            FROM "AIRun"
            WHERE "deletedAt" IS NULL
              AND "projectId" = $1
              AND "runType" = 'Investigation'
+             AND "followUpForAlertId" IS NULL
              AND "{ai_run_fk}" = $2
            ORDER BY "createdAt" DESC
            LIMIT 1"#
@@ -869,6 +875,7 @@ async fn end_without_levels(deps: &ReviewAiHoldsDeps<'_>, run_id: Uuid) {
     .await;
     match ended {
         Ok(done) if done.rows_affected() > 0 => {
+            announce_run_ended(run_id).await;
             deps.oncall_store
                 .tell_run_feed(&run_id.to_string(), RunFeedNews::StatusWritten)
                 .await;
@@ -904,6 +911,7 @@ async fn page_first_level(
         hand_started_run_to_escalation(deps.pool, run_id, due_at, StuckIn::Started).await;
         return;
     };
+    ou_db_pg::announce_update("OnCallDutyPolicyExecutionLog", &[run_id], &["status"]).await;
     let engine = EscalationEngine::new(
         Arc::clone(&deps.oncall_store),
         Arc::clone(&deps.dispatcher),
@@ -914,9 +922,11 @@ async fn page_first_level(
         start: PageStartKind::PageStarted,
     };
     let run = run_id.to_string();
-    let paged =
-        timing::run_in_page_start(page_start, engine.start_first_level(&run, &taken_at, None))
-            .await;
+    let paged = timing::run_in_page_start(
+        page_start,
+        engine.start_first_level(&run, &taken_at, Some(deps.cache)),
+    )
+    .await;
     let Err(error) = paged else {
         return;
     };
@@ -1191,6 +1201,76 @@ mod tests {
         );
     }
 
+    /// The page waits for the first look at its incident, not for the second one that an alert on
+    /// the incident's infrastructure has OneUptime AI take.
+    #[tokio::test]
+    async fn a_second_look_neither_ends_a_hold_nor_lengthens_it(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+            return Ok(());
+        };
+        let (project, incident, settled_at): (Uuid, Uuid, DateTime<Utc>) = sqlx::query_as(
+            r#"WITH project AS (
+                   INSERT INTO "Project" (version, name, slug) VALUES (1, 'Shop', 'shop') RETURNING "_id"),
+               state AS (
+                   INSERT INTO "IncidentState" (version, "projectId", name, slug, color, "order")
+                   SELECT 1, "_id", 'Open', 'open', '#ef4444', 1 FROM project RETURNING "_id"),
+               severity AS (
+                   INSERT INTO "IncidentSeverity" (version, "projectId", name, slug, color, "order")
+                   SELECT 1, "_id", 'High', 'high', '#ef4444', 1 FROM project RETURNING "_id"),
+               incident AS (
+                   INSERT INTO "Incident" (version, "projectId", title, slug, "currentIncidentStateId", "incidentSeverityId")
+                   SELECT 1, project."_id", 'Checkout is down', 'incident', state."_id", severity."_id"
+                     FROM project, state, severity RETURNING "_id", "projectId")
+               INSERT INTO "AIRun" (version, "projectId", "runType", status, "triggeredByIncidentId",
+                      "createdAt", "completedAt")
+               SELECT 1, "projectId", 'Investigation', 'Completed', "_id",
+                      now() - interval '9 minutes', now() - interval '8 minutes'
+                 FROM incident RETURNING "projectId", "triggeredByIncidentId", "completedAt""#,
+        )
+        .fetch_one(&pool)
+        .await?;
+        let second_look: Uuid = sqlx::query_scalar(
+            r#"WITH state AS (
+                   INSERT INTO "AlertState" (version, "projectId", name, color, "order")
+                   VALUES (1, $1, 'Firing', '#ef4444', 1) RETURNING "_id"),
+               severity AS (
+                   INSERT INTO "AlertSeverity" (version, "projectId", name, slug, color, "order")
+                   VALUES (1, $1, 'High', 'high', '#ef4444', 1) RETURNING "_id"),
+               alert AS (
+                   INSERT INTO "Alert" (version, "projectId", title, "currentAlertStateId", "alertSeverityId")
+                   SELECT 1, $1, 'High CPU', state."_id", severity."_id" FROM state, severity
+                   RETURNING "_id")
+               INSERT INTO "AIRun" (version, "projectId", "runType", status, "triggeredByIncidentId",
+                      "followUpForAlertId")
+               SELECT 1, $1, 'Investigation', 'Queued', $2, "_id" FROM alert RETURNING "_id""#,
+        )
+        .bind(project)
+        .bind(incident)
+        .fetch_one(&pool)
+        .await?;
+        for status in ["Queued", "Running", "Completed", "Error"] {
+            sqlx::query(
+                r#"UPDATE "AIRun" SET status = $2, "completedAt" = now() WHERE "_id" = $1"#,
+            )
+            .bind(second_look)
+            .bind(status)
+            .execute(&pool)
+            .await?;
+            let kind = AiHeldRecordKind::Incident;
+            let state = read_ai_hold_record_state(&pool, project, kind, incident).await?;
+            assert_eq!(
+                (
+                    state.investigation_status.as_deref(),
+                    state.investigation_settled_at
+                ),
+                (Some("Completed"), Some(settled_at)),
+                "{status}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn live_pg_review_ai_holds_resolves_hands_off_and_updates_outcomes(
     ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1406,6 +1486,7 @@ mod tests {
             ReviewAiHoldsDeps {
                 pool: &pool,
                 service: &pg_service,
+                cache: &ou_cache::LocalCacheBackend::new(16),
                 oncall_store: Arc::clone(&oncall_store),
                 dispatcher: Arc::clone(&dispatcher),
                 run_message_config: &run_message_config,

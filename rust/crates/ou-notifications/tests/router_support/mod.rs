@@ -12,9 +12,12 @@ use chrono::Utc;
 use http_body_util::BodyExt;
 use ou_base_api::{InMemoryAuthResolver, ProjectAuthState, UserSessionClaims};
 use ou_cache::{CacheBackend, ValkeyCacheBackend};
-use ou_db_pg::{PgService, UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission};
+use ou_db_pg::{
+    DbError, PgService, UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission,
+};
 use ou_delivery_ledger::{DeliveryChannel, DeliveryConfig, DeliveryLedger, LedgerRead, HOUR_MS};
 use ou_http_kit::cluster_key::CLUSTER_KEY_HEADER;
+use ou_notifications::chat_members::{ChatMember, ChatRecordKind};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
 use ou_notifications::email_settings::{
@@ -23,6 +26,7 @@ use ou_notifications::email_settings::{
 };
 use ou_notifications::email_store::PgEmailStore;
 use ou_notifications::email_templates::EmailRenderSettings;
+use ou_notifications::on_call_answers::{AfterKey, KeyPress, OnCallKeypadAnswers};
 use ou_notifications::router::{notification_router, NotificationRouterState};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -418,6 +422,15 @@ impl FakeProvider {
     }
 }
 
+/// Waits for what a server does behind an answer: until `is_done`, at most 20 seconds. Whoever
+/// waits looks at what was done once more, to say what is missing.
+pub async fn until(is_done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !is_done() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 /// Serves `app` on `127.0.0.1:0` and returns its base URL.
 pub async fn serve(app: Router) -> Result<String, std::io::Error> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -436,6 +449,34 @@ pub struct Posted {
     pub email: EmailMessage,
 }
 
+/// The mail service of a server at `base_url` that sends through SendGrid, `transports` being
+/// how it reaches that and the mail servers of its projects.
+pub fn mail_service_through(
+    transports: Arc<dyn MailTransports>,
+    service: &Arc<PgService>,
+    base_url: &str,
+) -> Arc<MailService> {
+    let settings = ServerEmailSettings {
+        email_server_type: Some(EmailServerType::Sendgrid.as_str().to_owned()),
+        sendgrid_api_key: Some("SG.key".to_owned()),
+        sendgrid_from_email: Some("noreply@oneuptime.example.com".to_owned()),
+        sendgrid_from_name: Some("OneUptime".to_owned()),
+        ..ServerEmailSettings::default()
+    };
+    Arc::new(MailService::new(
+        Arc::new(PgEmailStore::new(Arc::clone(service))),
+        transports,
+        ServerEmailEnvironmentReading {
+            is_set: true,
+            server_type: Some(EmailServerType::Sendgrid),
+            settings: Some(settings),
+            ..ServerEmailEnvironmentReading::default()
+        },
+        EmailRenderSettings::default(),
+        base_url.to_owned(),
+    ))
+}
+
 /// Every mail server there is. It takes each email, or refuses each while it has a refusal.
 #[derive(Debug, Clone, Default)]
 pub struct PostOffice {
@@ -450,25 +491,7 @@ impl PostOffice {
         service: &Arc<PgService>,
         base_url: &str,
     ) -> Arc<MailService> {
-        let settings = ServerEmailSettings {
-            email_server_type: Some(EmailServerType::Sendgrid.as_str().to_owned()),
-            sendgrid_api_key: Some("SG.key".to_owned()),
-            sendgrid_from_email: Some("noreply@oneuptime.example.com".to_owned()),
-            sendgrid_from_name: Some("OneUptime".to_owned()),
-            ..ServerEmailSettings::default()
-        };
-        Arc::new(MailService::new(
-            Arc::new(PgEmailStore::new(Arc::clone(service))),
-            Arc::clone(self) as _,
-            ServerEmailEnvironmentReading {
-                is_set: true,
-                server_type: Some(EmailServerType::Sendgrid),
-                settings: Some(settings),
-                ..ServerEmailEnvironmentReading::default()
-            },
-            EmailRenderSettings::default(),
-            base_url.to_owned(),
-        ))
+        mail_service_through(Arc::clone(self) as _, service, base_url)
     }
 
     /// The emails that left since this was last asked.
@@ -645,4 +668,48 @@ pub fn failed_projects(read: &LedgerRead, channel: DeliveryChannel, config: Deli
         .iter()
         .find(|projects| projects.channel == channel && projects.config == config)
         .map_or(0, |projects| projects.last_day)
+}
+
+/// Stands in for the incidents domain, which answers a key pressed on an on-call page's call:
+/// says that it acknowledged the page when `acknowledges` does, and passes every page on.
+#[derive(Debug, Default)]
+pub struct RecordedAnswers {
+    /// Whether a page is acknowledged when a key asks for it.
+    pub acknowledges: bool,
+    /// What it was asked, in order, and for which notification.
+    pub asked: Mutex<Vec<(&'static str, Uuid)>>,
+    /// Who pressed Acknowledge on a record that was acknowledged already, and on which.
+    pub late: Mutex<Vec<(Uuid, ChatRecordKind, Uuid)>>,
+}
+
+#[async_trait]
+impl OnCallKeypadAnswers for RecordedAnswers {
+    async fn acknowledge(&self, timeline_id: Uuid, _: &[&str], _: &str) -> Result<bool, DbError> {
+        self.asked.lock().push(("acknowledge", timeline_id));
+        Ok(self.acknowledges)
+    }
+
+    async fn acknowledge_pressed_late(
+        &self,
+        member: &ChatMember,
+        kind: ChatRecordKind,
+        record_id: Uuid,
+    ) -> Result<usize, DbError> {
+        self.late.lock().push((member.user_id, kind, record_id));
+        Ok(0)
+    }
+
+    async fn pass_on(&self, timeline_id: Uuid) -> Result<bool, DbError> {
+        self.asked.lock().push(("pass on", timeline_id));
+        Ok(true)
+    }
+
+    async fn resolve(&self, timeline_id: Uuid) -> Result<Option<String>, DbError> {
+        self.asked.lock().push(("resolve", timeline_id));
+        Ok(None)
+    }
+
+    async fn press(&self, _: KeyPress<'_>) -> Result<Option<AfterKey>, DbError> {
+        Ok(None)
+    }
 }

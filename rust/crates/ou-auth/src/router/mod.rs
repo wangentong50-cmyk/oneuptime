@@ -46,8 +46,9 @@ use crate::account_links::{
 };
 use crate::account_mail::{
     mask_email_address, AccountMail, AccountMailKind, AccountMailer, AccountSecurityEvent,
-    AccountSecurityMail, EmailAddressChanger, ExtendedAccountMail, ExtendedAccountMailKind,
-    SsoSignInProjectLink, StatusPageEmailDelivery, UndeliveredAccountMailer, PRODUCT_NAME,
+    AccountSecurityMail, BackupCodeUse, EmailAddressChanger, ExtendedAccountMail,
+    ExtendedAccountMailKind, SsoSignInProjectLink, StatusPageEmailDelivery,
+    UndeliveredAccountMailer, PRODUCT_NAME,
 };
 use crate::after_answer::AfterAnswer;
 use crate::attempt_limits::{count_attempt, AttemptLimits};
@@ -62,7 +63,7 @@ use crate::crypto_tokens::{
     build_status_page_session_cookies, build_status_page_session_removal,
     build_status_page_sign_out_removal, build_user_session_cookies, cookie_names,
     generate_backup_codes, generate_opaque_token, generate_totp_secret, hash_backup_code,
-    parse_cookie_header, totp_otp_url, verify_totp_code, BuiltCookie, CredentialGuard,
+    parse_cookie_header, totp_otp_url, BuiltCookie, CredentialGuard,
     DashboardPrivateUserSessionClaims, DecodeOptions, FormPrivateUserSessionClaims, JsonWebToken,
     JsonWebTokenPurpose, MasterAdminTwoFactorRequirement, PasswordHash, ResellerClaims,
     SessionSignOutClaims, SsoSignInClaims, StatusPageSessionClaims, StatusPageSignOutClaims,
@@ -92,7 +93,7 @@ use crate::oidc::{
 use crate::passkeys::{
     assert_passkey_origin, build_passkey_login_cookie, challenge_keys,
     generate_passkey_authentication_options, generate_registration_options,
-    generate_security_key_authentication_options, is_valid_b64url_32,
+    generate_security_key_authentication_options, is_valid_b64url_32, read_passkey_login_cookie,
     verify_authentication_assertion, verify_registration_response, AuthenticationAssertionPayload,
     ChallengeStore, MobilePasskeyEnrolment, MobilePasskeyExchangeRequest, MobilePasskeyLogin,
     MobilePasskeyRequest, RegistrationResponsePayload, RelyingPartyConfig,
@@ -1031,6 +1032,7 @@ mod tests {
             name: "Ada".to_string(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: String::new(),
             password_salt: None,

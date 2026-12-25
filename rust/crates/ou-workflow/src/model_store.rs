@@ -9,13 +9,16 @@
 //! adds no part to one. It never changes the project's sign-in settings, nor, by default,
 //! who has access to the project or its secrets ([`RunPrincipal::write_refusal`]).
 //!
-//! Not as Node: the records a step changes or deletes are found first, then changed or
-//! deleted by their ids, rather than in one statement narrowed by what the caller reaches.
+//! Not as Node: an update of several records writes each on its own, so that a table's hooks are
+//! run for one record at a time.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ou_base_api::{read_record_files, record_not_found, MarkdownFiles, PgMarkdownFilesResolver};
+use ou_db_pg::rbac::answer_of_create;
+use ou_db_pg::table_permission::refused_column;
 use ou_db_pg::{
     find_column, find_table, CreateBy, DatabaseRequestType, DbError, DeleteBy, InteractionProps,
     PgRow, PgService, UpdateBy,
@@ -25,9 +28,11 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::components::{BaseModelStore, CalledAnyOf, CustomFieldMergeUpdate, StoredWorkflowFile};
+use crate::components::{BaseModelStore, CalledAnyOf, CustomFieldMergeUpdate};
 use crate::principal::{RunAsGrant, RunPrincipal, StepWrite};
 use crate::private_records::{is_about_private_record, private_record_columns};
+use crate::record_attachments::{read_record_attachments, RecordAttachments};
+use crate::step_log::StepLog;
 use crate::types::{IncidentSeveritySummary, WorkflowError};
 
 /// The most rows one read takes (`LIMIT_MAX`).
@@ -58,7 +63,7 @@ impl PgBaseModelStore {
 
     /// The run's caller, and what it acts with.
     fn caller(principal: &RunPrincipal) -> Result<(RunAsGrant, InteractionProps), WorkflowError> {
-        let grant = principal.grant().map_err(WorkflowError::NotAuthorized)?;
+        let grant = principal.grant().map_err(WorkflowError::StepRefused)?;
         let props = principal.props(&grant);
         Ok((grant, props))
     }
@@ -72,7 +77,7 @@ impl PgBaseModelStore {
         data: &Map<String, Value>,
     ) -> Result<(), WorkflowError> {
         match crate::principal::runner_work_refusal(table.table_name, write, grant, data) {
-            Some(refusal) => Err(WorkflowError::NotAuthorized(refusal)),
+            Some(refusal) => Err(WorkflowError::StepRefused(refusal)),
             None => Ok(()),
         }
     }
@@ -84,7 +89,7 @@ impl PgBaseModelStore {
         grant: &RunAsGrant,
     ) -> Result<(), WorkflowError> {
         match RunPrincipal::write_refusal(table.table_name, write, grant) {
-            Some(refusal) => Err(WorkflowError::NotAuthorized(refusal)),
+            Some(refusal) => Err(WorkflowError::StepRefused(refusal)),
             None => Ok(()),
         }
     }
@@ -126,6 +131,19 @@ impl PgBaseModelStore {
             .await
             .map_err(stored)?;
         Ok(found.into_iter().collect())
+    }
+
+    /// Refuses the row `id` of `table` the run's caller does not reach, as one that is not there.
+    async fn hold_to_reachable(
+        &self,
+        table: &PgTableDescriptor,
+        id: Uuid,
+    ) -> Result<(), WorkflowError> {
+        let unreachable = self.unreachable(table, &[id]).await?;
+        match unreachable.is_empty() {
+            true => Ok(()),
+            false => Err(stored_db(record_not_found(table))),
+        }
     }
 
     /// Up to `limit` rows of `table` matching `query` that the run's caller reads and
@@ -225,25 +243,6 @@ impl PgBaseModelStore {
             .map_err(stored)
     }
 
-    /// The ids of up to `limit` rows a write matching `query` would change.
-    async fn reachable_ids(
-        &self,
-        table: &'static PgTableDescriptor,
-        props: &InteractionProps,
-        query: &Map<String, Value>,
-        limit: usize,
-    ) -> Result<Vec<Value>, WorkflowError> {
-        let mut select = Map::new();
-        select.insert("_id".to_string(), Value::Bool(true));
-        let rows = self
-            .reachable_rows(table, props, query, &select, limit)
-            .await?;
-        Ok(rows
-            .iter()
-            .filter_map(|row| row.get("_id").cloned())
-            .collect())
-    }
-
     /// Every column of `table` the run's caller reads.
     fn readable_columns(
         &self,
@@ -288,7 +287,7 @@ impl PgBaseModelStore {
                 .map_err(stored)?;
             if is_private {
                 let noun = table_of(column.record_table)?.singular_name.to_lowercase();
-                return Err(WorkflowError::PrivateRecordRefused(format!(
+                return Err(WorkflowError::NotAuthorized(format!(
                     "You do not have permission to create {}. The {noun} it belongs to is private, so it is changed only with the permissions of the teams that own that {noun} and of the people named as its owners, and none of them lets you do this. Ask a Project Admin to give one of the teams that own it this permission, or to add you as an owner.",
                     table.singular_name
                 )));
@@ -297,23 +296,23 @@ impl PgBaseModelStore {
         Ok(())
     }
 
-    /// Up to `limit` of the records matching `query` that `update` merges into, each with what it
-    /// holds: read as the run's caller and without the table's find hooks, as the write itself is
-    /// checked, so the same query picks the same records (`readRecords`).
+    /// The records matching `query` that `update` merges into, up to `limit` after the first
+    /// `skip`, each with what it holds: those the run's caller may change, as the write itself
+    /// picks them. (Node's `readRecords` picks among those the caller may read.)
     async fn records_to_merge_into(
         &self,
         update: &MergedUpdate<'_>,
         query: &Map<String, Value>,
-        limit: usize,
+        (skip, limit): (usize, usize),
     ) -> Result<Vec<PgRow>, WorkflowError> {
-        let props = InteractionProps {
-            ignore_hooks: true,
-            ..update.props.clone()
-        };
-        let select = ["_id", "version", "customFields"]
-            .map(|column| (column.to_string(), Value::Bool(true)));
-        self.reachable_rows(update.table, &props, query, &Map::from_iter(select), limit)
+        let mut write = UpdateBy::new(query.clone(), update.data.clone(), update.props.clone());
+        (write.skip, write.limit) = window(skip, limit);
+        let select =
+            ["version", "customFields"].map(|column| (column.to_string(), Value::Bool(true)));
+        self.service
+            .find_updatable(update.table, &write, &Map::from_iter(select))
             .await
+            .map_err(stored_db)
     }
 
     /// Writes `update` to `record`, its custom fields merged into those the record held when it
@@ -344,7 +343,7 @@ impl PgBaseModelStore {
         &self,
         update: &MergedUpdate<'_>,
         record: PgRow,
-        logs: &mut Vec<String>,
+        logs: &mut StepLog,
     ) -> Result<u64, WorkflowError> {
         let mut current = record;
         for _ in 0..MAX_GUARDED_MERGE_WRITES {
@@ -353,7 +352,7 @@ impl PgBaseModelStore {
                 return Ok(written);
             }
             let latest = self
-                .records_to_merge_into(update, &update.query_for(&current, false), 1)
+                .records_to_merge_into(update, &update.query_for(&current, false), (0, 1))
                 .await?
                 .into_iter()
                 .next();
@@ -420,7 +419,7 @@ impl BaseModelStore for PgBaseModelStore {
             .service
             .create_with(table, create_by)
             .await
-            .map_err(stored)?;
+            .map_err(stored_db)?;
         if table_name == "Incident" {
             if let (Some(tpl_id), Some(inc_id)) = (
                 template_id_to_stamp,
@@ -444,13 +443,13 @@ impl BaseModelStore for PgBaseModelStore {
                 );
             }
         }
-        Ok(Value::Object(created.record))
+        Ok(Value::Object(answer_of_create(table, created.record)))
     }
 
     async fn update_many_merging_custom_fields(
         &self,
         req: CustomFieldMergeUpdate<'_>,
-        logs: &mut Vec<String>,
+        logs: &mut StepLog,
     ) -> Result<usize, WorkflowError> {
         let table = table_of(req.table_name)?;
         let (grant, props) = Self::caller(req.principal)?;
@@ -464,11 +463,11 @@ impl BaseModelStore for PgBaseModelStore {
             custom_fields: req.written_custom_fields,
         };
         let records = self
-            .records_to_merge_into(&update, req.query, req.skip.saturating_add(req.limit))
+            .records_to_merge_into(&update, req.query, (req.skip, req.limit))
             .await?;
         // Each holds custom fields of its own, so each is written on its own.
         let mut written = 0;
-        for record in records.into_iter().skip(req.skip) {
+        for record in records {
             written += self.merge_into(&update, record, logs).await?;
         }
         Ok(usize::try_from(written).unwrap_or(usize::MAX))
@@ -529,63 +528,33 @@ impl BaseModelStore for PgBaseModelStore {
         Ok(ordered)
     }
 
-    async fn load_file_by_id(
+    async fn markdown_files(
         &self,
-        project_id: &str,
-        file_id: &str,
-    ) -> Result<Option<StoredWorkflowFile>, WorkflowError> {
-        let Ok(project_uuid) = Uuid::parse_str(project_id.trim()) else {
-            return Ok(None);
-        };
-        let Ok(uuid) = Uuid::parse_str(file_id.trim()) else {
-            return Ok(None);
-        };
-        let row: Option<(String, Option<String>, Option<String>, Option<Vec<u8>>)> =
-            sqlx::query_as(
-                "SELECT \"_id\"::text, \"name\", \"fileType\", \"file\" FROM \"File\" \
-                 WHERE \"_id\" = $1 AND \"projectId\" = $2 AND \"deletedAt\" IS NULL LIMIT 1",
-            )
-            .bind(uuid)
-            .bind(project_uuid)
-            .fetch_optional(&self.pool)
+        table: &'static PgTableDescriptor,
+        principal: &RunPrincipal,
+        record_id: Uuid,
+    ) -> Result<MarkdownFiles, WorkflowError> {
+        let (_, props) = Self::caller(principal)?;
+        let files = PgMarkdownFilesResolver::new(self.pool.clone());
+        let found = read_record_files(&self.service, &files, table, record_id, &props)
             .await
-            .map_err(stored)?;
-        Ok(row.map(|(id, name, file_type, bytes)| StoredWorkflowFile {
-            id,
-            name: name.unwrap_or_else(|| "file".to_string()),
-            mime_type: file_type.unwrap_or_else(|| "application/octet-stream".to_string()),
-            bytes: bytes.unwrap_or_default(),
-        }))
+            .map_err(stored_db)?;
+        self.hold_to_reachable(table, record_id).await?;
+        Ok(found)
     }
 
-    async fn load_file_by_access_token(
+    async fn attachments(
         &self,
-        project_id: &str,
-        access_token: &str,
-    ) -> Result<Option<StoredWorkflowFile>, WorkflowError> {
-        let Ok(project_uuid) = Uuid::parse_str(project_id.trim()) else {
-            return Ok(None);
-        };
-        let token = access_token.trim();
-        if token.is_empty() {
-            return Ok(None);
-        }
-        let row: Option<(String, Option<String>, Option<String>, Option<Vec<u8>>)> =
-            sqlx::query_as(
-                "SELECT \"_id\"::text, \"name\", \"fileType\", \"file\" FROM \"File\" \
-                 WHERE \"accessToken\" = $1 AND \"projectId\" = $2 AND \"deletedAt\" IS NULL LIMIT 1",
-            )
-            .bind(token)
-            .bind(project_uuid)
-            .fetch_optional(&self.pool)
+        table: &'static PgTableDescriptor,
+        principal: &RunPrincipal,
+        record_id: Uuid,
+    ) -> Result<RecordAttachments, WorkflowError> {
+        let (_, props) = Self::caller(principal)?;
+        let found = read_record_attachments(&self.service, &self.pool, table, record_id, &props)
             .await
-            .map_err(stored)?;
-        Ok(row.map(|(id, name, file_type, bytes)| StoredWorkflowFile {
-            id,
-            name: name.unwrap_or_else(|| "file".to_string()),
-            mime_type: file_type.unwrap_or_else(|| "application/octet-stream".to_string()),
-            bytes: bytes.unwrap_or_default(),
-        }))
+            .map_err(stored_db)?;
+        self.hold_to_reachable(table, record_id).await?;
+        Ok(found)
     }
 
     async fn find_many(
@@ -656,24 +625,45 @@ impl BaseModelStore for PgBaseModelStore {
         principal: &RunPrincipal,
         query: &Map<String, Value>,
         data: &Map<String, Value>,
+        skip: usize,
         limit: usize,
     ) -> Result<usize, WorkflowError> {
         let table = table_of(table_name)?;
         let (grant, props) = Self::caller(principal)?;
         Self::hold_write(table, StepWrite::Update, &grant)?;
         Self::hold_runner_work(table, StepWrite::Update, &grant, data)?;
-        let ids = self.reachable_ids(table, &props, query, limit).await?;
-        if ids.is_empty() {
-            return Ok(0);
+        let mut update = UpdateBy::new(query.clone(), data.clone(), props);
+        (update.skip, update.limit) = window(skip, limit);
+        let found = match update.limit {
+            1 => Vec::new(),
+            _ => self
+                .service
+                .find_updatable(table, &update, &Map::new())
+                .await
+                .map_err(stored_db)?,
+        };
+        let updates = match found.len() {
+            // The update finds the one record itself, and checks Data also while none matches.
+            0 | 1 => vec![update],
+            _ => found
+                .into_iter()
+                .filter_map(|mut row| row.remove("_id"))
+                .map(|id| {
+                    let mut alone = update.clone();
+                    alone.query = Map::from_iter([("_id".to_string(), id)]);
+                    (alone.skip, alone.limit) = window(0, 1);
+                    alone
+                })
+                .collect(),
+        };
+        let mut written = 0;
+        for update in updates {
+            written += self
+                .service
+                .update_by(table, update)
+                .await
+                .map_err(stored_db)?;
         }
-        let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        let mut update = UpdateBy::new(by_ids(ids), data.clone(), props);
-        update.limit = count;
-        let written = self
-            .service
-            .update_by(table, update)
-            .await
-            .map_err(stored_db)?;
         Ok(usize::try_from(written).unwrap_or(usize::MAX))
     }
 
@@ -682,24 +672,34 @@ impl BaseModelStore for PgBaseModelStore {
         table_name: &str,
         principal: &RunPrincipal,
         query: &Map<String, Value>,
+        skip: usize,
         limit: usize,
     ) -> Result<usize, WorkflowError> {
         let table = table_of(table_name)?;
         let (grant, props) = Self::caller(principal)?;
         Self::hold_write(table, StepWrite::Delete, &grant)?;
-        let ids = self.reachable_ids(table, &props, query, limit).await?;
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let count = u32::try_from(ids.len()).unwrap_or(u32::MAX);
-        let mut delete = DeleteBy::new(by_ids(ids), props);
-        delete.limit = count;
+        let mut delete = DeleteBy::new(query.clone(), props);
+        (delete.skip, delete.limit) = window(skip, limit);
         let deleted = self
             .service
             .delete_by(table, delete)
             .await
-            .map_err(stored)?;
+            .map_err(stored_db)?;
         Ok(usize::try_from(deleted).unwrap_or(usize::MAX))
+    }
+
+    async fn count_kept_on_delete(
+        &self,
+        table_name: &str,
+        principal: &RunPrincipal,
+        query: &Map<String, Value>,
+    ) -> Result<u64, WorkflowError> {
+        let table = table_of(table_name)?;
+        let (_, props) = Self::caller(principal)?;
+        self.service
+            .count_rows_kept_on_delete(table, query.clone(), &props)
+            .await
+            .map_err(stored_db)
     }
 
     async fn list_project_incident_severities(
@@ -802,10 +802,22 @@ fn stored(error: impl std::fmt::Display) -> WorkflowError {
     WorkflowError::BadData(error.to_string())
 }
 
-/// Maps `DbError` preserving `NotAuthorized` for RBAC refusals on columns and nested relations.
-fn stored_db(error: ou_db_pg::DbError) -> WorkflowError {
+/// What the database refused or failed at, by who or what refused it: the log of the run says what
+/// its step was held to (`LogComponentError.ts`).
+fn stored_db(error: DbError) -> WorkflowError {
+    if let Some(column) = refused_column(&error) {
+        return WorkflowError::ColumnRefused {
+            column: column.to_string(),
+            message: error.to_string(),
+        };
+    }
     match error {
-        ou_db_pg::DbError::NotAuthorized(msg) => WorkflowError::NotAuthorized(msg),
+        DbError::NotAuthorized(refusal) | DbError::NotAuthenticated(refusal) => {
+            WorkflowError::NotAuthorized(refusal)
+        }
+        DbError::PaymentRequired(refusal) => WorkflowError::PaymentRequired(refusal),
+        // The product is switched off on this server, or the project is blocked.
+        DbError::Forbidden(refusal) => WorkflowError::StepRefused(refusal),
         other => WorkflowError::BadData(other.to_string()),
     }
 }
@@ -847,6 +859,14 @@ fn table_of(name: &str) -> Result<&'static PgTableDescriptor, WorkflowError> {
     find_table(name).ok_or(WorkflowError::BadData(format!(
         "{name} is not a table OneUptime has."
     )))
+}
+
+/// Skip and limit as the service takes them.
+fn window(skip: usize, limit: usize) -> (u64, u32) {
+    (
+        u64::try_from(skip).unwrap_or(u64::MAX),
+        u32::try_from(limit).unwrap_or(u32::MAX),
+    )
 }
 
 /// The rows with these ids.

@@ -7,16 +7,21 @@ mod mqtt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ou_config::{should_block_private_addresses, ConfigWarning, EnvSource};
 use ou_http_kit::{SsrfPolicy, WebhookAllowlist};
+use ou_markdown::fit::{fit_texts_to_budget, utf16_len, TRUNCATED_TEXT_NOTE};
 use ou_runtime::job_places::WaitsOutside;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
-use crate::messaging_push::send_signed_webhook;
+use crate::another_try::AnotherTry;
+use crate::messaging_push::{
+    send_to_custom_channel, CheckedWebhookDelivery, MessagingError, OWN_SERVICE_RETRY_DELAYS,
+};
+use crate::no_answer::WhyNoAnswer;
 
 /// Canonical Custom Notification Channel JSON payload contract version (`v1`).
 pub const CUSTOM_CHANNEL_PAYLOAD_VERSION: u32 = 1;
@@ -58,8 +63,6 @@ pub const MQTT_TOPIC_TEMPLATE_TOKENS: &[&str] = &[
     "channel.id",
 ];
 
-const DEFAULT_RETRY_DELAYS: [Duration; 2] =
-    [Duration::from_millis(100), Duration::from_millis(250)];
 const HEALTH_REPEAT_WINDOW_SECS: i64 = 60 * 60;
 
 /// Whether an `ALLOW_PRIVATE_NETWORK_WEBHOOKS` value opens private addresses: only `true`,
@@ -166,23 +169,24 @@ impl CustomChannelPerson {
     }
 }
 
-/// Record summary embedded in v1 custom channel page payloads.
+/// Record summary embedded in v1 custom channel page payloads. What a record does not have is an
+/// empty text there: the docs promise services a text in each of its fields.
 #[derive(Debug, Clone)]
 pub struct CustomChannelRecord {
     /// Record UUID.
     pub id: String,
-    /// Human-readable record number (`"INC-42"`, `"42"`, etc.).
-    pub number: Option<String>,
+    /// Human-readable record number (`"INC-42"`, or `"#42"` where the project has no prefix).
+    pub number: String,
     /// Record title.
     pub title: String,
     /// Record description.
     pub description: String,
-    /// Severity name (if applicable).
-    pub severity: Option<String>,
-    /// Current state name (if applicable).
-    pub state: Option<String>,
+    /// Severity name.
+    pub severity: String,
+    /// Current state name.
+    pub state: String,
     /// Dashboard link to the record.
-    pub url: Option<String>,
+    pub url: String,
 }
 
 /// Signed per-recipient page action links (`acknowledge`, `escalate`, `resolve`).
@@ -267,62 +271,36 @@ pub struct CustomChannelNotificationInput {
     pub url: Option<String>,
 }
 
-/// Fits a list of strings to a combined UTF-16/char character budget, trimming
-/// the longest string first so titles remain intact (matches Node `fitTextsToBudget`).
-fn fit_texts_to_budget(mut texts: Vec<String>, max_total: usize) -> Vec<String> {
-    const ELLIPSIS: &str = "...";
-    loop {
-        let total: usize = texts.iter().map(|t| t.chars().count()).sum();
-        if total <= max_total {
-            return texts;
-        }
-        let excess = total - max_total;
-        let Some((idx, longest_len)) = texts
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (i, s.chars().count()))
-            .max_by_key(|&(_, len)| len)
-        else {
-            return texts;
-        };
-        if longest_len == 0 {
-            return texts;
-        }
-        let target_len = longest_len.saturating_sub(excess);
-        let truncated: String = if target_len > ELLIPSIS.len() {
-            let mut s: String = texts[idx]
-                .chars()
-                .take(target_len - ELLIPSIS.len())
-                .collect();
-            s.push_str(ELLIPSIS);
-            s
-        } else {
-            texts[idx].chars().take(target_len).collect()
-        };
-        texts[idx] = truncated;
-    }
+/// `texts`, together no longer than a request carries ([`MAX_CUSTOM_CHANNEL_TEXT_LENGTH`]): the
+/// longest are cut, and end with where to read the rest.
+fn fitted(texts: &[&str]) -> impl Iterator<Item = String> {
+    let texts: Vec<String> = texts.iter().map(|text| (*text).to_string()).collect();
+    fit_texts_to_budget(
+        &texts,
+        MAX_CUSTOM_CHANNEL_TEXT_LENGTH,
+        |text, _| utf16_len(text),
+        |_| TRUNCATED_TEXT_NOTE,
+    )
+    .into_iter()
+}
+
+/// A moment as a payload has it: "2026-10-27T03:14:15.000Z".
+fn moment(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 /// Builds the canonical v1 custom channel on-call page payload
 /// (`CustomNotificationChannelPayload.buildCustomChannelPagePayload`).
 pub fn build_custom_channel_page_payload(input: &CustomChannelPageInput) -> Value {
-    let fitted = fit_texts_to_budget(
-        vec![
-            input.title.clone(),
-            input.message.clone(),
-            input.record.description.clone(),
-        ],
-        MAX_CUSTOM_CHANNEL_TEXT_LENGTH,
-    );
-    let title = fitted.first().cloned().unwrap_or_default();
-    let message = fitted.get(1).cloned().unwrap_or_default();
-    let description = fitted.get(2).cloned().unwrap_or_default();
+    let mut texts = fitted(&[&input.title, &input.message, &input.record.description]);
+    let mut next = || texts.next().unwrap_or_default();
+    let (title, message, description) = (next(), next(), next());
 
     json!({
         "version": CUSTOM_CHANNEL_PAYLOAD_VERSION,
         "event": input.event,
         "notificationId": input.notification_id,
-        "sentAt": input.sent_at.to_rfc3339(),
+        "sentAt": moment(input.sent_at),
         "channel": input.channel.to_json(),
         "title": title,
         "message": message,
@@ -365,7 +343,7 @@ pub fn build_custom_channel_test_payload(input: &CustomChannelTestInput) -> Valu
         "version": CUSTOM_CHANNEL_PAYLOAD_VERSION,
         "event": "test",
         "notificationId": Value::Null,
-        "sentAt": input.sent_at.to_rfc3339(),
+        "sentAt": moment(input.sent_at),
         "channel": input.channel.to_json(),
         "title": format!("Test from OneUptime: {}", input.channel.name),
         "message": format!(
@@ -388,18 +366,15 @@ pub fn build_custom_channel_test_payload(input: &CustomChannelTestInput) -> Valu
 /// Builds the canonical v1 custom channel non-page notification payload
 /// (`CustomNotificationChannelPayload.buildCustomChannelNotificationPayload`).
 pub fn build_custom_channel_notification_payload(input: &CustomChannelNotificationInput) -> Value {
-    let fitted = fit_texts_to_budget(
-        vec![input.title.clone(), input.message.clone()],
-        MAX_CUSTOM_CHANNEL_TEXT_LENGTH,
-    );
-    let title = fitted.first().cloned().unwrap_or_default();
-    let message = fitted.get(1).cloned().unwrap_or_default();
+    let mut texts = fitted(&[&input.title, &input.message]);
+    let mut next = || texts.next().unwrap_or_default();
+    let (title, message) = (next(), next());
 
     json!({
         "version": CUSTOM_CHANNEL_PAYLOAD_VERSION,
         "event": "notification",
         "notificationId": Value::Null,
-        "sentAt": input.sent_at.to_rfc3339(),
+        "sentAt": moment(input.sent_at),
         "channel": input.channel.to_json(),
         "title": title,
         "message": message,
@@ -416,207 +391,6 @@ pub fn build_custom_channel_notification_payload(input: &CustomChannelNotificati
         "notificationType": input.notification_type,
         "url": input.url,
     })
-}
-
-/// Record details embedded inside documented personal webhook payloads
-/// (`packages/App/FeatureSet/Docs/Content/en/notifications/notification-methods.md`
-/// and `UserNotificationRuleService.ts:2985-3107`).
-#[derive(Debug, Clone)]
-pub enum PersonalWebhookRecord {
-    /// Incident (`"incident"` field with `incidentNumber`, `incidentNumberWithPrefix`).
-    Incident {
-        /// Incident UUID.
-        id: String,
-        /// Incident title.
-        title: String,
-        /// Incident description.
-        description: String,
-        /// Numeric incident number.
-        number: Option<i64>,
-        /// Prefixed incident number (`INC-42`).
-        number_with_prefix: Option<String>,
-        /// Severity name.
-        severity: Option<String>,
-        /// State name.
-        state: Option<String>,
-    },
-    /// Alert (`"alert"` field with `alertNumber`, `alertNumberWithPrefix`).
-    Alert {
-        /// Alert UUID.
-        id: String,
-        /// Alert title.
-        title: String,
-        /// Alert description.
-        description: String,
-        /// Numeric alert number.
-        number: Option<i64>,
-        /// Prefixed alert number (`ALT-42`).
-        number_with_prefix: Option<String>,
-        /// Severity name.
-        severity: Option<String>,
-        /// State name.
-        state: Option<String>,
-    },
-    /// Incident episode (`"incidentEpisode"` field with `episodeNumber`, `episodeNumberWithPrefix`).
-    IncidentEpisode {
-        /// Episode UUID.
-        id: String,
-        /// Episode title.
-        title: String,
-        /// Episode description.
-        description: String,
-        /// Numeric episode number.
-        number: Option<i64>,
-        /// Prefixed episode number.
-        number_with_prefix: Option<String>,
-        /// Severity name.
-        severity: Option<String>,
-        /// State name.
-        state: Option<String>,
-    },
-    /// Alert episode (`"alertEpisode"` field with `episodeNumber`, `episodeNumberWithPrefix`).
-    AlertEpisode {
-        /// Episode UUID.
-        id: String,
-        /// Episode title.
-        title: String,
-        /// Episode description.
-        description: String,
-        /// Numeric episode number.
-        number: Option<i64>,
-        /// Prefixed episode number.
-        number_with_prefix: Option<String>,
-        /// Severity name.
-        severity: Option<String>,
-        /// State name.
-        state: Option<String>,
-    },
-}
-
-/// Builds the documented personal webhook JSON payload (`#14456` Finding 2).
-#[allow(clippy::too_many_arguments)]
-pub fn build_personal_webhook_payload(
-    event_type: &str,
-    timestamp: DateTime<Utc>,
-    project_id: &str,
-    user_id: &str,
-    record: Option<&PersonalWebhookRecord>,
-    on_call_policy_id: Option<&str>,
-    on_call_policy_escalation_rule_id: Option<&str>,
-    fallback_subject: Option<&str>,
-    fallback_message: Option<&str>,
-) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert("eventType".to_string(), json!(event_type));
-    map.insert("timestamp".to_string(), json!(timestamp.to_rfc3339()));
-    map.insert("projectId".to_string(), json!(project_id));
-    map.insert("userId".to_string(), json!(user_id));
-
-    match record {
-        Some(PersonalWebhookRecord::Incident {
-            id,
-            title,
-            description,
-            number,
-            number_with_prefix,
-            severity,
-            state,
-        }) => {
-            map.insert(
-                "incident".to_string(),
-                json!({
-                    "id": id,
-                    "title": title,
-                    "description": description,
-                    "incidentNumber": number,
-                    "incidentNumberWithPrefix": number_with_prefix,
-                    "severity": severity,
-                    "state": state,
-                }),
-            );
-        }
-        Some(PersonalWebhookRecord::Alert {
-            id,
-            title,
-            description,
-            number,
-            number_with_prefix,
-            severity,
-            state,
-        }) => {
-            map.insert(
-                "alert".to_string(),
-                json!({
-                    "id": id,
-                    "title": title,
-                    "description": description,
-                    "alertNumber": number,
-                    "alertNumberWithPrefix": number_with_prefix,
-                    "severity": severity,
-                    "state": state,
-                }),
-            );
-        }
-        Some(PersonalWebhookRecord::IncidentEpisode {
-            id,
-            title,
-            description,
-            number,
-            number_with_prefix,
-            severity,
-            state,
-        }) => {
-            map.insert(
-                "incidentEpisode".to_string(),
-                json!({
-                    "id": id,
-                    "title": title,
-                    "description": description,
-                    "episodeNumber": number,
-                    "episodeNumberWithPrefix": number_with_prefix,
-                    "severity": severity,
-                    "state": state,
-                }),
-            );
-        }
-        Some(PersonalWebhookRecord::AlertEpisode {
-            id,
-            title,
-            description,
-            number,
-            number_with_prefix,
-            severity,
-            state,
-        }) => {
-            map.insert(
-                "alertEpisode".to_string(),
-                json!({
-                    "id": id,
-                    "title": title,
-                    "description": description,
-                    "episodeNumber": number,
-                    "episodeNumberWithPrefix": number_with_prefix,
-                    "severity": severity,
-                    "state": state,
-                }),
-            );
-        }
-        None => {
-            if let Some(subj) = fallback_subject {
-                map.insert("subject".to_string(), json!(subj));
-            }
-            if let Some(msg) = fallback_message {
-                map.insert("message".to_string(), json!(msg));
-            }
-        }
-    }
-
-    map.insert("onCallPolicyId".to_string(), json!(on_call_policy_id));
-    map.insert(
-        "onCallPolicyEscalationRuleId".to_string(),
-        json!(on_call_policy_escalation_rule_id),
-    );
-    Value::Object(map)
 }
 
 // ============================================================================
@@ -772,6 +546,22 @@ pub enum CustomChannelFailure {
 }
 
 impl CustomChannelFailure {
+    /// What the health of a channel says of one that gave no answer.
+    const fn of(why: &WhyNoAnswer) -> Self {
+        match why {
+            WhyNoAnswer::NameNotFound | WhyNoAnswer::NameNotLookedUp => Self::HostNotFound,
+            WhyNoAnswer::ConnectionRefused => Self::ConnectionRefused,
+            WhyNoAnswer::Certificate(_) => Self::Certificate,
+            WhyNoAnswer::NotInTime => Self::Timeout,
+            WhyNoAnswer::NotARequest
+            | WhyNoAnswer::ProxyLogin
+            | WhyNoAnswer::ProxyNotReached
+            | WhyNoAnswer::ProxyRefused(_)
+            | WhyNoAnswer::NotConnected
+            | WhyNoAnswer::BrokenOff => Self::NoAnswer,
+        }
+    }
+
     /// Exact kebab-case identifier matching Node's `CustomChannelFailure`.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -784,6 +574,19 @@ impl CustomChannelFailure {
             Self::UrlRefused => "url-refused",
             Self::AuthenticationFailed => "authentication-failed",
             Self::BrokerRefused => "broker-refused",
+        }
+    }
+
+    /// Whether another try may end otherwise. An HTTP status and a broker's code say more.
+    const fn another_try(self) -> AnotherTry {
+        match self {
+            Self::UrlRefused | Self::AuthenticationFailed => AnotherTry::Never,
+            Self::Timeout | Self::NoAnswer => AnotherTry::Seldom,
+            Self::HttpStatus
+            | Self::ConnectionRefused
+            | Self::HostNotFound
+            | Self::Certificate
+            | Self::BrokerRefused => AnotherTry::Soon,
         }
     }
 
@@ -818,6 +621,23 @@ pub struct CustomChannelDeliveryOutcome {
     pub status_message: String,
     /// Rendered MQTT topic (when MQTT transport succeeded).
     pub mqtt_topic: Option<String>,
+    /// Whether what was not delivered is worth another try.
+    pub another_try: AnotherTry,
+}
+
+impl CustomChannelDeliveryOutcome {
+    /// Nobody took it, for the reason `failure`, which `status_message` says.
+    fn not_delivered(failure: CustomChannelFailure, status_message: String) -> Self {
+        Self {
+            delivered: false,
+            attempts: 1,
+            status_code: None,
+            failure: Some(failure),
+            status_message,
+            mqtt_topic: None,
+            another_try: failure.another_try(),
+        }
+    }
 }
 
 async fn resolve_host_ips(
@@ -848,9 +668,26 @@ async fn resolve_host_ips(
     Ok(ips)
 }
 
+/// The same, looked up again after each of `delays` while the name is not found: a service that
+/// runs in a container has none while it is down.
+async fn find_host_ips(
+    host: &str,
+    port: u16,
+    delays: [Duration; 2],
+) -> Result<Vec<IpAddr>, (CustomChannelFailure, String)> {
+    for delay in delays {
+        if let Ok(ips) = resolve_host_ips(host, port).await {
+            return Ok(ips);
+        }
+        tokio::time::sleep(delay).await;
+    }
+    resolve_host_ips(host, port).await
+}
+
 /// Dispatches a canonical v1 payload to a [`CustomChannelConfig`] over HTTP or MQTT
 /// with HMAC signing, SSRF validation, 3 attempts, and safe user-facing messages
-/// (never exposing private URLs or broker addresses).
+/// (never exposing private URLs or broker addresses). Only a test names `retry_delays`:
+/// they are [`OWN_SERVICE_RETRY_DELAYS`].
 pub async fn send_custom_channel(
     policy: &SsrfPolicy,
     channel: &CustomChannelConfig,
@@ -858,22 +695,18 @@ pub async fn send_custom_channel(
     payload: &Value,
     retry_delays: Option<[Duration; 2]>,
 ) -> CustomChannelDeliveryOutcome {
-    let delays = retry_delays.unwrap_or(DEFAULT_RETRY_DELAYS);
+    let delays = retry_delays.unwrap_or(OWN_SERVICE_RETRY_DELAYS);
     let is_mqtt = channel.transport.trim().eq_ignore_ascii_case("mqtt");
 
     if is_mqtt {
         let Some(ref mqtt_cfg) = channel.mqtt else {
-            return CustomChannelDeliveryOutcome {
-                delivered: false,
-                attempts: 1,
-                status_code: None,
-                failure: Some(CustomChannelFailure::UrlRefused),
-                status_message: format!(
+            return CustomChannelDeliveryOutcome::not_delivered(
+                CustomChannelFailure::UrlRefused,
+                format!(
                     "Custom channel \"{}\" has no MQTT broker configured.",
                     channel.name
                 ),
-                mqtt_topic: None,
-            };
+            );
         };
         let secret = channel.secret.as_deref();
         return mqtt::publish(policy, mqtt_cfg, secret, event_type, payload, delays)
@@ -887,79 +720,66 @@ pub async fn send_custom_channel(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return CustomChannelDeliveryOutcome {
-            delivered: false,
-            attempts: 1,
-            status_code: None,
-            failure: Some(CustomChannelFailure::UrlRefused),
-            status_message: format!(
+        return CustomChannelDeliveryOutcome::not_delivered(
+            CustomChannelFailure::UrlRefused,
+            format!(
                 "Custom channel \"{}\" has no webhook URL configured.",
                 channel.name
             ),
-            mqtt_topic: None,
-        };
+        );
     };
 
     let parsed = match Url::parse(url_str) {
         Ok(u) => u,
         Err(_) => {
-            return CustomChannelDeliveryOutcome {
-                delivered: false,
-                attempts: 1,
-                status_code: None,
-                failure: Some(CustomChannelFailure::UrlRefused),
-                status_message: format!(
+            return CustomChannelDeliveryOutcome::not_delivered(
+                CustomChannelFailure::UrlRefused,
+                format!(
                     "Custom channel \"{}\" could not deliver: invalid URL.",
                     channel.name
                 ),
-                mqtt_topic: None,
-            };
+            );
         }
     };
     let Some(host) = parsed.host_str() else {
-        return CustomChannelDeliveryOutcome {
-            delivered: false,
-            attempts: 1,
-            status_code: None,
-            failure: Some(CustomChannelFailure::UrlRefused),
-            status_message: format!(
+        return CustomChannelDeliveryOutcome::not_delivered(
+            CustomChannelFailure::UrlRefused,
+            format!(
                 "Custom channel \"{}\" could not deliver: URL has no host.",
                 channel.name
             ),
-            mqtt_topic: None,
-        };
+        );
     };
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let ips = match resolve_host_ips(host, port).await {
+    let ips = match find_host_ips(host, port, delays).outside().await {
         Ok(ips) => ips,
         Err((failure, _)) => {
-            return CustomChannelDeliveryOutcome {
-                delivered: false,
-                attempts: 1,
-                status_code: None,
-                failure: Some(failure),
-                status_message: format!(
+            return CustomChannelDeliveryOutcome::not_delivered(
+                failure,
+                format!(
                     "Custom channel \"{}\" failed: {}.",
                     channel.name,
                     failure.reason()
                 ),
-                mqtt_topic: None,
-            };
+            );
         }
     };
 
-    match send_signed_webhook(
+    match send_to_custom_channel(
         policy,
         url_str,
         ips,
         channel.secret.as_deref(),
-        Some(event_type),
+        event_type,
         payload,
         delays,
     )
     .await
     {
-        Ok(delivery) => {
+        Ok(CheckedWebhookDelivery {
+            delivery,
+            no_answer,
+        }) => {
             let attempts = delivery.attempts.max(1);
             if delivery.delivered {
                 let msg = match delivery.status_code {
@@ -976,64 +796,53 @@ pub async fn send_custom_channel(
                     failure: None,
                     status_message: msg,
                     mqtt_topic: None,
+                    another_try: AnotherTry::Never,
                 }
             } else {
-                let failure = match delivery.status_code {
-                    Some(_) => CustomChannelFailure::HttpStatus,
-                    None => classify_http_error(delivery.error.as_deref().unwrap_or("")),
+                let failure = no_answer
+                    .as_ref()
+                    .map_or(CustomChannelFailure::HttpStatus, CustomChannelFailure::of);
+                let another_try = match (delivery.status_code, &no_answer) {
+                    (Some(code), _) => AnotherTry::after_status(code),
+                    (None, Some(why)) if !why.may_have_been_taken() => AnotherTry::Soon,
+                    (None, _) => failure.another_try(),
                 };
-                let msg = match delivery.status_code {
-                    Some(code) => {
+                let msg = match (delivery.status_code, no_answer) {
+                    (Some(code), _) => {
                         format!("Custom channel \"{}\" returned HTTP {code}.", channel.name)
                     }
-                    None => format!(
+                    // Nothing but the words tell these apart, such as what the proxy refused.
+                    (None, Some(why)) if failure == CustomChannelFailure::NoAnswer => {
+                        format!("Custom channel \"{}\" failed: {why}.", channel.name)
+                    }
+                    (None, _) => format!(
                         "Custom channel \"{}\" failed: {}.",
                         channel.name,
                         failure.reason()
                     ),
                 };
                 CustomChannelDeliveryOutcome {
-                    delivered: false,
                     attempts,
                     status_code: delivery.status_code,
-                    failure: Some(failure),
-                    status_message: msg,
-                    mqtt_topic: None,
+                    another_try,
+                    ..CustomChannelDeliveryOutcome::not_delivered(failure, msg)
                 }
             }
         }
         Err(err) => {
-            let failure = classify_http_error(&err.to_string());
-            CustomChannelDeliveryOutcome {
-                delivered: false,
-                attempts: 1,
-                status_code: None,
-                failure: Some(failure),
-                status_message: format!(
+            let failure = match err {
+                MessagingError::SsrfBlocked(_) => CustomChannelFailure::UrlRefused,
+                _ => CustomChannelFailure::NoAnswer,
+            };
+            CustomChannelDeliveryOutcome::not_delivered(
+                failure,
+                format!(
                     "Custom channel \"{}\" failed: {}.",
                     channel.name,
                     failure.reason()
                 ),
-                mqtt_topic: None,
-            }
+            )
         }
-    }
-}
-
-fn classify_http_error(err: &str) -> CustomChannelFailure {
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("ssrf") || lower.contains("private") || lower.contains("disallowed") {
-        CustomChannelFailure::UrlRefused
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        CustomChannelFailure::Timeout
-    } else if lower.contains("connection refused") {
-        CustomChannelFailure::ConnectionRefused
-    } else if lower.contains("dns") || lower.contains("not found") {
-        CustomChannelFailure::HostNotFound
-    } else if lower.contains("cert") || lower.contains("tls") {
-        CustomChannelFailure::Certificate
-    } else {
-        CustomChannelFailure::NoAnswer
     }
 }
 
@@ -1273,89 +1082,190 @@ mod tests {
         ]));
     }
 
-    #[test]
-    fn custom_channel_and_personal_webhook_payloads_match_docs() {
-        let now = Utc::now();
-        let page_payload = build_custom_channel_page_payload(&CustomChannelPageInput {
-            event: "on-call.incident.created".to_string(),
-            notification_id: "notif-1".to_string(),
-            sent_at: now,
-            channel: CustomChannelReference {
-                id: "ch-1".to_string(),
-                name: "Company Pager".to_string(),
-            },
-            title: "DB Down".to_string(),
-            message: "Primary unreachable".to_string(),
-            project: CustomChannelReference {
-                id: "proj-1".to_string(),
-                name: "Acme".to_string(),
-            },
-            team: None,
-            user: CustomChannelPerson {
-                id: "user-1".to_string(),
-                name: "Alice".to_string(),
-                email: "alice@example.com".to_string(),
-            },
-            record_type: "incident".to_string(),
+    const DOCS: &str = include_str!(
+        "../../../../packages/App/FeatureSet/Docs/Content/en/self-hosted/custom-notification-channels.md"
+    );
+
+    /// The request that the docs show under `title`, and when it was sent.
+    fn documented(title: &str) -> Result<(Value, DateTime<Utc>), Box<dyn std::error::Error>> {
+        let (shown, _) = DOCS
+            .split_once(&format!("```json title=\"{title}\"\n"))
+            .and_then(|(_, rest)| rest.split_once("```"))
+            .ok_or("the docs do not show it")?;
+        let shown: Value = serde_json::from_str(shown)?;
+        let sent_at = shown["sentAt"].as_str().ok_or("no time")?.parse()?;
+        Ok((shown, sent_at))
+    }
+
+    fn text(shown: &Value, field: &str) -> String {
+        shown[field].as_str().unwrap_or_default().to_string()
+    }
+
+    fn named(shown: &Value) -> CustomChannelReference {
+        CustomChannelReference {
+            id: text(shown, "id"),
+            name: text(shown, "name"),
+        }
+    }
+
+    fn person(shown: &Value) -> CustomChannelPerson {
+        CustomChannelPerson {
+            id: text(shown, "id"),
+            name: text(shown, "name"),
+            email: text(shown, "email"),
+        }
+    }
+
+    /// The page that the docs show.
+    fn page_of(shown: &Value, sent_at: DateTime<Utc>) -> CustomChannelPageInput {
+        let (record, actions) = (&shown["record"], &shown["actions"]);
+        CustomChannelPageInput {
+            event: text(shown, "event"),
+            notification_id: text(shown, "notificationId"),
+            sent_at,
+            channel: named(&shown["channel"]),
+            title: text(shown, "title"),
+            message: text(shown, "message"),
+            project: named(&shown["project"]),
+            team: Some(named(&shown["team"])),
+            user: person(&shown["user"]),
+            record_type: text(shown, "recordType"),
             record: CustomChannelRecord {
-                id: "inc-1".to_string(),
-                number: Some("INC-42".to_string()),
-                title: "DB Down".to_string(),
-                description: "Primary unreachable".to_string(),
-                severity: Some("Critical".to_string()),
-                state: Some("Investigating".to_string()),
-                url: Some("https://status.example.com/inc/42".to_string()),
+                id: text(record, "id"),
+                number: text(record, "number"),
+                title: text(record, "title"),
+                description: text(record, "description"),
+                severity: text(record, "severity"),
+                state: text(record, "state"),
+                url: text(record, "url"),
             },
-            on_call_policy: Some(CustomChannelReference {
-                id: "pol-1".to_string(),
-                name: "Primary On-Call".to_string(),
-            }),
-            escalation_rule: None,
+            on_call_policy: Some(named(&shown["onCallPolicy"])),
+            escalation_rule: Some(named(&shown["escalationRule"])),
             is_page_again: false,
             is_observer_page: false,
             actions: CustomChannelActionLinks {
-                acknowledge: "https://oneuptime.test/ack".to_string(),
-                escalate: "https://oneuptime.test/esc".to_string(),
-                resolve: "https://oneuptime.test/res".to_string(),
+                acknowledge: text(actions, "acknowledge"),
+                escalate: text(actions, "escalate"),
+                resolve: text(actions, "resolve"),
             },
-        });
-        assert_eq!(page_payload["version"], json!(1));
-        assert_eq!(page_payload["event"], json!("on-call.incident.created"));
-        assert_eq!(page_payload["record"]["severity"], json!("Critical"));
-        assert_eq!(
-            page_payload["actions"]["resolve"],
-            json!("https://oneuptime.test/res")
-        );
+        }
+    }
 
-        let webhook_payload = build_personal_webhook_payload(
-            "on-call.incident.created",
-            now,
-            "proj-1",
-            "user-1",
-            Some(&PersonalWebhookRecord::Incident {
-                id: "inc-1".to_string(),
-                title: "DB Down".to_string(),
-                description: "Primary unreachable".to_string(),
-                number: Some(42),
-                number_with_prefix: Some("INC-42".to_string()),
-                severity: Some("Critical".to_string()),
-                state: Some("Investigating".to_string()),
-            }),
-            Some("pol-1"),
-            Some("rule-1"),
-            None,
-            None,
-        );
-        assert_eq!(
-            webhook_payload["eventType"],
-            json!("on-call.incident.created")
-        );
-        assert_eq!(webhook_payload["incident"]["incidentNumber"], json!(42));
-        assert_eq!(
-            webhook_payload["incident"]["incidentNumberWithPrefix"],
-            json!("INC-42")
-        );
-        assert_eq!(webhook_payload["incident"]["severity"], json!("Critical"));
+    #[test]
+    fn a_service_is_sent_what_the_docs_show() -> Result<(), Box<dyn std::error::Error>> {
+        let (page, sent_at) = documented("An incident page")?;
+        let input = page_of(&page, sent_at);
+        assert_eq!(build_custom_channel_page_payload(&input), page);
+
+        let (notification, sent_at) = documented("A notification")?;
+        let sent = build_custom_channel_notification_payload(&CustomChannelNotificationInput {
+            sent_at,
+            channel: named(&notification["channel"]),
+            title: text(&notification, "title"),
+            message: text(&notification, "message"),
+            project: Some(named(&notification["project"])),
+            user: person(&notification["user"]),
+            notification_type: text(&notification, "notificationType"),
+            url: Some(text(&notification, "url")),
+        });
+        assert_eq!(sent, notification);
+
+        // A test has the fields of a page, and no record to act on.
+        let mut test = page.clone();
+        for field in [
+            "notificationId",
+            "team",
+            "recordType",
+            "record",
+            "onCallPolicy",
+            "escalationRule",
+            "actions",
+        ] {
+            test[field] = Value::Null;
+        }
+        test["event"] = json!("test");
+        test["title"] = json!("Test from OneUptime: CorpoApp");
+        test["message"] = json!("This is a test of the CorpoApp custom channel for Jane Tan. On-call pages to this person will arrive like this.");
+        let sent = build_custom_channel_test_payload(&CustomChannelTestInput {
+            sent_at: input.sent_at,
+            channel: input.channel,
+            project: Some(input.project),
+            user: input.user,
+        });
+        assert_eq!(sent, test);
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_page_does_not_have_is_empty() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut page, sent_at) = documented("An incident page")?;
+        let input = page_of(&page, sent_at);
+        let sent = build_custom_channel_page_payload(&CustomChannelPageInput {
+            team: None,
+            on_call_policy: None,
+            escalation_rule: None,
+            record: CustomChannelRecord {
+                number: String::new(),
+                description: String::new(),
+                severity: String::new(),
+                state: String::new(),
+                ..input.record.clone()
+            },
+            is_page_again: true,
+            is_observer_page: true,
+            ..input
+        });
+        for nobody in ["team", "onCallPolicy", "escalationRule"] {
+            page[nobody] = Value::Null;
+        }
+        for no_text in ["number", "description", "severity", "state"] {
+            page["record"][no_text] = json!("");
+        }
+        page["isPageAgain"] = json!(true);
+        page["isObserverPage"] = json!(true);
+        assert_eq!(sent, page);
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_description_is_cut_and_says_so() -> Result<(), Box<dyn std::error::Error>> {
+        let (page, sent_at) = documented("An incident page")?;
+        let sent = |title: &str, message: &str, description: &str| {
+            let input = page_of(&page, sent_at);
+            let payload = build_custom_channel_page_payload(&CustomChannelPageInput {
+                title: title.to_string(),
+                message: message.to_string(),
+                record: CustomChannelRecord {
+                    description: description.to_string(),
+                    ..input.record.clone()
+                },
+                ..input
+            });
+            let description = text(&payload["record"], "description");
+            [
+                text(&payload, "title"),
+                text(&payload, "message"),
+                description,
+            ]
+        };
+        let length = |texts: &[String; 3]| texts.iter().map(|text| utf16_len(text)).sum::<usize>();
+        let (title, message) = (text(&page, "title"), text(&page, "message"));
+        let note = "… (truncated — see OneUptime for the full text)";
+        assert!(DOCS.contains(&format!("is cut and ends with \"{note}\"")));
+
+        let whole = "x".repeat(1_000);
+        assert_eq!(sent(&title, &message, &whole)[2], whole);
+        for one in ["log line\n", "🚨"] {
+            let long = one.repeat(200_000);
+            let texts = sent(&title, &message, &long);
+            assert_eq!(texts[..2], [title.clone(), message.clone()]);
+            assert!(length(&texts) <= MAX_CUSTOM_CHANNEL_TEXT_LENGTH);
+            let kept = texts[2].strip_suffix(note).ok_or("it does not say so")?;
+            assert!(kept.len() > 1_000 && long.starts_with(kept), "{one}");
+        }
+        let long = ["t", "m", "d"].map(|letter| letter.repeat(40_000));
+        assert!(length(&sent(&long[0], &long[1], &long[2])) <= MAX_CUSTOM_CHANNEL_TEXT_LENGTH);
+        Ok(())
     }
 
     #[test]
@@ -1376,27 +1286,38 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn custom_channel_error_classification_and_host_names(
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        // Error classification branches
-        assert_eq!(
-            classify_http_error("request timed out waiting"),
-            CustomChannelFailure::Timeout
-        );
-        assert_eq!(
-            classify_http_error("tcp connection refused"),
-            CustomChannelFailure::ConnectionRefused
-        );
-        assert_eq!(
-            classify_http_error("dns lookup failed"),
-            CustomChannelFailure::HostNotFound
-        );
-        assert_eq!(
-            classify_http_error("tls certificate expired"),
-            CustomChannelFailure::Certificate
-        );
+    /// The health of a channel keeps the failure, and the page is sent again as it says.
+    #[test]
+    fn each_reason_why_nobody_answered_is_a_failure_of_its_own() {
+        use crate::messaging_push::CertificateRefusal;
+        use CustomChannelFailure as Failure;
+        for (why, failure, may_have_been_taken) in [
+            (WhyNoAnswer::NameNotFound, Failure::HostNotFound, false),
+            (WhyNoAnswer::NameNotLookedUp, Failure::HostNotFound, false),
+            (
+                WhyNoAnswer::ConnectionRefused,
+                Failure::ConnectionRefused,
+                false,
+            ),
+            (
+                WhyNoAnswer::Certificate(CertificateRefusal::Expired),
+                Failure::Certificate,
+                false,
+            ),
+            (WhyNoAnswer::ProxyLogin, Failure::NoAnswer, false),
+            (WhyNoAnswer::ProxyNotReached, Failure::NoAnswer, false),
+            (WhyNoAnswer::ProxyRefused(None), Failure::NoAnswer, false),
+            (WhyNoAnswer::NotConnected, Failure::NoAnswer, false),
+            (WhyNoAnswer::NotInTime, Failure::Timeout, true),
+            (WhyNoAnswer::BrokenOff, Failure::NoAnswer, true),
+        ] {
+            assert_eq!(Failure::of(&why), failure, "{why}");
+            assert_eq!(why.may_have_been_taken(), may_have_been_taken, "{why}");
+        }
+    }
 
+    #[tokio::test]
+    async fn host_names_are_looked_up_and_texts_fitted() -> Result<(), Box<dyn std::error::Error>> {
         // resolve_host_ips with localhost and unresolvable host
         let ips = resolve_host_ips("localhost", 1883)
             .await
@@ -1405,11 +1326,6 @@ mod tests {
         assert!(resolve_host_ips("nonexistent.invalid.oneuptime.test", 1883)
             .await
             .is_err_and(|(f, _)| f == CustomChannelFailure::HostNotFound));
-
-        // fit_texts_to_budget edge cases (empty list, tiny budget <= ELLIPSIS)
-        assert!(fit_texts_to_budget(vec![], 10).is_empty());
-        let tiny = fit_texts_to_budget(vec!["abcdef".to_owned(), "ghijkl".to_owned()], 2);
-        assert!(tiny.iter().map(|s| s.chars().count()).sum::<usize>() <= 2);
 
         // Webhook URL with no host & unresolvable DNS host -> send_custom_channel
         let payload = json!({ "version": CUSTOM_CHANNEL_PAYLOAD_VERSION, "event": "test" });

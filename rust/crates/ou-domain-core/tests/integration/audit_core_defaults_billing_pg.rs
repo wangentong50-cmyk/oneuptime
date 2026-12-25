@@ -32,15 +32,15 @@ use ou_db_pg::enterprise_features::EnterpriseFeatures;
 use ou_db_pg::metadata::find_table;
 use ou_db_pg::service::{
     CountByGroupExecRequest, CountByGroupResult, CountExecRequest, DeleteExecRequest,
-    FindExecRequest, InsertExecRequest, LockListExecRequest, LockedList, PgExecutor,
-    UpdateExecRequest,
+    FindExecRequest, InsertExecRequest, InsertExecResult, LockListExecRequest, LockedList,
+    PgExecutor, UpdateExecRequest,
 };
 use ou_db_pg::testing::fresh_pool;
 use ou_db_pg::{
-    AccessChange, AccessChangeAnnouncer, AccessChangeRelay, CarryForward, DbError, DeleteBy,
-    HookContext, InteractionProps, ModelHooks, OnDelete, PermissionRefreshRelay, PgHookRegistry,
-    PgRow, PgService, PgServiceConfig, PlanType, SqlxPgExecutor, UpdateBy,
-    UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission,
+    AccessChange, AccessChangeAnnouncer, AccessChangeRelay, DbError, DeleteBy, HookContext,
+    InteractionProps, ModelHooks, OnDelete, PermissionRefreshRelay, PgHookRegistry, PgRow,
+    PgService, PgServiceConfig, PlanType, SqlxPgExecutor, UpdateBy, UserGlobalAccessPermission,
+    UserPermission, UserTenantAccessPermission,
 };
 use ou_domain_core::billing_projects::{
     billing_error_to_domain, format_usd_amount_text, PlanChanged, ProjectBillingHooks,
@@ -463,6 +463,22 @@ async fn async_guards_cover_call_voice_creator_approval_oncall_secrets_retention
         .execute(pool)
         .await?;
     apply_call_voice_rules(&svc, &mut row, &user_props, false).await?;
+    // The environment wins over the switch; neither yes nor no is no (#17546).
+    let variable = "GLOBAL_TWILIO_LET_PROJECTS_CHOOSE_CALL_VOICE";
+    for (said, is_on, may_choose) in [
+        ("true", false, true),
+        ("false", true, false),
+        ("maybe", true, false),
+    ] {
+        std::env::set_var(variable, said);
+        sqlx::query(r#"UPDATE "GlobalConfig" SET "letProjectsChooseCallVoice" = $1"#)
+            .bind(is_on)
+            .execute(pool)
+            .await?;
+        let saved = apply_call_voice_rules(&svc, &mut row, &user_props, false).await;
+        assert_eq!(saved.is_ok(), may_choose, "{said}: {saved:?}");
+    }
+    std::env::remove_var(variable);
 
     // 2. apply_creator_checks_and_contact
     let mut empty_name = PgRow::new();
@@ -1152,7 +1168,7 @@ async fn billing_projects_routes_cover_full_lifecycle() -> TestResult {
     ));
     assert!(matches!(
         billing_error_to_domain(BillingError::Api("boom".into())),
-        ou_domain_core::DomainError::Internal(_)
+        ou_domain_core::DomainError::Failed(_)
     ));
 
     let provider = Arc::new(MockBilling::default());
@@ -4737,7 +4753,7 @@ impl PgExecutor for NoPrimaryPoolExecutor {
     ) -> Result<CountByGroupResult, DbError> {
         self.0.count_by_group(req).await
     }
-    async fn insert(&self, req: &InsertExecRequest) -> Result<PgRow, DbError> {
+    async fn insert(&self, req: &InsertExecRequest) -> Result<InsertExecResult, DbError> {
         self.0.insert(req).await
     }
     async fn update(&self, req: &UpdateExecRequest) -> Result<u64, DbError> {
@@ -5237,14 +5253,13 @@ impl BillingProvider for OrderingBillingProvider {
     }
 }
 
-/// Spy hook mirroring `ou-ee`'s `ProjectBillingHooks` (`beforeProjectsDelete` &
-/// `afterProjectsDelete`, including EE inserting `"DeletedProject"` without `deletionReason`).
+/// Spy hook in the place of `ou-ee`'s `ProjectBillingHooks` (`beforeProjectsDelete` &
+/// `afterProjectsDelete`), which keeps what there is to keep of a deleted project.
 #[derive(Debug)]
 struct MarketplaceProjectDeleteSpyHooks {
     pool: sqlx::PgPool,
     timeline: Arc<Mutex<Vec<String>>>,
     refuse_before_delete: bool,
-    write_ee_deleted_project_row: bool,
 }
 
 #[async_trait]
@@ -5270,42 +5285,26 @@ impl ModelHooks for MarketplaceProjectDeleteSpyHooks {
         } else {
             false
         };
-        self.timeline
-            .lock()
-            .push(format!("ee:before_delete:project_exists={exists}"));
+        let why = delete_by.misc_data_props.get("deletionReason");
+        self.timeline.lock().push(format!(
+            "ee:before_delete:project_exists={exists}:why={}",
+            why.and_then(Value::as_str).unwrap_or("not said")
+        ));
         if self.refuse_before_delete {
             return Err(DbError::BadData(
                 "Refused by pre-delete marketplace guard".to_string(),
             ));
         }
-        Ok(OnDelete::with_carry_forward(
-            delete_by,
-            CarryForward::new(project_id),
-        ))
+        Ok(OnDelete::new(delete_by))
     }
 
     async fn on_delete_success(
         &self,
         _ctx: HookContext<'_>,
-        on_delete: &mut OnDelete,
-        deleted_ids: &[Uuid],
+        _on_delete: &mut OnDelete,
+        _deleted_ids: &[Uuid],
     ) -> Result<(), DbError> {
         self.timeline.lock().push("ee:after_delete".to_string());
-        if self.write_ee_deleted_project_row {
-            if let Some(Some(pid)) = on_delete.carry_forward.take::<Option<Uuid>>() {
-                if deleted_ids.contains(&pid) {
-                    sqlx::query(
-                        r#"INSERT INTO "DeletedProject" ("_id", "version", "projectId", "projectName", "projectDeletedAt")
-                           VALUES ($1, 1, $2, 'EE Logged Proj', now())"#,
-                    )
-                    .bind(Uuid::new_v4())
-                    .bind(pid)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| DbError::Database(e.to_string()))?;
-                }
-            }
-        }
         Ok(())
     }
 }
@@ -5314,14 +5313,13 @@ impl ModelHooks for MarketplaceProjectDeleteSpyHooks {
 /// - `POST /project/:id/delete-project` deletes through `PgService::delete_by`, firing both
 ///   `ProjectHooks` and Enterprise `ProjectBillingHooks` (`on_before_delete` / `on_delete_success`).
 /// - DB deletion completes BEFORE Stripe subscription cancellation (`project_exists=false`).
-/// - `DeletedProject` is recorded unconditionally (even with `billing_enabled = false`), never
-///   duplicated when Enterprise hooks already insert a row, and always preserves `deletionReason`.
+/// - The Enterprise hooks are told why the project goes. The community server itself keeps
+///   nothing of it in `DeletedProject`, whether it bills or not (#17870).
 /// - Plan cache (`forget_current_plan`) and realtime `AccessChange` (`ProjectBlockChanged` +
 ///   `PermissionsChanged`) are invalidated on delete.
-/// - If `on_before_delete` refuses deletion, Stripe is NEVER cancelled and `DeletedProject` is
-///   NEVER recorded.
+/// - If `on_before_delete` refuses deletion, Stripe is NEVER cancelled.
 #[tokio::test]
-async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_records_deleted_project_and_invalidates_caches(
+async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_and_invalidates_caches(
 ) -> TestResult {
     let (_db, pool) = or_skip!(fresh_pool().await?);
     let owner_id = Uuid::new_v4();
@@ -5375,7 +5373,6 @@ async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_r
             pool: pool.clone(),
             timeline: Arc::clone(&timeline_a),
             refuse_before_delete: false,
-            write_ee_deleted_project_row: true,
         }),
     )?;
     let pg_svc_a = Arc::new(PgService::new(
@@ -5449,7 +5446,7 @@ async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_r
     assert_eq!(
         *timeline_a.lock(),
         vec![
-            "ee:before_delete:project_exists=true".to_string(),
+            "ee:before_delete:project_exists=true:why=Switching provider".to_string(),
             "stripe:cancel:sub_flat_a:project_exists=false".to_string(),
             "stripe:cancel:sub_metered_a:project_exists=false".to_string(),
             "ee:after_delete".to_string(),
@@ -5466,16 +5463,8 @@ async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_r
         user_id: None,
         project_id: Some(pid_a.clone()),
     }));
-    // Exactly ONE DeletedProject row (no duplicate with EE hook) AND deletionReason backfilled!
-    let deleted_rows_a: Vec<(Option<String>,)> =
-        sqlx::query_as(r#"SELECT "deletionReason" FROM "DeletedProject" WHERE "projectId" = $1"#)
-            .bind(proj_a)
-            .fetch_all(&pool)
-            .await?;
-    assert_eq!(deleted_rows_a.len(), 1);
-    assert_eq!(deleted_rows_a[0].0.as_deref(), Some("Switching provider"));
 
-    // --- Scenario B: billing_enabled = false STILL records DeletedProject with deletionReason ---
+    // --- Scenario B: billing_enabled = false ---
     let proj_b = Uuid::new_v4();
     let pid_b = proj_b.to_string();
     sqlx::query(
@@ -5542,15 +5531,6 @@ async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_r
     )
     .await?;
     assert_eq!(st, StatusCode::OK, "{body}");
-    let deleted_rows_b: Vec<(Option<String>, Option<Uuid>)> = sqlx::query_as(
-        r#"SELECT "deletionReason", "projectDeletedByUserId" FROM "DeletedProject" WHERE "projectId" = $1"#,
-    )
-    .bind(proj_b)
-    .fetch_all(&pool)
-    .await?;
-    assert_eq!(deleted_rows_b.len(), 1);
-    assert_eq!(deleted_rows_b[0].0.as_deref(), Some("Self-hosted cleanup"));
-    assert_eq!(deleted_rows_b[0].1, Some(owner_id));
     assert_eq!(*forgotten_b.lock(), vec![pid_b.clone()]);
     assert!(announcer_b
         .changes
@@ -5611,7 +5591,6 @@ async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_r
             pool: pool.clone(),
             timeline: Arc::clone(&timeline_c),
             refuse_before_delete: true,
-            write_ee_deleted_project_row: false,
         }),
     )?;
     let pg_svc_c = Arc::new(PgService::new(
@@ -5651,15 +5630,13 @@ async fn delete_project_routes_through_pg_service_hooks_orders_stripe_after_db_r
     assert!(still_alive, "refused delete must leave project row intact");
     assert_eq!(
         *timeline_c.lock(),
-        vec!["ee:before_delete:project_exists=true".to_string()],
+        vec!["ee:before_delete:project_exists=true:why=not said".to_string()],
         "Stripe cancel and after_delete must NEVER run when before_delete refuses"
     );
-    let logged_c: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "DeletedProject" WHERE "projectId" = $1"#)
-            .bind(proj_c)
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(logged_c, 0);
+    let kept: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "DeletedProject""#)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(kept, 0);
 
     Ok(())
 }

@@ -9,6 +9,7 @@ mod security_playbooks;
 pub use public_notes::PublicNoteApprovals;
 pub use security_playbooks::SecurityPlaybookApprovals;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -16,22 +17,24 @@ use axum::Router;
 use chrono::Utc;
 use ou_ai::unified_approval::{
     clean_reason, compute_approval_fingerprint, private_record_refusal, reaches_private_record,
-    row_text, row_time, subject_type, truncate_text, ApprovalContext, ApprovalError,
+    row_text, row_time, subject_type, truncate_text, ApprovalContext, ApprovalError, ApprovalPage,
     ApprovalSource, AskAiApprovals, AutoRemediationApprovals, UnifiedApprovalDecisionAction,
     UnifiedApprovalDecisionRequest, UnifiedApprovalDecisionResult, UnifiedApprovalEngine,
     UnifiedApprovalItem, UnifiedApprovalRiskLevel, UnifiedApprovalState, UnifiedApprovalStatus,
-    PREVIEW_MAX_LENGTH,
+    APPROVAL_NOT_FOUND_MESSAGE, PREVIEW_MAX_LENGTH,
 };
 use ou_ai::AiError;
 use ou_db_pg::server_products::{ProductKey, ServerProducts};
-use ou_db_pg::{DatabaseRequestType, PgService};
+use ou_db_pg::{DatabaseRequestType, FindBy, PgService};
+use ou_domain_incidents::public_note_approvals::PublicNoteAsks;
 use ou_model_hooks::runbook_access::{reaches_runbook, RUNBOOK_ADVANCE_GRANULAR_PERMISSIONS};
 use ou_runbook::{
     get_runbook_step_wait, EngineError, ManualStepAction, PgRunbookStore, RunbookExecutionEngine,
     RunbookStepExecutionState, RunbookStepWait,
 };
 use ou_workflow::{
-    ApprovalDecision, ApprovalRecord, ApprovalStatus, WorkflowEngine, WorkflowError,
+    refused_approvals, ApprovalDecision, ApprovalRecord, ApprovalStatus, WorkflowEngine,
+    WorkflowError,
 };
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
@@ -63,7 +66,6 @@ const RUN_NOT_FOUND_MESSAGE: &str =
     "OneUptime could not find this runbook run. It may have been deleted.";
 const STEP_NOT_FOUND_MESSAGE: &str = "OneUptime could not find this step in its runbook run. Refresh the run to see the steps waiting for approval.";
 const STEP_CHANGED_MESSAGE: &str = "This runbook step changed since it was shown to you, so nothing was updated. Refresh and review the latest version.";
-const RUN_CHANGED_MESSAGE: &str = "This execution changed while your request was being handled, so nothing was updated. Someone may have just acted on it — refresh and try again.";
 const SOURCE_RECORD_FORMAT_MESSAGE: &str =
     "Runbook step approval sourceRecordId must have the format \"<executionId>:<stepId>\".";
 
@@ -334,9 +336,13 @@ fn normalize_step(
         .or_else(|| runbook_id.clone());
     item.subject_name = Some(runbook_name);
     item.action_preview = Some(truncate_text(&wait_description, PREVIEW_MAX_LENGTH));
-    item.deep_link_path = Some(format!(
-        "/dashboard/{project_id}/runbooks/executions/{execution_id}"
-    ));
+    item.deep_link_path = runbook_id.as_deref().map(|runbook| {
+        ApprovalPage::RunbookRun {
+            runbook,
+            run: &execution_id,
+        }
+        .path(&project_id)
+    });
     let mut metadata = Map::new();
     metadata.insert("executionId".to_string(), json!(execution_id));
     metadata.insert("stepId".to_string(), json!(step_id));
@@ -359,6 +365,10 @@ fn normalize_step(
     Some(item)
 }
 
+/// What a person is told whose step went on in no queue.
+const NOT_QUEUED_MESSAGE: &str =
+    "The runbook run could not be queued to go on, so the step was left waiting. Please try again.";
+
 /// A refusal of the runbook engine, in Node's words where Node had its own.
 fn engine_refusal(error: EngineError) -> ApprovalError {
     match error {
@@ -367,11 +377,13 @@ fn engine_refusal(error: EngineError) -> ApprovalError {
         EngineError::ProjectMismatch => {
             ApprovalError::not_authorized("You are not authorized to access this project's data.")
         }
-        EngineError::Conflict(_) => ApprovalError::bad_data(RUN_CHANGED_MESSAGE),
-        EngineError::QueueDispatchFailed(error) => ApprovalError::Ai(AiError::Internal(format!(
-            "The runbook run could not be queued to go on, so the step was left waiting: {error}"
-        ))),
-        other => ApprovalError::Ai(AiError::Internal(other.to_string())),
+        EngineError::Conflict(why) => ApprovalError::bad_data(why),
+        EngineError::QueueDispatchFailed(error) => {
+            tracing::error!(%error, "a runbook run could not be queued to go on");
+            ApprovalError::Ai(AiError::Failed(NOT_QUEUED_MESSAGE.to_string()))
+        }
+        EngineError::Storage(why) => ApprovalError::Ai(AiError::Internal(why)),
+        said => ApprovalError::Ai(AiError::Failed(said.to_string())),
     }
 }
 
@@ -580,39 +592,83 @@ impl ApprovalSource for RunbookStepApprovals {
 // Workflow approval steps (`WorkflowApprovalAdapter`)
 // ============================================================================
 
-/// Who may approve or reject a workflow's Request Approval step
-/// (`WORKFLOW_APPROVAL_DECIDE_PERMISSIONS`: `WORKFLOW_RUN_PERMISSIONS` and its wildcard).
-const WORKFLOW_APPROVAL_DECIDE_PERMISSIONS: [&str; 6] = [
-    "ProjectOwner",
-    "ProjectAdmin",
-    "EditWorkflow",
-    "WorkflowAdmin",
-    "WorkflowMember",
-    "EditAllOperationalResources",
-];
-/// A refused decision (`WORKFLOW_APPROVAL_DECIDE_DENIED_MESSAGE`).
-const WORKFLOW_APPROVAL_DECIDE_DENIED_MESSAGE: &str =
-    "You do not have permission to approve or reject workflow approval steps in this project.";
-
 /// Workflow runs waiting at a Request Approval step, decided through the workflow engine: the
 /// decision is recorded, and a decided request resumes its run on its Approved or Rejected port.
+/// A person sees the requests of the workflows they may open, and decides those of the ones they
+/// may run by hand.
 #[derive(Debug, Clone)]
 pub struct WorkflowApprovals {
+    service: Arc<PgService>,
     engine: Arc<WorkflowEngine>,
 }
 
 impl WorkflowApprovals {
-    /// Over `engine`'s approval requests.
-    pub fn new(engine: Arc<WorkflowEngine>) -> Self {
-        Self { engine }
+    /// Over `engine`'s approval requests, whose workflows are read through `service`, as the
+    /// caller may read them.
+    pub fn new(service: Arc<PgService>, engine: Arc<WorkflowEngine>) -> Self {
+        Self { service, engine }
     }
 
-    fn can_read(context: &ApprovalContext) -> bool {
-        context.holds_table_permission("Workflow", DatabaseRequestType::Read)
+    /// The workflows `records` are of that the caller may open, each with why they may not
+    /// decide its requests, if they may not. One that was deleted is opened by nobody.
+    async fn opened_workflows(
+        &self,
+        context: &ApprovalContext,
+        records: &[ApprovalRecord],
+    ) -> Result<BTreeMap<String, Option<String>>, ApprovalError> {
+        let ids: BTreeSet<String> = records
+            .iter()
+            .map(|record| record.workflow_id.to_lowercase())
+            .filter(|id| Uuid::parse_str(id).is_ok())
+            .collect();
+        let can_read = context.holds_table_permission("Workflow", DatabaseRequestType::Read);
+        if ids.is_empty() || !can_read {
+            return Ok(BTreeMap::new());
+        }
+        let table = ou_db_pg::find_table("Workflow")
+            .ok_or_else(|| AiError::Internal("Workflow is not a known table".to_string()))?;
+        let query = Map::from_iter([
+            ("projectId".to_string(), json!(context.project_id)),
+            (
+                "_id".to_string(),
+                json!({ "_type": "Includes", "value": ids }),
+            ),
+        ]);
+        let mut read = FindBy::new(query, context.props.clone());
+        read.select = Some(Map::from_iter([("_id".to_string(), Value::Bool(true))]));
+        read.limit = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let found = self.service.find_with(table, read).await?;
+        let opened: BTreeSet<String> = found
+            .rows
+            .iter()
+            .filter_map(|workflow| row_text(workflow, "_id"))
+            .collect();
+        let mut refused = refused_approvals(self.engine.store.as_ref(), &context.props, &opened)
+            .await
+            .map_err(workflow_refusal)?;
+        Ok(opened
+            .into_iter()
+            .map(|id| {
+                let refusal = refused.remove(&id);
+                (id, refusal)
+            })
+            .collect())
     }
 
-    fn can_decide(context: &ApprovalContext) -> bool {
-        context.holds_any(&WORKFLOW_APPROVAL_DECIDE_PERMISSIONS)
+    /// `records` as the inbox shows them to the caller: those of the workflows they may open.
+    async fn shown(
+        &self,
+        context: &ApprovalContext,
+        records: &[ApprovalRecord],
+    ) -> Result<Vec<UnifiedApprovalItem>, ApprovalError> {
+        let opened = self.opened_workflows(context, records).await?;
+        Ok(records
+            .iter()
+            .filter_map(|record| {
+                let refusal = opened.get(&record.workflow_id.to_lowercase())?;
+                Some(normalize_record(record, context, refusal.as_deref()))
+            })
+            .collect())
     }
 }
 
@@ -624,7 +680,8 @@ fn workflow_refusal(error: WorkflowError) -> ApprovalError {
             ApprovalError::not_authorized(message)
         }
         WorkflowError::NotFound(message) => ApprovalError::not_found(message),
-        other => ApprovalError::Ai(AiError::Internal(other.to_string())),
+        WorkflowError::Internal(why) => ApprovalError::Ai(AiError::Internal(why)),
+        said => ApprovalError::Ai(AiError::Failed(said.to_string())),
     }
 }
 
@@ -638,8 +695,13 @@ const fn unified_status(status: ApprovalStatus) -> UnifiedApprovalStatus {
     }
 }
 
-/// A request as the inbox shows it (`normalizeRecord`).
-fn normalize_record(record: &ApprovalRecord, context: &ApprovalContext) -> UnifiedApprovalItem {
+/// A request as the inbox shows it to somebody who may open its workflow, and may decide it but
+/// for a `refusal` (`normalizeRecord`).
+fn normalize_record(
+    record: &ApprovalRecord,
+    context: &ApprovalContext,
+    refusal: Option<&str>,
+) -> UnifiedApprovalItem {
     let mut item = UnifiedApprovalItem::new(
         UnifiedApprovalEngine::Workflow,
         &record.approval_id,
@@ -687,11 +749,7 @@ fn normalize_record(record: &ApprovalRecord, context: &ApprovalContext) -> Unifi
         metadata.insert("workflowName".to_string(), json!(name));
     }
     item.metadata = Some(metadata);
-    item.set_eligibility(
-        context,
-        Some(WorkflowApprovals::can_decide(context)),
-        Some(WORKFLOW_APPROVAL_DECIDE_DENIED_MESSAGE),
-    );
+    item.set_eligibility(context, Some(refusal.is_none()), refusal);
     item
 }
 
@@ -706,19 +764,16 @@ impl ApprovalSource for WorkflowApprovals {
         context: &ApprovalContext,
         limit: usize,
     ) -> Result<Vec<UnifiedApprovalItem>, ApprovalError> {
-        if !Self::can_read(context) {
-            return Ok(Vec::new());
-        }
+        // Every one that waits, for the newest may be of workflows the caller may not open.
         let records = self
             .engine
             .approval_store
-            .list_pending(&context.project_id, context.now, limit)
+            .list_pending(&context.project_id, context.now, usize::MAX)
             .await
             .map_err(workflow_refusal)?;
-        Ok(records
-            .iter()
-            .map(|record| normalize_record(record, context))
-            .collect())
+        let mut items = self.shown(context, &records).await?;
+        items.truncate(limit);
+        Ok(items)
     }
 
     async fn find(
@@ -726,16 +781,13 @@ impl ApprovalSource for WorkflowApprovals {
         context: &ApprovalContext,
         source_record_id: &str,
     ) -> Result<Option<UnifiedApprovalItem>, ApprovalError> {
-        if !Self::can_read(context) {
-            return Ok(None);
-        }
         let record = self
             .engine
             .approval_store
             .get(&context.project_id, source_record_id)
             .await
             .map_err(workflow_refusal)?;
-        Ok(record.map(|record| normalize_record(&record, context)))
+        Ok(self.shown(context, record.as_slice()).await?.pop())
     }
 
     async fn decide(
@@ -745,10 +797,17 @@ impl ApprovalSource for WorkflowApprovals {
         request: &UnifiedApprovalDecisionRequest,
         _current: &UnifiedApprovalItem,
     ) -> Result<UnifiedApprovalDecisionResult, ApprovalError> {
-        if !Self::can_decide(context) {
-            return Err(ApprovalError::not_authorized(
-                WORKFLOW_APPROVAL_DECIDE_DENIED_MESSAGE,
-            ));
+        let asked = self
+            .engine
+            .approval_store
+            .get(&context.project_id, source_record_id)
+            .await
+            .map_err(workflow_refusal)?;
+        let workflow = self.opened_workflows(context, asked.as_slice()).await?;
+        match workflow.into_values().next() {
+            None => return Err(ApprovalError::not_found(APPROVAL_NOT_FOUND_MESSAGE)),
+            Some(Some(refusal)) => return Err(ApprovalError::not_authorized(refusal)),
+            Some(None) => {}
         }
         let dismiss = request.action == UnifiedApprovalDecisionAction::Dismiss;
         let record = self
@@ -822,6 +881,8 @@ pub struct ApprovalInboxParts {
     pub runbook_engine: Arc<RunbookExecutionEngine>,
     /// The workflow engine, recording decisions and resuming runs.
     pub workflow_engine: Arc<WorkflowEngine>,
+    /// Decides public notes, as their pages do.
+    pub public_note_asks: PublicNoteAsks,
     /// The products switched off on this server.
     pub products: ServerProducts,
     /// Workspace messaging engine used to edit kept remediation fix cards in place (`#15545`).
@@ -866,11 +927,14 @@ pub fn approval_inbox_state(
             .with_server_products(parts.products.clone()),
         ))
         .with_source(Arc::new(
-            PublicNoteApprovals::new(parts.pool, Arc::clone(&parts.service))
+            PublicNoteApprovals::new(Arc::clone(&parts.service), parts.public_note_asks)
                 .with_server_products(parts.products),
         ))
         .with_source(Arc::new(ask_ai))
-        .with_source(Arc::new(WorkflowApprovals::new(parts.workflow_engine)))
+        .with_source(Arc::new(WorkflowApprovals::new(
+            parts.service,
+            parts.workflow_engine,
+        )))
 }
 
 /// The inbox's routes, under `/api`.
@@ -919,6 +983,27 @@ mod tests {
         );
     }
 
+    /// What went wrong inside is for the log (`AiError::Internal`): who
+    /// approves reads only what is meant for them (#17624).
+    #[test]
+    fn a_failure_of_the_servers_own_keeps_its_reason_for_the_log() {
+        let why = "relation \"Runbook\" does not exist";
+        for error in [
+            engine_refusal(EngineError::Storage(why.into())),
+            workflow_refusal(WorkflowError::Internal(why.into())),
+        ] {
+            assert!(
+                matches!(&error, ApprovalError::Ai(AiError::Internal(kept)) if kept == why),
+                "{error}"
+            );
+        }
+        let not_queued = engine_refusal(EngineError::QueueDispatchFailed(why.into()));
+        assert!(
+            matches!(&not_queued, ApprovalError::Ai(AiError::Failed(said)) if said == NOT_QUEUED_MESSAGE),
+            "{not_queued}"
+        );
+    }
+
     #[test]
     fn approval_inbox_helpers_cover_truthiness_refusals_statuses_and_normalization() {
         assert!(!is_truthy(&Value::Null));
@@ -941,7 +1026,11 @@ mod tests {
         let _ = engine_refusal(EngineError::ExecutionNotFound);
         let _ = engine_refusal(EngineError::StepNotFound);
         let _ = engine_refusal(EngineError::ProjectMismatch);
-        let _ = engine_refusal(EngineError::Conflict("v".into()));
+        let why = "Step \"Restart the queue\" is already Completed.";
+        assert_eq!(
+            engine_refusal(EngineError::Conflict(why.into())).to_string(),
+            ApprovalError::bad_data(why).to_string()
+        );
         let _ = engine_refusal(EngineError::QueueDispatchFailed("q".into()));
         let _ = engine_refusal(EngineError::NoSteps);
 
@@ -1041,7 +1130,7 @@ mod tests {
             revision: 1,
             other_fields: Map::new(),
         };
-        let norm = normalize_record(&expired_rec, &ctx);
+        let norm = normalize_record(&expired_rec, &ctx, None);
         assert_eq!(norm.status, UnifiedApprovalStatus::Expired);
     }
 }

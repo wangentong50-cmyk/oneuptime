@@ -309,8 +309,8 @@ impl GenAiTelemetrySink for TracingGenAiTelemetrySink {
             duration_recorded = record_duration,
             input_tokens,
             output_tokens,
-            cache_read_tokens,
-            cache_creation_tokens,
+            cached_tokens = cache_read_tokens,
+            cache_writes = cache_creation_tokens,
             "gen_ai metrics recorded"
         );
     }
@@ -689,9 +689,9 @@ impl LlmCallTelemetry {
                 ou_db_pg::DbError::Conflict(_) => "ConflictException".to_string(),
                 ou_db_pg::DbError::TooManyRequests(_) => "TooManyRequestsException".to_string(),
                 ou_db_pg::DbError::QueryTimeout(_) => "TimeoutException".to_string(),
-                ou_db_pg::DbError::Database(_) | ou_db_pg::DbError::ServiceUnavailable(_) => {
-                    "_OTHER".to_string()
-                }
+                ou_db_pg::DbError::Database(_)
+                | ou_db_pg::DbError::Failed(_)
+                | ou_db_pg::DbError::ServiceUnavailable(_) => "_OTHER".to_string(),
             },
         }
     }

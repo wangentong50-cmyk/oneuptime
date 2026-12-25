@@ -123,10 +123,8 @@ impl DomainReach for LiveDomainReach {
         let parsed = Url::parse(url).map_err(|err| format!("{target_label} address: {err}"))?;
         let addresses = self.allowed_addresses(&parsed, target_label).await?;
         let policy = SsrfPolicy {
-            allowed_protocols: vec!["http".to_string(), "https".to_string()],
-            allow_private_networks: !self.block_private_addresses,
-            allowlist: Vec::new(),
             opaque_errors: true,
+            ..SsrfPolicy::egress(self.block_private_addresses)
         };
         let retry = RetryConfig {
             max_attempts: 1,
@@ -140,7 +138,7 @@ impl DomainReach for LiveDomainReach {
             resolved_ips: addresses,
             headers: HeaderMap::new(),
             body: None,
-            certificate_check: CertificateCheck::Required,
+            certificate_check: CertificateCheck::of_process(),
             tls_options: TlsOptions::default(),
         };
         // The whole request, held to its time: the client's own limit counts each address it

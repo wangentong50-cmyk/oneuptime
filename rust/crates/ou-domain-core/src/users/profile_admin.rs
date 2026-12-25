@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::account_emails::{admin_profile_updated_email_content, tell_owner};
+use ou_db_pg::typed_values::phone;
+use ou_db_pg::{check_text_length, DbError};
 use ou_notifications::email_service::{EmailSendOptions, OutgoingEmail};
 use ou_notifications::email_templates::EmailEnvelope;
 
@@ -112,7 +114,8 @@ pub(super) async fn post_reauthentication(
     let session = session_of(&props, ReauthenticationPurpose::OwnSignIn)?;
     let proof = Proof::from_body(&payload);
     let client = client_ip(&state, &headers, peer);
-    let until = reauthentication::confirm(&state, &session, &proof, &client).await?;
+    let origin = state.request_origins.read(&headers, peer);
+    let until = reauthentication::confirm(&state, &session, &proof, &client, &origin).await?;
     Ok(no_cache_json(
         json!({ "confirmedUntil": iso_millis(until) }),
     ))
@@ -436,13 +439,21 @@ pub(super) async fn bulk_update_profiles(
         .and_then(|s| Uuid::parse_str(s.trim()).ok());
     let actor_description = describe_bulk_actor(&state, props.user_id.as_deref()).await;
 
-    for row in parsed.rows {
+    for mut row in parsed.rows {
         if !is_valid_import_email(&row.email) {
             outcome.push_error(&row, "Invalid email address.".to_string());
             continue;
         }
+        match row.phone.as_deref().map(phone).transpose() {
+            Ok(number) => row.phone = number,
+            Err(refusal) => {
+                outcome.push_error(&row, refusal);
+                continue;
+            }
+        }
         if let Some(ref tz) = row.timezone {
-            if Tz::from_str(tz.trim()).is_err() {
+            // As spelled in the list a person's zone is chosen from (`validTimezones`).
+            if !Tz::from_str(tz.trim()).is_ok_and(|zone| zone.name() == tz.trim()) {
                 outcome.push_error(
                     &row,
                     format!(
@@ -518,6 +529,14 @@ impl BulkProfileImportOutcome {
     }
 }
 
+/// Refuses a row with a text longer than an account takes: this import writes with SQL of its own.
+fn check_profile_lengths(texts: [(&str, Option<&str>); 4]) -> Result<(), DbError> {
+    texts
+        .into_iter()
+        .filter_map(|(column, text)| Some((column, text?)))
+        .try_for_each(|(column, text)| check_text_length("User", column, text))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_bulk_profile_row_pg(
     state: &CoreDomainState,
@@ -588,6 +607,15 @@ async fn apply_bulk_profile_row_pg(
             outcome.skipped_count += 1;
             return Ok(());
         }
+        if let Err(refusal) = check_profile_lengths([
+            ("name", new_name),
+            ("companyPhoneNumber", new_phone),
+            ("timezone", new_tz),
+            ("language", new_lang),
+        ]) {
+            outcome.push_error(row, refusal.to_string());
+            return Ok(());
+        }
 
         let res = sqlx::query(
             r#"UPDATE "User"
@@ -637,6 +665,15 @@ async fn apply_bulk_profile_row_pg(
         .await
     {
         outcome.push_error(row, err.to_string());
+        return Ok(());
+    }
+    if let Err(refusal) = check_profile_lengths([
+        ("name", row.name.as_deref()),
+        ("companyPhoneNumber", row.phone.as_deref()),
+        ("timezone", row.timezone.as_deref()),
+        ("language", normalized_language),
+    ]) {
+        outcome.push_error(row, refusal.to_string());
         return Ok(());
     }
     let new_id = Uuid::new_v4();

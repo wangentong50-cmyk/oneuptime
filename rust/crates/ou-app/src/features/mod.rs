@@ -28,19 +28,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, get_service};
 use axum::{Json, Router};
 use ou_admin::admin_log_level::{DynamicLogLevelController, RaisedLogsOf};
+use ou_admin::delivery_ledger::{self, DeliveryLedger};
 use ou_admin::process_registry;
-use ou_admin::{fleet_processes, instance_changes};
+use ou_admin::{fleet_logs, fleet_processes, instance_changes};
 use ou_auth::crypto_tokens::TokenSigningKey;
 use ou_base_api::{attach_permission_hash_headers, AuthResolver, PgAuthResolver};
-use ou_cache::CacheBackend;
 use ou_config::{AppConfig, EnvSource, FeatureSet};
-use ou_db_ch::ClickHouseClient;
-use ou_domain_platform::security_data_arrivals::SecurityDataArrivals;
 use ou_ingest::rum_metrics::RumMetrics;
 use ou_mcp::event_broadcaster::McpEventBroadcaster;
-use ou_mcp::{McpApiClient, McpApiResponse, PgMcpAuditStore};
+use ou_mcp::{PgMcpAuditStore, RouterApiClient};
 use ou_monitor::incoming_jobs::{queue_jobs_of_left_waiting, PgMonitorIngestQueueSink};
 use ou_notifications::router::EmailEventSecrets;
+use ou_notifications::sending_health::forget_what_other_settings_showed;
 use ou_runtime::log_level::services_of;
 use ou_runtime::{GracefulShutdownBudget, StartupGate};
 use ou_telemetry::{OtlpIngestService, ProductionOtlpRuntime};
@@ -55,11 +54,13 @@ use tower::ServiceExt;
 
 use crate::assets::VendorAssets;
 use crate::boot::BootStep;
-use crate::database::{AppDatabase, MetricsBehind};
+use crate::cache_copy::CacheCopy;
+use crate::database::AppDatabase;
 use crate::datastores::Datastores;
 use crate::edition::Edition;
 use crate::enterprise::EnterpriseContext;
 use crate::frontend::FrontendHost;
+use crate::written_behind::{WrittenBehind, HANDED_ON_WITHIN};
 use crate::{auth, http, ingest, keys, realtime, workers, AppFiles};
 
 /// What the feature sets are built from.
@@ -108,6 +109,9 @@ pub struct Context<'a> {
     pub migrations: Option<&'a ou_admin::health_actions::MigrationsRunner>,
     /// Shared incoming-request Valkey/in-memory stores (`#14207`).
     pub incoming_request_stores: Option<&'a ingest::IncomingRequestStores>,
+    /// The MQTT broker of this process, when Telemetry is enabled: the same over TCP and over
+    /// WebSocket, so a device is known by its client id whichever way it connects.
+    pub mqtt_broker: Option<&'a Arc<ingest::MqttBroker>>,
 }
 
 /// What the feature sets are built from, kept until the boot mounts them.
@@ -139,6 +143,11 @@ pub struct Composition {
 
 /// The most of the shutdown budget that saying this process stops may take.
 const PROCESS_STOP_RECORD_BUDGET: Duration = Duration::from_millis(1500);
+/// How long the last warnings and errors of a stop may take to reach Valkey, though the drain
+/// used up its budget.
+const LAST_LOG_LINES_BUDGET: Duration = Duration::from_millis(500);
+/// The most of it that ending the MQTT connections may take.
+const MQTT_CLOSE_BUDGET: Duration = Duration::from_secs(2);
 
 /// Reserve kept from the overall shutdown budget for flushing OTLP WAL batches
 /// to ClickHouse after queue workers finish draining (`#14396`).
@@ -170,40 +179,8 @@ struct BackgroundHandles {
     log_level_refresh: Option<JoinHandle<()>>,
     /// What is written to ClickHouse behind the requests and checks that made it.
     written_behind: Option<WrittenBehind>,
-}
-
-/// What this process writes to ClickHouse behind whoever made it, and finishes before it stops.
-#[derive(Debug, Clone)]
-struct WrittenBehind {
-    /// The rows of monitors' logs and metrics.
-    clickhouse: ClickHouseClient,
-    /// The metrics of incidents, alerts and scheduled maintenance.
-    metrics: Option<MetricsBehind>,
-    /// The projects whose data it stored, which Valkey is told of.
-    arrivals: Option<SecurityDataArrivals>,
-}
-
-impl WrittenBehind {
-    /// Writes what is left within `budget`, and says what ClickHouse did not take.
-    async fn finish(&self, budget: Duration) {
-        let finished = tokio::time::timeout(budget, async {
-            // What a last incident changed is still being written when the last check is judged.
-            if let Some(metrics) = &self.metrics {
-                metrics.finish().await;
-            }
-            self.clickhouse.finish_behind().await;
-            if let Some(arrivals) = &self.arrivals {
-                arrivals.write().await;
-            }
-        });
-        if finished.await.is_err() {
-            tracing::warn!(
-                bytes = self.clickhouse.bytes_behind(),
-                records = self.metrics.as_ref().map_or(0, MetricsBehind::waiting),
-                "graceful shutdown: ClickHouse did not take the last monitor logs and metrics within budget, and they are lost"
-            );
-        }
-    }
+    /// The copy of what a server without Valkey counts, written last.
+    cache_copy: Option<CacheCopy>,
 }
 
 impl Drop for BackgroundHandles {
@@ -239,7 +216,8 @@ pub struct Started {
     /// The MCP closed-loop event broadcaster listening on Valkey Pub/Sub (`#13949`).
     mcp_broadcaster: OnceCell<Option<Arc<McpEventBroadcaster>>>,
     /// The production OTLP HTTP/gRPC runtime, with background WAL flusher
-    /// and queue-shedder refresher running; `None` without Telemetry or Valkey.
+    /// and queue-shedder refresher running; `None` in a process that neither takes
+    /// telemetry nor runs jobs.
     otlp: OnceCell<Option<Arc<ProductionOtlpRuntime>>>,
     /// The per-minute counts of the RUM applications, written as each minute
     /// ends and, all of them, as the server stops; `None` without Telemetry.
@@ -251,6 +229,9 @@ pub struct Started {
     background: Arc<Mutex<BackgroundHandles>>,
     /// One-time boot synchronization of custom role permission copies (`#14487`).
     custom_roles_synced: OnceCell<()>,
+    /// What the server's channels learned with settings it no longer sends with, forgotten once
+    /// (#17970).
+    sending_health_is_of_these_settings: OnceCell<()>,
     /// The log levels raised from the Admin Dashboard, read now and every 10
     /// seconds from then on (Node's `RaisedLogLevelStore.start`).
     log_levels: OnceCell<Arc<DynamicLogLevelController>>,
@@ -258,6 +239,8 @@ pub struct Started {
     cache_generations_pubsub: OnceCell<()>,
     /// What this process keeps of incoming requests (`#14207`).
     incoming_request_stores: OnceCell<ingest::IncomingRequestStores>,
+    /// What the process before this one counted, taken back, and copied from then on.
+    cache_copy: OnceCell<()>,
 }
 
 impl Composition {
@@ -269,7 +252,11 @@ impl Composition {
         let hooked = self.database.config().hooks.table_names();
         tracing::info!(tables = ?hooked, "the models' hooks are registered");
         workers::ensure_queue(&self.datastores.postgres).await?;
-        self.datastores.take_over_kept_values().await;
+        self.datastores.take_over_kept_values(&self.env).await;
+        self.started
+            .cache_copy
+            .get_or_init(|| self.go_on_counting())
+            .await;
         self.started
             .custom_roles_synced
             .get_or_init(|| async {
@@ -281,6 +268,18 @@ impl Composition {
                     tracing::warn!(
                         error = %err,
                         "startup custom role permission sync failed; continuing boot"
+                    );
+                }
+            })
+            .await;
+        self.started
+            .sending_health_is_of_these_settings
+            .get_or_init(|| async {
+                let pool = &self.datastores.postgres;
+                if let Err(error) = forget_what_other_settings_showed(pool, &self.env).await {
+                    tracing::warn!(
+                        %error,
+                        "Could not forget what the server's channels learned with other settings; the check of its credentials does it."
                     );
                 }
             })
@@ -364,6 +363,7 @@ impl Composition {
                     clickhouse: self.datastores.clickhouse.clone(),
                     metrics: self.database.metrics_behind(),
                     arrivals: self.database.security_data_arrivals(),
+                    postgres: self.datastores.postgres.clone(),
                 });
                 controller
             })
@@ -386,39 +386,15 @@ impl Composition {
                 }
             })
             .await?;
-        // Telemetry's ingest before the workers, so what a job reads of a cloud's metrics goes
-        // through it (#14927).
+        // The telemetry pipeline before the workers, so what their jobs bring goes through it: what
+        // is read of a cloud's metrics (#14927), and what the probes collect (#18216).
         let otlp = self
             .started
             .otlp
-            .get_or_try_init(|| async {
-                if self
-                    .config
-                    .enabled_features
-                    .contains(&FeatureSet::Telemetry)
-                {
-                    let runtime = Arc::new(ingest::build_otlp_runtime_for_composition(
-                        self,
-                        &signing_key,
-                    )?);
-                    // Through the telemetry writers when TELEMETRY_WRITER_URL names them (#14694).
-                    let delivery = ingest::wal_delivery_client(self, &signing_key)?;
-                    // What ClickHouse did not take as this process stops goes to another
-                    // replica, when TELEMETRY_WAL_HANDOFF_URL names them (#14872).
-                    if let Some(handoff) = ingest::wal_handoff(self, &signing_key)? {
-                        runtime.service.wal_writer.set_handoff(handoff);
-                    }
-                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                    let handles = runtime.spawn_background_tasks(delivery, shutdown_rx);
-                    let mut bg = self.started.background.lock().await;
-                    bg.otlp_shutdown = Some(shutdown_tx);
-                    bg.otlp_tasks = handles;
-                    Ok::<_, String>(Some(runtime))
-                } else {
-                    Ok(None)
-                }
-            })
-            .await?;
+            .get_or_try_init(|| self.start_otlp(&signing_key))
+            .await?
+            .as_ref()
+            .filter(|_| self.takes_telemetry());
         let incoming_request_stores = self.incoming_request_stores().await;
         // What the models' hooks, the jobs and OneUptime AI reach: the same in every role, and in
         // place before a job runs.
@@ -488,7 +464,7 @@ impl Composition {
             .started
             .rum_metrics
             .get_or_init(|| async {
-                let metrics = Arc::new(ingest::rum_metrics(&self.datastores, otlp.as_ref()?));
+                let metrics = Arc::new(ingest::rum_metrics(&self.datastores, otlp?));
                 let mut background = self.started.background.lock().await;
                 let shutdown = background.otlp_shutdown.as_ref()?.subscribe();
                 let writing = tokio::spawn(Arc::clone(&metrics).run(shutdown));
@@ -496,7 +472,7 @@ impl Composition {
                 Some(metrics)
             })
             .await;
-        let context = Context {
+        let mut context = Context {
             config: &self.config,
             env: &self.env,
             env_names: &self.env_names,
@@ -508,30 +484,80 @@ impl Composition {
             auth,
             workers: background_jobs.as_ref(),
             realtime: realtime.as_ref(),
-            otlp: otlp.as_ref(),
+            otlp,
             rum_metrics: rum_metrics.as_ref(),
             mcp_broadcaster: mcp_broadcaster.as_ref(),
             email_event_secrets,
             log_levels,
             migrations: self.migrations.as_ref(),
             incoming_request_stores: Some(&incoming_request_stores),
+            mqtt_broker: None,
         };
-        let _mqtt_broker = self
+        let mqtt_broker = self
             .started
             .mqtt_broker
             .get_or_try_init(|| async {
-                if self
-                    .config
-                    .enabled_features
-                    .contains(&FeatureSet::Telemetry)
-                {
+                if self.takes_telemetry() {
                     Ok::<_, String>(Some(ingest::build_mqtt_broker(&context)))
                 } else {
                     Ok(None)
                 }
             })
             .await?;
+        context.mqtt_broker = mqtt_broker.as_ref();
         Ok(mount_with(&context, Some(Arc::clone(shared))))
+    }
+
+    /// Whether this process takes telemetry itself, over its routes and its ports.
+    fn takes_telemetry(&self) -> bool {
+        self.config
+            .enabled_features
+            .contains(&FeatureSet::Telemetry)
+    }
+
+    /// The telemetry pipeline, running, of a process that takes telemetry or whose jobs bring some.
+    /// One that only runs jobs goes on without it where it cannot start, as these jobs page people.
+    async fn start_otlp(
+        &self,
+        signing_key: &TokenSigningKey,
+    ) -> Result<Option<Arc<ProductionOtlpRuntime>>, String> {
+        let takes_telemetry = self.takes_telemetry();
+        if !takes_telemetry && !self.config.enabled_features.contains(&FeatureSet::Workers) {
+            return Ok(None);
+        }
+        match self.run_otlp(signing_key).await {
+            Ok(runtime) => Ok(Some(runtime)),
+            Err(error) if takes_telemetry => Err(error),
+            Err(error) => {
+                tracing::error!(
+                    "What this process's jobs bring, such as the probes' collections, is stored without the projects' rules, retention and inventory: {error}"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn run_otlp(
+        &self,
+        signing_key: &TokenSigningKey,
+    ) -> Result<Arc<ProductionOtlpRuntime>, String> {
+        let runtime = Arc::new(ingest::build_otlp_runtime_for_composition(
+            self,
+            signing_key,
+        )?);
+        // Through the telemetry writers when TELEMETRY_WRITER_URL names them (#14694).
+        let delivery = ingest::wal_delivery_client(self, signing_key)?;
+        // What ClickHouse did not take as this process stops goes to another replica, when
+        // TELEMETRY_WAL_HANDOFF_URL names them (#14872).
+        if let Some(handoff) = ingest::wal_handoff(self, signing_key)? {
+            runtime.service.wal_writer.set_handoff(handoff);
+        }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handles = runtime.spawn_background_tasks(delivery, shutdown_rx);
+        let mut background = self.started.background.lock().await;
+        background.otlp_shutdown = Some(shutdown_tx);
+        background.otlp_tasks = handles;
+        Ok(runtime)
     }
 
     /// The raised log levels of this process ([`log_level_controller`]).
@@ -562,9 +588,8 @@ impl Composition {
             .clone()
     }
 
-    /// The shared production [`OtlpIngestService`], once Telemetry has mounted
-    /// (used by `oneuptime` to serve OTLP over gRPC on the exact same ingest
-    /// service as OTLP over HTTP).
+    /// The [`OtlpIngestService`] of this process, once it runs: what its routes and ports take
+    /// and what its jobs bring goes through the same one.
     pub fn otlp_service(&self) -> Option<Arc<OtlpIngestService>> {
         self.started
             .otlp
@@ -590,8 +615,19 @@ impl Composition {
         drain_handles(&self.started.background, budget).await
     }
 
+    /// Without Valkey, goes on with what the process before this one counted, and copies what
+    /// this one counts (#17579).
+    async fn go_on_counting(&self) {
+        if let Some(copy) = self.datastores.cache_copy(&self.env) {
+            copy.take_back().await;
+            self.started.background.lock().await.cache_copy = Some(copy.clone());
+            let gate = self.gate.clone();
+            tokio::spawn(copy.keep_up(async move { gate.wait_for_shutdown().await }));
+        }
+    }
+
     /// Says that this process runs, once its routes are mounted, as Node's
-    /// `packages/App/Index.ts` does: in Valkey, with its role, its host and
+    /// `packages/App/Index.ts` does: in the server's cache, with its role, its host and
     /// its release, every minute until it begins to shut down
     /// (`FleetProcessRegistry.start`), which OneUptime Health > Running
     /// processes lists; and in the change log, with the version it changed
@@ -606,47 +642,55 @@ impl Composition {
             git_sha: self.env.get_non_empty("GIT_SHA"),
             started_at: Some(chrono::Utc::now()),
         };
-        if let Some(valkey) = self.datastores.cache.clone() {
-            let gate = self.gate.clone();
-            tokio::spawn(fleet_processes::report_fleet_process(
-                Arc::clone(&valkey),
-                fleet_processes::FLEET_PROCESSES_KEY.to_string(),
-                report.clone(),
-                async move { gate.wait_for_shutdown().await },
-            ));
-            // And the ledger every message it sends is counted in, for
-            // OneUptime Health > Delivery (#14868): in a server process alone,
-            // as its record.
-            if process_registry::records_itself() {
-                ou_admin::delivery_ledger::install(ou_admin::delivery_ledger::DeliveryLedger::new(
-                    Arc::clone(&valkey),
+        let cache = self.datastores.app_cache();
+        let gate = self.gate.clone();
+        tokio::spawn(fleet_processes::report_fleet_process(
+            Arc::clone(&cache),
+            fleet_processes::FLEET_PROCESSES_KEY.to_string(),
+            report.clone(),
+            async move { gate.wait_for_shutdown().await },
+        ));
+        // And the ledger every message it sends is counted in, for
+        // OneUptime Health > Delivery (#14868): in a server process alone,
+        // as its record.
+        if process_registry::records_itself() {
+            delivery_ledger::install(DeliveryLedger::new(Arc::clone(&cache)));
+            // And its warnings and errors, for Diagnostic Logs to show every process's
+            // (`FleetLogStream.start`, #16999). A server without Valkey is one process, which
+            // shows its own.
+            if let Some(valkey) = self.datastores.cache.clone() {
+                fleet_logs::start(fleet_logs::FleetLogSender::new(
+                    valkey,
+                    ou_runtime::fleet_logs::this_process(),
+                    &report.role,
+                    &report.hostname,
                 ));
             }
-            // And the writes PostgreSQL refuses it for its full disk, for
-            // OneUptime Health to say on every process (#12766).
-            ou_db_pg::disk_full_writes::install(Arc::clone(&valkey) as Arc<dyn CacheBackend>);
-            // And the inserts ClickHouse refuses it for a reason no retry gets
-            // past, by table and reason (#12765).
-            ou_admin::clickhouse_insert_refusals::install(Arc::clone(&valkey));
-            // And its own record, as Node's `ProcessRegistry.start` (#14998): its
-            // view every ten seconds, which Health > Processes lists, and how
-            // each of its boots ended.
-            let gate = self.gate.clone();
-            process_registry::start(
-                process_registry::ProcessRegistry::new(
-                    process_registry::ProcessIdentity::new(
-                        app_role,
-                        &app_version(&self.env),
-                        &self.env,
-                        ou_admin::own_work::process_started_at(),
-                    ),
-                    process_registry::process_config(&self.env),
-                    valkey,
-                    process_registry::ProcessRegistryKeys::default(),
-                ),
-                async move { gate.wait_for_shutdown().await },
-            );
         }
+        // And the writes PostgreSQL refuses it for its full disk, for
+        // OneUptime Health to say on every process (#12766).
+        ou_db_pg::disk_full_writes::install(self.datastores.cache_backend());
+        // And the inserts ClickHouse refuses it for a reason no retry gets
+        // past, by table and reason (#12765).
+        ou_admin::clickhouse_insert_refusals::install(Arc::clone(&cache));
+        // And its own record, as Node's `ProcessRegistry.start` (#14998): its
+        // view every ten seconds, which Health > Processes lists, and how
+        // each of its boots ended.
+        let gate = self.gate.clone();
+        process_registry::start(
+            process_registry::ProcessRegistry::new(
+                process_registry::ProcessIdentity::new(
+                    app_role,
+                    &app_version(&self.env),
+                    &self.env,
+                    ou_admin::own_work::process_started_at(),
+                ),
+                process_registry::process_config(&self.env),
+                cache,
+                process_registry::ProcessRegistryKeys::default(),
+            ),
+            async move { gate.wait_for_shutdown().await },
+        );
         let pool = self.datastores.postgres.clone();
         let role = app_role.to_string();
         let version = app_version(&self.env);
@@ -736,7 +780,10 @@ impl Routes {
                     mounts.mounted.len(),
                     mounts.not_mounted.len()
                 );
-                routes.otlp_service.send_replace(composition.otlp_service());
+                let taken = composition
+                    .otlp_service()
+                    .filter(|_| composition.takes_telemetry());
+                routes.otlp_service.send_replace(taken);
                 routes.mqtt_broker.send_replace(composition.mqtt_broker());
                 routes.self_monitoring_db.send_replace(Some(
                     crate::own_telemetry::SelfMonitoringDbSource::from_env(
@@ -763,8 +810,10 @@ impl Routes {
     /// Awaits the background worker driver (allowing in-flight jobs to finish)
     /// and then signals and awaits OTLP WAL flushing within `budget` (`#14396`).
     /// First, that this process stops cleanly is written down before it
-    /// exits (#14998), so a restart is never read as a crash.
+    /// exits (#14998), so a restart is never read as a crash. Then the MQTT
+    /// connections end, while what their devices sent can still be stored.
     pub async fn drain_background_tasks(&self, budget: Duration) -> BackgroundDrainReport {
+        let shutdown_budget = GracefulShutdownBudget::start(budget);
         if let Some(registry) = process_registry::running() {
             let said = budget.min(PROCESS_STOP_RECORD_BUDGET);
             if tokio::time::timeout(said, registry.record_stopped())
@@ -774,7 +823,16 @@ impl Routes {
                 tracing::debug!("Could not record that this process stops in time");
             }
         }
-        drain_handles(&self.background, budget).await
+        if let Some(broker) = self.mqtt_broker() {
+            let limit = shutdown_budget.tier_budget(Duration::ZERO, Some(MQTT_CLOSE_BUDGET));
+            if tokio::time::timeout(limit, broker.close()).await.is_err() {
+                tracing::warn!("graceful shutdown: not every MQTT connection ended in time");
+            }
+        }
+        let report = drain_handles(&self.background, shutdown_budget.remaining()).await;
+        // What the drain warned of.
+        fleet_logs::send_the_last(LAST_LOG_LINES_BUDGET).await;
+        report
     }
 
     /// The shared production [`OtlpIngestService`], once Telemetry has mounted.
@@ -905,7 +963,7 @@ async fn drain_handles(
     budget: Duration,
 ) -> BackgroundDrainReport {
     let mut report = BackgroundDrainReport::default();
-    let (worker_driver, otlp_shutdown, otlp_tasks, written_behind) = {
+    let (worker_driver, otlp_shutdown, otlp_tasks, written_behind, cache_copy) = {
         let mut bg = background.lock().await;
         if let Some(refresh) = bg.log_level_refresh.take() {
             refresh.abort();
@@ -915,9 +973,17 @@ async fn drain_handles(
             bg.otlp_shutdown.take(),
             std::mem::take(&mut bg.otlp_tasks),
             bg.written_behind.take(),
+            bg.cache_copy.take(),
         )
     };
-    let shutdown_budget = GracefulShutdownBudget::start(budget);
+    // Handing on what ClickHouse does not take comes last, and needs its time even when the rest
+    // has used up its own.
+    let to_hand_on = if written_behind.is_some() {
+        HANDED_ON_WITHIN.min(budget / 4)
+    } else {
+        Duration::ZERO
+    };
+    let shutdown_budget = GracefulShutdownBudget::start(budget - to_hand_on);
 
     if let Some(mut driver) = worker_driver {
         report.workers_awaited = true;
@@ -1043,6 +1109,11 @@ async fn drain_handles(
         }
     }
 
+    // Nothing is sent any more: what a server without Valkey counted of it is complete.
+    if let Some(copy) = cache_copy {
+        copy.write_the_last().await;
+    }
+
     // Every SMPP session kept bound unbinds from its SMSC (`SmppConnectionPool.closeAll`, at
     // `ShutdownPriority.DataStores`): one dropped without an unbind leaves its SMSC holding the
     // bind until it times out, and some take no new one from the account meanwhile.
@@ -1057,7 +1128,7 @@ async fn drain_handles(
     // The monitors' last logs and metrics (`MonitorLogUtil`, `MonitorMetricBuffer`), and the
     // incidents'. Last, since with ClickHouse away this takes all the time that is left.
     if let Some(behind) = written_behind {
-        behind.finish(shutdown_budget.remaining()).await;
+        behind.finish(shutdown_budget.remaining(), to_hand_on).await;
     }
 
     report
@@ -1196,96 +1267,12 @@ pub struct Builder {
     frontend: Option<Arc<FrontendHost>>,
     report: FeatureMounts,
     /// The app's router once every router is mounted, for what calls the app's own routes.
-    app: AppRouterApiClient,
+    app: RouterApiClient,
     /// What every role shares ([`Builder::shared`]).
     shared: Option<Arc<SharedWiring>>,
     /// The identity routes' state, once the Identity feature set made it: the Enterprise
     /// module's sign-ins (Sign in from Vercel) sign people in with it.
     identity: Option<Arc<ou_auth::router::IdentityAppState>>,
-}
-
-/// The biggest answer an in-process call to the app's own routes reads.
-const APP_ROUTER_ANSWER_LIMIT: usize = 64 * 1024 * 1024;
-
-/// The app's own routes, called in process (Node's MCP server called the API over HTTP,
-/// `OneUptimeApiService`): the MCP tools that read what a route serves - a public status page,
-/// telemetry, a project's Setup Health - read it through the app's router, with the route's own
-/// checks (#14465). The router is set by `mount` once every router is mounted; a call before
-/// that is refused.
-#[derive(Debug, Clone, Default)]
-pub struct AppRouterApiClient {
-    router: Arc<std::sync::OnceLock<Router>>,
-}
-
-impl AppRouterApiClient {
-    /// Sends `method` to `path` through the app's router, with `body` as JSON when there is one,
-    /// and answers with what the route answered.
-    async fn send(
-        &self,
-        method: axum::http::Method,
-        path: &str,
-        body: Option<serde_json::Value>,
-        headers: &[(String, String)],
-    ) -> Result<McpApiResponse, String> {
-        let router = self
-            .router
-            .get()
-            .cloned()
-            .ok_or_else(|| "the server is still starting".to_owned())?;
-        let mut request = axum::http::Request::builder()
-            .method(method)
-            .uri(path)
-            .header(axum::http::header::ACCEPT, "application/json");
-        if body.is_some() {
-            request = request.header(axum::http::header::CONTENT_TYPE, "application/json");
-        }
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let request = request
-            .body(body.map_or_else(axum::body::Body::empty, |body| {
-                axum::body::Body::from(body.to_string())
-            }))
-            .map_err(|error| error.to_string())?;
-        let response = match router.oneshot(request).await {
-            Ok(response) => response,
-            Err(never) => match never {},
-        };
-        let status = response.status().as_u16();
-        let bytes = axum::body::to_bytes(response.into_body(), APP_ROUTER_ANSWER_LIMIT)
-            .await
-            .map_err(|error| error.to_string())?;
-        let body = if bytes.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
-            })
-        };
-        Ok(McpApiResponse { status, body })
-    }
-}
-
-#[async_trait::async_trait]
-impl McpApiClient for AppRouterApiClient {
-    async fn post_json(
-        &self,
-        path: &str,
-        body: serde_json::Value,
-        headers: &[(String, String)],
-    ) -> Result<McpApiResponse, String> {
-        self.send(axum::http::Method::POST, path, Some(body), headers)
-            .await
-    }
-
-    async fn get_json(
-        &self,
-        path: &str,
-        headers: &[(String, String)],
-    ) -> Result<McpApiResponse, String> {
-        self.send(axum::http::Method::GET, path, None, headers)
-            .await
-    }
 }
 
 impl Builder {
@@ -1399,7 +1386,7 @@ async fn answer_unrouted(frontend: Option<&FrontendHost>, request: Request) -> R
             return response;
         }
     }
-    http::not_found(&parts.method, &parts.uri)
+    http::not_found(&parts.uri)
 }
 
 /// A feature set's mounting.
@@ -1474,7 +1461,7 @@ fn mount_with(context: &Context<'_>, shared: Option<Arc<SharedWiring>>) -> (Rout
     ));
     // What calls the app's own routes calls this router. It holds the router that holds it,
     // which lives as long as the process does.
-    let _ = app.router.set(router.clone());
+    app.serve(router.clone());
     (router, report)
 }
 

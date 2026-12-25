@@ -1,17 +1,20 @@
 //! Telegram, WhatsApp, outgoing webhook, Slack send, and Teams send/webhook handlers.
 
 use super::sms_call_handlers::{keep_message_log, message_log_of, route_delivery, MessageLog};
+use super::whatsapp_reports::{note_whatsapp_health, tell_page_of_whatsapp};
 use super::*;
+use crate::delivery_reports::{count_whatsapp_report, whatsapp_delivery_status};
 use crate::email_log::clip_text;
 use crate::messaging_push::{
     is_valid_telegram_secret_token, send_signed_webhook_checked, verify_whatsapp_signature,
-    whatsapp_unknown_id_http_status, CertificateRefusal, TelegramClient, TelegramMessage,
-    WebhookCertificateCheck, WhatsAppDeliveryStatus, WhatsAppSending,
+    whatsapp_unknown_id_http_status, CertificateRefusal, MessagingError, TelegramClient,
+    TelegramMessage, WebhookCertificateCheck, WhatsAppDeliveryStatus, WhatsAppSending,
+    TELEGRAM_NOT_REACHED,
 };
 use crate::project_messaging::PaidMessagingChannel;
 use crate::router::stores::NewWebhookLog;
 use crate::rules::js_number;
-use crate::sending_health::{ServerSendingChannel, ServerSendingOutcome};
+use crate::sending_health::ServerSendingChannel;
 use crate::slack::{build_slack_blocks, SlackBlockInput};
 use crate::smtp_egress::SystemResolver;
 use crate::teams::TeamsCardButton;
@@ -21,6 +24,7 @@ use crate::webhook_target::allowed_webhook_target;
 use crate::whatsapp_store::{
     build_whatsapp_status_message, WhatsAppSentRecord, WhatsAppStatusTransition,
 };
+use crate::whose_failure::{went_out, FailedSend};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -183,16 +187,17 @@ pub(super) async fn handle_telegram_send(
     }
 }
 
-/// Validates a Telegram webhook URL (`https://`, not loopback/private unless explicitly allowed).
-fn validate_telegram_webhook_url(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|_| "Webhook URL must be a valid HTTPS URL.".to_owned())?;
+/// The address Telegram sends the bot's messages to (`validateTelegramWebhookUrl`), or what is
+/// wrong with it.
+fn validate_telegram_webhook_url(raw: &str) -> Result<String, &'static str> {
+    let Ok(parsed) = reqwest::Url::parse(raw.trim()) else {
+        return Err("Webhook URL must be a valid HTTPS address (for example, https://status.example.com/api/notification/telegram/webhook).");
+    };
     if parsed.scheme() != "https" {
-        return Err("Telegram requires an HTTPS webhook URL.".to_owned());
+        return Err("Telegram webhooks require an HTTPS URL. Turn on Poll Telegram for Messages instead, or configure HTTPS for your OneUptime server.");
     }
-    if parsed.host_str().unwrap_or("").is_empty() {
-        return Err("Webhook URL is missing a hostname.".to_owned());
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Webhook URL must not include embedded credentials.");
     }
     Ok(parsed.to_string())
 }
@@ -250,12 +255,8 @@ pub(super) async fn handle_telegram_connect(
     let client = telegram_client_for_state(&state);
     let identity = match client.verify_bot_token(&bot_token).await {
         Ok(id) => id,
-        Err(e) => {
-            return answers::exception_answer(
-                ExceptionCode::BadDataException,
-                &e.to_string(),
-                &request_id,
-            );
+        Err(why) => {
+            return answers::exception_answer(ExceptionCode::BadDataException, &why, &request_id);
         }
     };
     let existing = match &state.data_store {
@@ -288,7 +289,12 @@ pub(super) async fn handle_telegram_connect(
         }
     }
     if should_poll {
-        let _ = client.delete_webhook(&bot_token).await;
+        if let Err(why) = client.delete_webhook(&bot_token).await {
+            tracing::warn!(
+                why,
+                "Could not remove the Telegram bot's webhook while turning polling on"
+            );
+        }
     }
     (
         StatusCode::OK,
@@ -351,9 +357,7 @@ pub(super) async fn handle_telegram_verify_bot(
             })),
         )
             .into_response(),
-        Err(e) => {
-            answers::exception_answer(ExceptionCode::BadDataException, &e.to_string(), &request_id)
-        }
+        Err(why) => answers::exception_answer(ExceptionCode::BadDataException, &why, &request_id),
     }
 }
 
@@ -403,14 +407,14 @@ pub(super) async fn handle_telegram_register_webhook(
         );
     };
     let default_url = format!(
-        "{}/notification/telegram/webhook",
+        "{}/api/notification/telegram/webhook",
         state.twilio_public_base_url.trim_end_matches('/')
     );
     let requested_url = body_wire_str(&body, &["webhookUrl", "webhook_url"]).unwrap_or(default_url);
     let webhook_url = match validate_telegram_webhook_url(&requested_url) {
         Ok(u) => u,
-        Err(msg) => {
-            return answers::exception_answer(ExceptionCode::BadDataException, &msg, &request_id);
+        Err(why) => {
+            return answers::exception_answer(ExceptionCode::BadDataException, why, &request_id);
         }
     };
     let prev_secret = global_cfg.webhook_secret_token.clone();
@@ -432,7 +436,7 @@ pub(super) async fn handle_telegram_register_webhook(
     }
 
     let client = telegram_client_for_state(&state);
-    if let Err(e) = client
+    if let Err(why) = client
         .register_webhook(&bot_token, &webhook_url, &secret_token)
         .await
     {
@@ -446,11 +450,7 @@ pub(super) async fn handle_telegram_register_webhook(
                 )
                 .await;
         }
-        return answers::exception_answer(
-            ExceptionCode::BadDataException,
-            &e.to_string(),
-            &request_id,
-        );
+        return answers::exception_answer(ExceptionCode::BadDataException, &why, &request_id);
     }
 
     (
@@ -495,9 +495,7 @@ pub(super) async fn handle_telegram_webhook_info(
     let client = telegram_client_for_state(&state);
     match client.get_webhook_info(&bot_token).await {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
-        Err(e) => {
-            answers::exception_answer(ExceptionCode::BadDataException, &e.to_string(), &request_id)
-        }
+        Err(why) => answers::exception_answer(ExceptionCode::BadDataException, &why, &request_id),
     }
 }
 
@@ -556,28 +554,27 @@ pub(super) async fn handle_telegram_test(
         parse_mode: Some("HTML".to_owned()),
         disable_web_page_preview: Some(true),
     };
-    match client.send(&bot_token, &msg).await {
-        Ok(_) => {
-            if let Some(store) = &state.data_store {
-                let _ = store
-                    .record_server_sending_health(&ServerSendingOutcome::success(
-                        ServerSendingChannel::Telegram,
-                    ))
-                    .await;
-            }
-            (StatusCode::OK, Json(json!({}))).into_response()
-        }
+    let sent = client.send(&bot_token, &msg).await;
+    if let Some(store) = &state.data_store {
+        let channel = ServerSendingChannel::Telegram;
+        let outcome = match &sent {
+            Ok(_) => went_out(channel, &msg.to),
+            Err(error) => FailedSend::of_telegram(error).outcome(channel, &msg.to),
+        };
+        let _ = store.record_server_sending_health(&outcome).await;
+    }
+    match sent {
+        Ok(_) => (StatusCode::OK, Json(json!({}))).into_response(),
         Err(e) => {
-            if let Some(store) = &state.data_store {
-                let _ = store
-                    .record_server_sending_health(&ServerSendingOutcome::failure(
-                        ServerSendingChannel::Telegram,
-                        e.to_string(),
-                        None,
-                    ))
-                    .await;
-            }
-            provider_failure(&headers, &e)
+            // The test is there to find out why nothing arrives.
+            let why = match &e {
+                MessagingError::Provider { message, .. } => message.as_str(),
+                _ => {
+                    tracing::warn!(error = %e, "The Telegram test message got no answer");
+                    TELEGRAM_NOT_REACHED
+                }
+            };
+            answers::exception_answer(ExceptionCode::BadDataException, why, &request_id)
         }
     }
 }
@@ -1049,25 +1046,37 @@ pub(super) async fn handle_whatsapp_webhook_event(
             continue;
         };
         let status_message = build_whatsapp_status_message(item);
-        match state
+        let page = match state
             .whatsapp_statuses
             .transition_status(msg_id, next, status_message.as_deref())
             .await
         {
             Ok(WhatsAppStatusTransition::Updated(moved)) => {
                 updated += 1;
-                crate::delivery_reports::count_whatsapp_report(&moved, next, item);
+                count_whatsapp_report(&moved, next, item);
+                if whatsapp_delivery_status(moved.from).is_none() {
+                    note_whatsapp_health(&state, next, item).await;
+                }
+                moved.page
             }
-            Ok(WhatsAppStatusTransition::Stale) => {}
+            // The page could not be told of it before.
+            Ok(WhatsAppStatusTransition::Repeated { page }) => page,
+            Ok(WhatsAppStatusTransition::Stale) => None,
             Ok(WhatsAppStatusTransition::NotFound) => {
                 send_again |= whatsapp_status_age_secs(item, now_ms).is_some_and(|age| {
                     whatsapp_unknown_id_http_status(age, sending) == StatusCode::SERVICE_UNAVAILABLE
                 });
+                None
             }
             Err(error) => {
                 tracing::error!(message_id = %msg_id, %error, "Failed to transition WhatsApp status");
                 send_again = true;
+                None
             }
+        };
+        if let Err(error) = tell_page_of_whatsapp(&state, page, msg_id, next, item).await {
+            tracing::error!(message_id = %msg_id, %error, "A page could not be told what became of its WhatsApp message; Meta is asked to report it again.");
+            send_again = true;
         }
     }
     if send_again {
@@ -1342,7 +1351,8 @@ pub(super) async fn handle_outgoing_webhook_send(
     );
     let ips = match checked.await {
         Ok((_, ips)) => ips,
-        Err(msg) => {
+        Err(refusal) => {
+            let msg = refusal.words;
             delivery.end_as_sent(false);
             let log = build_webhook_log(
                 &body,
@@ -1373,6 +1383,7 @@ pub(super) async fn handle_outgoing_webhook_send(
     .await
     {
         Ok(checked) => {
+            let certificate_refusal = checked.certificate_refusal().cloned();
             let answer = checked.delivery;
             delivery.end_as_sent(answer.delivered);
             let host = reqwest::Url::parse(req.url.trim())
@@ -1385,7 +1396,7 @@ pub(super) async fn handle_outgoing_webhook_send(
                     "Success",
                     format!("Webhook delivered successfully (HTTP {code})."),
                 )
-            } else if let Some(ref cert_refusal) = checked.certificate_refusal {
+            } else if let Some(ref cert_refusal) = certificate_refusal {
                 (
                     "Error",
                     webhook_certificate_refusal_message(cert_refusal, &host),
@@ -1424,7 +1435,7 @@ pub(super) async fn handle_outgoing_webhook_send(
                 },
             );
             record_webhook_outcome(&state, &body, &log).await;
-            if checked.certificate_refusal.is_some() {
+            if certificate_refusal.is_some() {
                 return answers::exception_answer(
                     ExceptionCode::BadDataException,
                     &status_msg,

@@ -1,14 +1,16 @@
 //! What the jobs share that tell the owners of a monitor about it: whom they tell, and how.
 
-use crate::executors::owner_notifications::resolve_resource_owners;
-use crate::executors::support::ExecutorDeps;
+use crate::cron::HandlerError;
+use crate::executors::owner_notifications::{render_safe_markdown, resolve_resource_owners};
+use crate::executors::support::{failed, ExecutorDeps};
+use crate::monitor_destination::{monitor_destination_info, MonitorDestinationInfo};
 use crate::owner_words::{call, sms, OwnerPush};
 use crate::user_notifications::{
     NotificationAbout, NotificationChannelsScope, SendUserNotificationRequest,
     UserNotificationService, UserWhatsAppPayload,
 };
 use ou_notifications::email_templates::EmailEnvelope;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -22,6 +24,8 @@ pub(super) struct ToldMonitor {
     pub(super) name: String,
     pub(super) description: String,
     pub(super) monitor_type: String,
+    /// What it checks.
+    pub(super) checks: MonitorDestinationInfo,
     pub(super) project_name: String,
     /// Its page.
     pub(super) link: String,
@@ -41,24 +45,57 @@ pub(super) struct Notice {
     pub(super) whatsapp: Option<UserWhatsAppPayload>,
 }
 
-/// Tells the owners of the monitor what `notice` says of it, for `job_name`. What fails is
-/// logged: the monitor's own page says it too.
+/// What "MonitorProbesStatus.hbs" shows: `title`, and `probe_status` among the monitor's details.
+pub(super) fn probes_status_email(
+    monitor: &ToldMonitor,
+    title: &str,
+    probe_status: &str,
+) -> Map<String, Value> {
+    let description = render_safe_markdown(&monitor.description);
+    let mut vars = Map::new();
+    for (key, value) in [
+        ("title", title),
+        ("monitorName", &monitor.name),
+        ("currentStatus", probe_status),
+        ("projectName", &monitor.project_name),
+        ("monitorDescription", &description),
+        ("monitorViewLink", &monitor.link),
+        ("monitorDestination", &monitor.checks.monitor_destination),
+        ("requestType", &monitor.checks.request_type),
+        ("monitorType", &monitor.checks.monitor_type),
+    ] {
+        vars.insert(key.to_string(), json!(value));
+    }
+    if monitor.has_owners {
+        vars.insert("isOwner".to_string(), json!("true"));
+    }
+    vars
+}
+
+/// Tells the owners of the monitor what `notice` says of it, for `job_name`. When they cannot be
+/// read the job fails, and is run again.
 pub(super) async fn tell_owners(
     deps: &ExecutorDeps,
     job_name: &str,
     monitor_id: Uuid,
     notice: impl FnOnce(&ToldMonitor) -> Notice,
+) -> Result<(), HandlerError> {
+    let requests = requests(deps, monitor_id, notice).await.map_err(failed)?;
+    send(deps, job_name, monitor_id, &requests).await;
+    Ok(())
+}
+
+/// Sends the owners of the monitor their notices, for `job_name`. What fails is logged: the
+/// monitor's own page says it too.
+pub(super) async fn send(
+    deps: &ExecutorDeps,
+    job_name: &str,
+    monitor_id: Uuid,
+    requests: &[SendUserNotificationRequest],
 ) {
-    let requests = match requests(deps, monitor_id, notice).await {
-        Ok(requests) => requests,
-        Err(error) => {
-            tracing::error!(%monitor_id, %error, "{job_name}: could not read whom to tell");
-            return;
-        }
-    };
     let service = UserNotificationService::from_executor_deps(deps);
-    for request in &requests {
-        if let Err(error) = service.send_user_notification(request).await {
+    for request in requests {
+        if let Err(error) = service.start_user_notification(request).await {
             tracing::warn!(
                 %monitor_id,
                 user_id = %request.user_id,
@@ -69,14 +106,14 @@ pub(super) async fn tell_owners(
     }
 }
 
-/// The notice for each of the owners.
-async fn requests(
+/// What `notice` says of the monitor, for each of its owners.
+pub(super) async fn requests(
     deps: &ExecutorDeps,
     monitor_id: Uuid,
     notice: impl FnOnce(&ToldMonitor) -> Notice,
 ) -> Result<Vec<SendUserNotificationRequest>, sqlx::Error> {
     let Some(monitor) = sqlx::query(
-        r#"SELECT m."name", m."description", m."monitorType", m."projectId",
+        r#"SELECT m."name", m."description", m."monitorType", m."monitorSteps", m."projectId",
                   p."name" AS "projectName"
            FROM "Monitor" m
            INNER JOIN "Project" p ON p."_id" = m."projectId" AND p."deletedAt" IS NULL
@@ -94,6 +131,8 @@ async fn requests(
             .unwrap_or_default())
     };
     let project_id: Uuid = monitor.try_get("projectId")?;
+    let monitor_type = text("monitorType")?;
+    let steps: Option<Value> = monitor.try_get("monitorSteps")?;
     let (owners, are_project_owners) = resolve_resource_owners(
         &deps.pool,
         project_id,
@@ -107,7 +146,8 @@ async fn requests(
     let monitor = ToldMonitor {
         name: text("name")?,
         description: text("description")?,
-        monitor_type: text("monitorType")?,
+        checks: monitor_destination_info(Some(monitor_type.as_str()), steps.as_ref()),
+        monitor_type,
         project_name: text("projectName")?,
         link: format!(
             "{}/dashboard/{project_id}/monitors/{monitor_id}",

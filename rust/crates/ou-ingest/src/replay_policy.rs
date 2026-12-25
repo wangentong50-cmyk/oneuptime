@@ -2,18 +2,25 @@
 //! `SessionReplayGateCache` and the settings it reads, from the project's
 //! switch and the application's `RumApplication` row.
 //!
-//! A policy is kept a minute (`POLICY_CACHE_TTL_MS`), whatever it said. An
-//! application switched off is felt sooner, through the project's kill key
-//! (`replay:gate:off:<projectId>`), which the process that saved the switch
-//! sets and every process reads at most every five seconds.
+//! A policy is kept a minute (`POLICY_CACHE_TTL_MS`), whatever it said. A
+//! change is felt sooner (`ou_model_hooks::rum_application::replay_gate`): a
+//! process that hears of it forgets the project's policies, and one that does
+//! not still reads the project's kill key, which an application switched off
+//! sets, at most every five seconds.
 
 use crate::replay_artifacts::js_number;
 use crate::replay_valkey::ReplayValkey;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ou_config::js::{substring, trim as trim_js, utf16_len as js_length};
+use ou_cache::generations::{register_listener, GenerationBumpListener};
+use ou_config::js::{trim as trim_js, utf16_len as js_length};
 use ou_db_pg::Slug;
 use ou_model_hooks::resource_rules::apply_rules_to_discovered_resource;
+use ou_model_hooks::rum_application::normalize_user_property_keys;
+use ou_model_hooks::rum_application::replay_gate::{kill_key, REPLAY_SETTINGS_NAMESPACE};
+use ou_model_hooks::rum_application::replay_settings::{
+    read_allowed_origins, read_capture_trigger, read_consent_mode, read_masking_mode, StoredTexts,
+};
 use ou_telemetry::ttl_cache::{CacheClock, TtlCache};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -22,7 +29,8 @@ use sqlx::types::Json;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
@@ -33,8 +41,6 @@ pub const POLICY_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const KILL_KEY_CACHE_TTL: Duration = Duration::from_secs(5);
 /// How many policies, and kill keys, a process keeps (`MAX_POLICY_CACHE_ENTRIES`).
 pub const MAX_POLICY_CACHE_ENTRIES: usize = 10_000;
-/// The kill key's prefix; the project's id follows (`KILL_KEY_PREFIX`).
-pub const KILL_KEY_PREFIX: &str = "replay:gate:off:";
 /// An application's sample percentage when its row has none.
 pub const DEFAULT_SESSION_REPLAY_SAMPLE_PERCENTAGE: f64 = 100.0;
 /// An application's retention when it asks for none (`DEFAULT_SESSION_REPLAY_RETENTION_IN_DAYS`).
@@ -89,6 +95,16 @@ pub struct SessionReplayPageRules {
     pub record_only: Vec<String>,
     /// Never these.
     pub never_record: Vec<String>,
+}
+
+impl SessionReplayPageRules {
+    /// The rules that record no page.
+    fn no_page() -> Self {
+        Self {
+            record_only: Vec::new(),
+            never_record: vec!["*".to_string()],
+        }
+    }
 }
 
 /// A rage click as the recorder detects it.
@@ -366,33 +382,37 @@ pub fn policy_of(project_id: &str, app: &RumApplicationRow) -> SessionReplayGate
     let view = &app.view;
     let column = |name: &str| view.get(name);
     let is_true = |name: &str| column(name) == Some(&Value::Bool(true));
-    let text_is = |name: &str, value: &str| column(name).and_then(Value::as_str) == Some(value);
+    let text = |name: &str| column(name).and_then(Value::as_str);
+    let mask_selectors = StoredTexts::read(column("sessionReplayMaskSelectors"));
+    let block_selectors = StoredTexts::read(column("sessionReplayBlockSelectors"));
     let frustration = normalize_frustration_settings(column("sessionReplayFrustrationSignals"));
     SessionReplayGatePolicy {
         project_id: project_id.to_string(),
         rum_application_id: app.id.clone(),
-        allowed_origins: read_string_array(column("sessionReplayAllowedOrigins")),
-        masking_mode: parse_masking_mode(column("sessionReplayMaskingMode")),
-        consent_mode: if text_is("sessionReplayConsentMode", "RequireExplicit") {
-            "RequireExplicit"
-        } else {
-            "NotRequired"
-        },
-        capture_trigger: if text_is("sessionReplayCaptureTrigger", "OnErrorOrFrustration") {
-            "OnErrorOrFrustration"
-        } else {
-            "Always"
-        },
+        allowed_origins: read_allowed_origins(column("sessionReplayAllowedOrigins")),
+        masking_mode: read_masking_mode(text("sessionReplayMaskingMode"), &mask_selectors),
+        consent_mode: read_consent_mode(text("sessionReplayConsentMode")),
+        capture_trigger: read_capture_trigger(text("sessionReplayCaptureTrigger")),
         sample_percentage: read_number(
             column("sessionReplaySamplePercentage"),
             DEFAULT_SESSION_REPLAY_SAMPLE_PERCENTAGE,
         ),
-        mask_selectors: read_string_array(column("sessionReplayMaskSelectors")),
-        block_selectors: read_string_array(column("sessionReplayBlockSelectors")),
-        page_rules: read_page_rules(
-            column("sessionReplayRecordOnlyPages"),
-            column("sessionReplayNeverRecordPages"),
-        ),
+        // What cannot be told may lie in an element that the page itself shows in full.
+        mask_selectors: if mask_selectors.is_whole {
+            mask_selectors.texts
+        } else {
+            vec!["*".to_string()]
+        },
+        block_selectors: block_selectors.texts,
+        // Any page may show what cannot be told to be left out.
+        page_rules: if block_selectors.is_whole {
+            read_page_rules(
+                column("sessionReplayRecordOnlyPages"),
+                column("sessionReplayNeverRecordPages"),
+            )
+        } else {
+            SessionReplayPageRules::no_page()
+        },
         readable_event_property_keys: normalize_user_property_keys(column(
             "sessionReplayReadableEventProperties",
         )),
@@ -404,10 +424,11 @@ pub fn policy_of(project_id: &str, app: &RumApplicationRow) -> SessionReplayGate
             DEFAULT_SESSION_REPLAY_RETENTION_IN_DAYS as f64,
         )),
         monthly_budget_in_gb: read_nullable_number(column("sessionReplayMonthlyBudgetInGB")),
-        ignore_error_patterns: read_string_array(column("sessionReplayIgnoreErrorPatterns")),
-        trace_propagation_origins: read_string_array(column(
+        ignore_error_patterns: StoredTexts::read(column("sessionReplayIgnoreErrorPatterns")).texts,
+        trace_propagation_origins: StoredTexts::read(column(
             "sessionReplayTracePropagationOrigins",
-        )),
+        ))
+        .texts,
         same_origin_trace_propagation: column("sessionReplaySameOriginTracePropagation")
             != Some(&Value::Bool(false)),
         lcp_budget_ms: read_number(column("sessionReplayLcpBudgetMs"), 0.0),
@@ -437,9 +458,36 @@ fn signal_ids_by_name(signals: &[CustomSignal]) -> BTreeMap<String, String> {
     ids
 }
 
-/// The kill key of a project.
-pub fn kill_key(project_id: &str) -> String {
-    format!("{KILL_KEY_PREFIX}{project_id}")
+/// What a process keeps of the projects' policies and kill keys, until it hears that a
+/// project's settings changed.
+struct Kept {
+    policies: Mutex<TtlCache<SessionReplayPolicyResolution>>,
+    kills: Mutex<TtlCache<bool>>,
+    // Moves on with every change: a policy read before one is not kept after it.
+    changes: AtomicU64,
+}
+
+impl GenerationBumpListener for Kept {
+    fn namespace(&self) -> &str {
+        REPLAY_SETTINGS_NAMESPACE
+    }
+
+    /// Forgets the project's policies and its kill key (`clearCache`).
+    fn apply_remote_bump(&self, project_id: &str, _token: &str) {
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        self.policies
+            .lock()
+            .delete_prefix(&policy_key(project_id, ""));
+        self.kills.lock().delete(project_id);
+    }
+
+    /// Nothing is kept for longer because changes are heard of.
+    fn clear_shared(&self) {}
+}
+
+/// What a policy is kept under.
+fn policy_key(project_id: &str, app_identifier: &str) -> String {
+    format!("{project_id}:{}", app_identifier.to_lowercase())
 }
 
 /// Session replay's policies, kept as Node's `SessionReplayGateCache` keeps them.
@@ -447,8 +495,7 @@ pub struct SessionReplayGate {
     source: Arc<dyn SessionReplayPolicySource>,
     valkey: Option<Arc<dyn ReplayValkey>>,
     clock: Arc<dyn CacheClock>,
-    policies: Mutex<TtlCache<SessionReplayPolicyResolution>>,
-    kills: Mutex<TtlCache<bool>>,
+    kept: Arc<Kept>,
 }
 
 impl fmt::Debug for SessionReplayGate {
@@ -467,12 +514,18 @@ impl SessionReplayGate {
         valkey: Option<Arc<dyn ReplayValkey>>,
         clock: Arc<dyn CacheClock>,
     ) -> Self {
+        let kept = Arc::new(Kept {
+            policies: Mutex::new(TtlCache::new(MAX_POLICY_CACHE_ENTRIES)),
+            kills: Mutex::new(TtlCache::new(MAX_POLICY_CACHE_ENTRIES)),
+            changes: AtomicU64::new(0),
+        });
+        let listener: Weak<dyn GenerationBumpListener> = Arc::<Kept>::downgrade(&kept);
+        register_listener(listener);
         Self {
             source,
             valkey,
             clock,
-            policies: Mutex::new(TtlCache::new(MAX_POLICY_CACHE_ENTRIES)),
-            kills: Mutex::new(TtlCache::new(MAX_POLICY_CACHE_ENTRIES)),
+            kept,
         }
     }
 
@@ -489,18 +542,18 @@ impl SessionReplayGate {
                 SessionReplayPolicyRefusal::IdentifierMissing,
             ));
         }
-        let cache_key = format!("{project_id}:{}", app_identifier.to_lowercase());
-        let cached = self.policies.lock().get(&cache_key, self.clock.now());
+        let cache_key = policy_key(project_id, app_identifier);
+        let cached = self.kept.policies.lock().get(&cache_key, self.clock.now());
         let resolution = match cached {
             Some(cached) => cached,
             None => {
+                let changes = self.kept.changes.load(Ordering::SeqCst);
                 let loaded = load_policy(self.source.as_ref(), project_id, app_identifier).await?;
-                self.policies.lock().set(
-                    &cache_key,
-                    loaded.clone(),
-                    POLICY_CACHE_TTL,
-                    self.clock.now(),
-                );
+                let mut policies = self.kept.policies.lock();
+                if changes == self.kept.changes.load(Ordering::SeqCst) {
+                    let now = self.clock.now();
+                    policies.set(&cache_key, loaded.clone(), POLICY_CACHE_TTL, now);
+                }
                 loaded
             }
         };
@@ -515,7 +568,7 @@ impl SessionReplayGate {
     /// Whether the project's kill key is set (`isProjectKilled`): read at
     /// most every five seconds, and not set when it cannot be read.
     async fn is_project_killed(&self, project_id: &str) -> bool {
-        if let Some(killed) = self.kills.lock().get(project_id, self.clock.now()) {
+        if let Some(killed) = self.kept.kills.lock().get(project_id, self.clock.now()) {
             return killed;
         }
         let killed = match &self.valkey {
@@ -528,7 +581,8 @@ impl SessionReplayGate {
                 }
             },
         };
-        self.kills
+        self.kept
+            .kills
             .lock()
             .set(project_id, killed, KILL_KEY_CACHE_TTL, self.clock.now());
         killed
@@ -876,28 +930,6 @@ pub fn read_nullable_number(value: Option<&Value>) -> Option<f64> {
     }
 }
 
-/// The trimmed, non-empty text of a list (`readStringArray`).
-pub fn read_string_array(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(trim_js)
-        .filter(|entry| !entry.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// `parseSessionReplayMaskingMode`: anything it does not know masks all text.
-pub fn parse_masking_mode(value: Option<&Value>) -> &'static str {
-    match value.and_then(Value::as_str) {
-        Some("MaskSensitiveInputsOnly") => "MaskSensitiveInputsOnly",
-        Some("MaskInputsOnly") => "MaskInputsOnly",
-        _ => "MaskAllText",
-    }
-}
-
 /// `getApplicationSessionReplayRetentionInDays`: the smallest allowed
 /// retention at least as long as asked for, at most the longest, and the
 /// default for none.
@@ -910,33 +942,6 @@ pub fn application_retention_in_days(requested: f64) -> i64 {
         .copied()
         .find(|allowed| requested <= *allowed as f64)
         .unwrap_or(90)
-}
-
-/// `normalizeProductAnalyticsUserPropertyKeys` (and the readable event
-/// properties, read the same way): at most 20 keys of at most 40 units,
-/// trimmed, each case once.
-pub fn normalize_user_property_keys(value: Option<&Value>) -> Vec<String> {
-    let mut keys: Vec<String> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for entry in value.and_then(Value::as_array).into_iter().flatten() {
-        let Some(entry) = entry.as_str() else {
-            continue;
-        };
-        let key = substring(trim_js(entry), 40);
-        if key.is_empty() || key == "__proto__" {
-            continue;
-        }
-        let lower = key.to_lowercase();
-        if seen.contains(&lower) {
-            continue;
-        }
-        seen.push(lower);
-        keys.push(key);
-        if keys.len() >= 20 {
-            break;
-        }
-    }
-    keys
 }
 
 /// `readSessionReplayPagePatterns`: none is an empty list; anything but a
@@ -970,10 +975,7 @@ pub fn read_page_rules(
             record_only,
             never_record,
         },
-        _ => SessionReplayPageRules {
-            record_only: Vec::new(),
-            never_record: vec!["*".to_string()],
-        },
+        _ => SessionReplayPageRules::no_page(),
     }
 }
 

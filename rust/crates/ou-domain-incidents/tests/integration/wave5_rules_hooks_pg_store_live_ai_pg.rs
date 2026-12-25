@@ -60,7 +60,9 @@ use ou_domain_incidents::subscriber_audience::{
     build_subscriber_audience, parse_subscriber_audience_request,
     SubscriberAudienceExclusionReason, SubscriberAudienceRequest,
 };
-use ou_model_hooks::{register_model_hooks as register_base_model_hooks, ModelHookDeps};
+use ou_model_hooks::{
+    register_model_hooks as register_base_model_hooks, DashboardUrl, ModelHookDeps,
+};
 use ou_notifications::workspace_bot_posts::WorkspaceBotPosts;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -505,19 +507,38 @@ async fn wave5_rules_criteria_alert_incident_and_sla_reminders_pg() -> TestResul
             .await?;
     }
 
+    let dashboard_url = DashboardUrl::default();
     assert_eq!(
-        evaluate_alert_incident_rules(&pool, &service, SECRET, env.project_id, alert_res, now)
-            .await?,
+        evaluate_alert_incident_rules(
+            &pool,
+            &service,
+            SECRET,
+            &dashboard_url,
+            env.project_id,
+            alert_res,
+            now
+        )
+        .await?,
         AlertIncidentRuleResult::Resolved
     );
     assert!(matches!(
-        evaluate_alert_incident_rules(&pool, &service, SECRET, env.project_id, alert1, now).await?,
+        evaluate_alert_incident_rules(
+            &pool,
+            &service,
+            SECRET,
+            &dashboard_url,
+            env.project_id,
+            alert1,
+            now
+        )
+        .await?,
         AlertIncidentRuleResult::Waiting(_)
     ));
     let declared = evaluate_alert_incident_rules(
         &pool,
         &service,
         SECRET,
+        &dashboard_url,
         env.project_id,
         alert1,
         now + ChronoDuration::minutes(6),
@@ -528,13 +549,23 @@ async fn wave5_rules_criteria_alert_incident_and_sla_reminders_pg() -> TestResul
         other => return Err(format!("expected DeclaredIncident, got {other:?}").into()),
     };
     assert_eq!(
-        evaluate_alert_incident_rules(&pool, &service, SECRET, env.project_id, alert1, now).await?,
+        evaluate_alert_incident_rules(
+            &pool,
+            &service,
+            SECRET,
+            &dashboard_url,
+            env.project_id,
+            alert1,
+            now
+        )
+        .await?,
         AlertIncidentRuleResult::AlreadyLinked
     );
     let linked = evaluate_alert_incident_rules(
         &pool,
         &service,
         SECRET,
+        &dashboard_url,
         env.project_id,
         alert2,
         now + ChronoDuration::minutes(6),
@@ -918,7 +949,7 @@ async fn wave5_lifecycle_postmortem_episode_roles_and_maintenance_hooks_pg() -> 
     );
     sm_data.insert(
         "sendSubscriberNotificationsOnBeforeTheEvent".into(),
-        json!([{"intervalType": "Hour", "intervalCount": 1}]),
+        json!([{"_type": "Recurring", "value": {"intervalType": "Hour", "intervalCount": {"_type": "PositiveNumber", "value": 1}}}]),
     );
     let sm_row = service.create(sm_table, sm_data, &root, Vec::new()).await?;
     let sm_id = sm_row

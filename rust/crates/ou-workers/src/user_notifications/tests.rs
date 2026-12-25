@@ -28,12 +28,21 @@ use parking_lot::Mutex;
 use serde_json::{json, Map};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 use tokio::net::TcpListener;
 
+mod account_failures;
 mod blocked_project;
+mod chat_servers_away;
+mod chat_titles;
 mod failed_pages;
+mod named_messages;
+mod refused_recipients;
 mod secret_messages;
 mod senders;
+mod services_away;
+mod spoken_calls;
+mod taken_messages;
 mod workspace_dm_refusals;
 
 #[derive(Debug, Default)]
@@ -1048,8 +1057,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15551230001",
                 "Alert",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(proj),
                     user_on_call_log_timeline_id: Some(tl_call),
@@ -1078,7 +1085,7 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
     );
     assert!(
         !bad_disp
-            .make_call("+15551230001", "x", &steps, "en", None, &err_about)
+            .make_call("+15551230001", "x", &steps, &err_about)
             .await
             .sent
     );
@@ -1103,8 +1110,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
             "+15551230002",
             "Alert",
             &steps,
-            "en",
-            None,
             &NotificationAbout {
                 project_id: Some(ok_proj),
                 ..NotificationAbout::default()
@@ -1159,8 +1164,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
             "+15552223333",
             "custom twilio call",
             &steps,
-            "en",
-            None,
             &NotificationAbout {
                 project_id: Some(ok_proj),
                 project_call_sms_config_id: Some(tw_ok_cfg),
@@ -1170,7 +1173,8 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
         )
         .await;
     assert!(call_p1.sent);
-    assert_eq!(call_p1.log_status, "Success");
+    // Twilio will say how it ended.
+    assert_eq!(call_p1.log_status, "Calling");
 
     let tw_fail_cfg = Uuid::parse_str(
         &seed_row(
@@ -1208,8 +1212,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223333",
                 "fail call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     project_call_sms_config_id: Some(tw_fail_cfg),
@@ -1251,8 +1253,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
             "+15552223333",
             "x",
             &steps,
-            "en",
-            None,
             &NotificationAbout {
                 project_id: Some(ok_proj),
                 project_call_sms_config_id: Some(incomplete_cfg),
@@ -1301,8 +1301,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223334",
                 "plivo call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     project_call_sms_config_id: Some(plivo_cfg),
@@ -1337,8 +1335,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223335",
                 "sip call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     project_call_sms_config_id: Some(sip_cfg),
@@ -1382,8 +1378,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
             "+15552223336",
             "gw call",
             &steps,
-            "en",
-            None,
             &NotificationAbout {
                 project_id: Some(ok_proj),
                 ..NotificationAbout::default()
@@ -1416,8 +1410,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223336",
                 "gw fail",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     ..NotificationAbout::default()
@@ -1471,8 +1463,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223337",
                 "srv plivo call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     ..NotificationAbout::default()
@@ -1504,8 +1494,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223337",
                 "srv sip call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     ..NotificationAbout::default()
@@ -1554,8 +1542,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223338",
                 "srv twilio call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout {
                     project_id: Some(ok_proj),
                     ..NotificationAbout::default()
@@ -1593,8 +1579,6 @@ async fn live_sms_and_call_gates_providers_gateway_alt_and_log_cas(
                 "+15552223339",
                 "env call",
                 &steps,
-                "en",
-                None,
                 &NotificationAbout::default(),
             )
             .await
@@ -2340,6 +2324,7 @@ async fn live_workspace_dms_slack_teams_mattermost_and_live_messages(
             json!({"type": "section", "text": {"type": "mrkdwn", "text": "Approve?"}}),
         ],
         teams_card: json!({"type": "AdaptiveCard", "version": "1.4", "body": []}),
+        mattermost: None,
         notification_text: "Approve playbook step".to_string(),
         live_message_key: Some("playbook-approval-1".to_string()),
         content_hash: Some("hash-1".to_string()),
@@ -2879,7 +2864,7 @@ async fn live_user_notification_service_all_channels_settings_and_records(
     assert_eq!(all_res.succeeded, 11);
     assert_eq!(all_res.failed, 0);
 
-    // Send at_once with Alert, IncidentEpisode, AlertEpisode to cover all load_personal_webhook_record branches
+    // Alert, IncidentEpisode and AlertEpisode, to cover all load_personal_webhook_record branches
     for about_case in [
         NotificationAbout {
             alert_id: Some(alrt_id),
@@ -2897,7 +2882,7 @@ async fn live_user_notification_service_all_channels_settings_and_records(
         let mut r = base_req.clone();
         r.channels = NotificationChannelsScope::AllButChat;
         r.about = about_case;
-        let out = svc.send_user_notification_at_once(&r).await?;
+        let out = svc.send_user_notification(&r).await?;
         assert!(out.setting_found);
         assert_eq!(out.succeeded, 8);
     }
@@ -2936,12 +2921,16 @@ async fn a_message_to_a_person_on_call_goes_through_a_proxy_named_by_its_host_na
         let server = CheckedMattermostServer {
             url: base.to_owned(),
             token: "bot-token".to_owned(),
-            addresses: dispatcher.checked_addresses(base).await?,
+            addresses: dispatcher
+                .checked_addresses(base)
+                .await
+                .map_err(|refused| refused.words)?,
         };
         let policy = &dispatcher.webhook_ssrf_policy;
         server
             .call(policy, reqwest::Method::POST, "/api/v4/posts", None)
-            .await?;
+            .await
+            .map_err(|not_sent| not_sent.why)?;
         return Ok(());
     }
     let asked = run_behind_a_proxy(

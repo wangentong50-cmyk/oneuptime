@@ -1,6 +1,7 @@
 //! PostgreSQL row decoders, SSO provider loaders, and private-resource table metadata.
 
 use super::*;
+use ou_db_pg::check_text_length;
 use ou_db_pg::typed_values::stored_url;
 
 /// The ID `text` names, if it is one: a row's `_id` is a UUID, so no row has another.
@@ -15,6 +16,71 @@ pub(super) const IS_AWAITING_FIRST_ACCOUNT_SQL: &str = r#"
     SELECT NOT EXISTS (SELECT 1 FROM "User" WHERE "deletedAt" IS NULL)
        AND NOT EXISTS (SELECT 1 FROM "Project" WHERE "deletedAt" IS NULL)"#;
 
+/// Refuses a name longer than an account takes, such as one an identity provider gives.
+pub(super) fn check_name(name: &str) -> Result<(), AuthError> {
+    check_text_length("User", "name", name)
+        .map_err(|refusal| AuthError::BadData(refusal.to_string()))
+}
+
+/// Writes what `changed` changes of the account `read`, and nothing else.
+pub(super) async fn write_account(
+    executor: impl PgExecutor<'_>,
+    read: &UserRecord,
+    changed: &UserRecord,
+) -> Result<(), AuthError> {
+    let Some(id) = id_of(&read.id) else {
+        return Ok(());
+    };
+    if read.name != changed.name {
+        check_name(&changed.name)?;
+    }
+    let mut update = QueryBuilder::<Postgres>::new(
+        r#"UPDATE "User" SET "version" = "version" + 1, "updatedAt" = now()"#,
+    );
+    macro_rules! write_changed {
+        ($($column:literal: $field:ident $(as $read_as:expr)?),+ $(,)?) => {$(
+            if read.$field != changed.$field {
+                let value = changed.$field.clone();
+                $(let value = $read_as(value);)?
+                update.push(concat!(", \"", $column, "\" = ")).push_bind(value);
+            }
+        )+};
+    }
+    let nonempty = |text: String| Some(text).filter(|text| !text.is_empty());
+    let file = |id: Option<String>| id.as_deref().and_then(id_of);
+    write_changed!(
+        "email": email,
+        "name": name as nonempty,
+        "timezone": timezone,
+        "clockFormat": clock_format,
+        "language": language,
+        "profilePictureId": profile_pic_id as file,
+        "password": password_hash as nonempty,
+        "passwordSalt": password_salt,
+        "isPasswordGenerated": is_password_generated,
+        "isEmailVerified": is_email_verified,
+        "isBlocked": is_blocked,
+        "isMasterAdmin": is_master_admin,
+        "enableTwoFactorAuth": enable_two_factor_auth,
+        "resetPasswordToken": reset_password_token,
+        "resetPasswordExpires": reset_password_expires_at,
+        "magicLinkToken": magic_link_token,
+        "magicLinkExpires": magic_link_expires_at,
+    );
+    // A change of the address asked for before the new password is confirmed no more.
+    if read.password_hash != changed.password_hash {
+        update.push(
+            r#", "newUnverifiedTemporaryEmail" = NULL, "newUnverifiedTemporaryEmailExpires" = NULL"#,
+        );
+    }
+    update
+        .push(r#" WHERE "_id" = "#)
+        .push_bind(id)
+        .push(r#" AND "deletedAt" IS NULL"#);
+    update.build().execute(executor).await.map_err(failed)?;
+    Ok(())
+}
+
 /// Saves `user` as a new account, with the visitor attribution its sign-up
 /// carried.
 pub(super) async fn insert_account(
@@ -27,6 +93,7 @@ pub(super) async fn insert_account(
     user.email = user.email.trim().to_ascii_lowercase();
     let id = id_of(&user.id)
         .ok_or_else(|| AuthError::BadData("An account's ID must be a UUID.".to_string()))?;
+    check_name(&user.name)?;
     let slug = Slug::get_slug(nonempty(&user.name).unwrap_or("user"), Some(100));
     let profile_picture = user.profile_pic_id.as_deref().and_then(id_of);
     let click_ids = attr.click_ids.clone().map(Value::Object);
@@ -36,14 +103,14 @@ pub(super) async fn insert_account(
            "password", "passwordSalt", "isPasswordGenerated", "isEmailVerified", "isBlocked",
            "isMasterAdmin", "enableTwoFactorAuth", "resetPasswordToken",
            "resetPasswordExpires", "magicLinkToken", "magicLinkExpires", "version",
-           "createdByActorType", "clockFormat",
+           "createdByActorType", "clockFormat", "language",
            "utmSource", "utmMedium", "utmCampaign", "utmTerm", "utmContent", "utmUrl",
            "utmId", "utmSourcePlatform", "utmCreativeFormat", "utmMarketingTactic",
            "gadSource", "gadCampaignId", "clickIds", "firstTouchAttribution",
            "createdAt", "updatedAt")
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
            $17, 1, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
-           $32, $33, now(), now())"#,
+           $32, $33, $34, now(), now())"#,
     )
     .bind(id)
     .bind(&user.email)
@@ -64,6 +131,7 @@ pub(super) async fn insert_account(
     .bind(user.magic_link_expires_at)
     .bind(SYSTEM_ACTOR)
     .bind(&user.clock_format)
+    .bind(&user.language)
     .bind(&attr.utm.utm_source)
     .bind(&attr.utm.utm_medium)
     .bind(&attr.utm.utm_campaign)
@@ -122,6 +190,7 @@ pub(super) fn user_of(row: &PgRow) -> Result<UserRecord, sqlx::Error> {
         name: text(row, "name")?,
         timezone: row.try_get("timezone")?,
         clock_format: row.try_get("clockFormat")?,
+        language: row.try_get("language")?,
         profile_pic_id: uuid_text(row, "profilePictureId")?,
         password_hash: text(row, "password")?,
         password_salt: row.try_get("passwordSalt")?,
@@ -233,38 +302,59 @@ impl PgIdentityStore {
         row.as_ref().map(user_of).transpose().map_err(failed)
     }
 
-    /// Ends the live sessions `condition` names, kept with `reason` as
-    /// Node's `revokeSessionById` keeps them (`SESSION_END_CAUSE_REVOKED_REASONS`),
-    /// and announces them in the order `updateBy` hands them to `onUpdateSuccess`:
-    /// newest first.
+    /// Ends the live sessions `condition` names ([`end_sessions`]) and says so to every server.
     pub(super) async fn set_revoked(
         &self,
         condition: &str,
         binds: &[Uuid],
         reason: &str,
     ) -> Result<usize, AuthError> {
-        let sql = format!(
-            r#"WITH ended AS (
-                 UPDATE "UserSession" SET "isRevoked" = true, "revokedAt" = now(),
-                 "revokedReason" = ${}, "updatedAt" = now(), "version" = "version" + 1
-                 WHERE {condition} AND "isRevoked" = false AND "deletedAt" IS NULL
-                 RETURNING "_id", "createdAt")
-               SELECT "_id" FROM ended ORDER BY "createdAt" DESC, "_id" ASC"#,
-            binds.len() + 1
-        );
-        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
-        for bind in binds {
-            query = query.bind(*bind);
-        }
-        let ended: Vec<Uuid> = query
-            .bind(reason)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(failed)?;
+        let ended = end_sessions(&self.pool, condition, binds, reason).await?;
         let count = ended.len();
         self.end_sessions_everywhere(ended).await;
         Ok(count)
     }
+}
+
+/// Ends the live sessions `condition` names, kept with `reason` as Node's `revokeSessionById`
+/// keeps them (`SESSION_END_CAUSE_REVOKED_REASONS`), and gives them in the order `updateBy`
+/// hands them to `onUpdateSuccess`: newest first.
+pub(super) async fn end_sessions(
+    executor: impl PgExecutor<'_>,
+    condition: &str,
+    binds: &[Uuid],
+    reason: &str,
+) -> Result<Vec<Uuid>, AuthError> {
+    let sql = format!(
+        r#"WITH ended AS (
+             UPDATE "UserSession" SET "isRevoked" = true, "revokedAt" = now(),
+             "revokedReason" = ${}, "updatedAt" = now(), "version" = "version" + 1
+             WHERE {condition} AND "isRevoked" = false AND "deletedAt" IS NULL
+             RETURNING "_id", "createdAt")
+           SELECT "_id" FROM ended ORDER BY "createdAt" DESC, "_id" ASC"#,
+        binds.len() + 1
+    );
+    let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()));
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    query.bind(reason).fetch_all(executor).await.map_err(failed)
+}
+
+/// Deletes the emailed link's `token`, and says whether it was still there.
+pub(super) async fn delete_email_token(
+    executor: impl PgExecutor<'_>,
+    token: &str,
+) -> Result<bool, AuthError> {
+    let Some(token) = id_of(token) else {
+        return Ok(false);
+    };
+    let done = sqlx::query(r#"DELETE FROM "EmailVerificationToken" WHERE "token" = $1"#)
+        .bind(token)
+        .execute(executor)
+        .await
+        .map_err(failed)?;
+    Ok(done.rows_affected() > 0)
 }
 
 pub(super) fn webauthn_of(row: &PgRow) -> Result<StoredWebAuthnCredential, sqlx::Error> {
@@ -1026,10 +1116,8 @@ impl PgIdentityStore {
         ))
     }
     /// Reads server email settings and `serverSendingHealth` from `GlobalConfig`.
-    pub(super) async fn read_server_email_config(
-        &self,
-    ) -> Result<Option<ServerEmailConfig>, AuthError> {
-        let row = sqlx::query(
+    pub(super) async fn read_server_email_row(&self) -> Result<Option<PgRow>, AuthError> {
+        sqlx::query(
             r#"SELECT "emailServerType", "smtpTransportType", "smtpAuthType",
                "smtpHost", "smtpPort", "smtpUsername", "smtpPassword",
                "smtpFromEmail", "smtpFromName", "smtpClientId", "smtpClientSecret",
@@ -1044,7 +1132,16 @@ impl PgIdentityStore {
         .bind(Uuid::nil())
         .fetch_optional(&self.pool)
         .await
-        .map_err(failed)?;
+        .map_err(failed)
+    }
+
+    /// The email settings of [`Self::read_server_email_row`]. A secret that cannot be
+    /// decrypted reads as `unreadable`.
+    pub(super) fn server_email_config_of(
+        &self,
+        row: Option<&PgRow>,
+        unreadable: &str,
+    ) -> Result<Option<ServerEmailConfig>, AuthError> {
         let Some(row) = row else {
             return Ok(None);
         };
@@ -1052,7 +1149,8 @@ impl PgIdentityStore {
             row.try_get::<Option<String>, _>(col).map_err(failed)
         };
         let dec = |col: &str| -> Result<Option<String>, AuthError> {
-            Ok(opt(col)?.map(|v| self.decrypt(v)))
+            let stored = opt(col)?;
+            Ok(stored.map(|v| self.decrypted(v).unwrap_or_else(|| unreadable.to_string())))
         };
         Ok(Some(ServerEmailConfig {
             email_server_type: opt("emailServerType")?,

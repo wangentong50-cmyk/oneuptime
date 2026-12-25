@@ -13,12 +13,13 @@
 //! - Dynamic next-level resolution from current policy rules after the run's current place
 //!   (surviving mid-run level edits/deletes), explicit target level pass-on marking skipped
 //!   levels on the timeline, and policy repeat passes (`repeat_policy_if_no_one_acknowledges`).
-//! - Merged pages (`UserNotificationExecutionStatus::AlreadyPaged`): concurrent pages to the
-//!   same user for the same record suppress duplicate notifications, and promote to active
-//!   paging if the primary page ends unacknowledged.
+//! - Merged pages (`UserNotificationExecutionStatus::AlreadyPaged`): somebody whose page about
+//!   the record from another run is open is not sent a second one. The job that looks after
+//!   people's pages has the merged page answered with the open one, or take over from it.
 //! - Observer `seen` records acknowledgement-free viewing (NEVER acknowledges the record).
 
 use crate::paging_feed::run_text::run_record_handled_message;
+use crate::policy_runs::page_endings::{ends_only_by_answer, RunOrigin};
 use crate::schedule_math::{
     working_hours_next_start, LayerInput, ScheduleResolution, UserOverrideRecord,
 };
@@ -27,10 +28,8 @@ use crate::state::{
     OnCallRuleKind, OnCallRuleRecord, OnCallRuleWhenToPage, OnCallScheduleRecord, OnCallStore,
 };
 use chrono::{DateTime, Duration, Utc};
+use ou_cache::CacheBackend;
 use ou_delivery_ledger::timing::{self, PageStartMoment, ScheduledSendMoment};
-use ou_notifications::rules::{
-    get_on_call_page_merged_line, OnCallPageCoverKind, OnCallPageCoverName,
-};
 use ou_runtime::app_metrics::notification::{PageStartKind, SendSchedule};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -43,8 +42,9 @@ mod direct_page_and_exec_tests;
 mod targets;
 
 pub use direct_page::{
-    DirectPageAbout, DirectPageNotPaged, DirectPageNotPagedReason, DirectPageOutcome,
-    DirectPagePaged, DirectPageRequest, DirectPageRun, DirectPageTargets, DirectPageWorkflow,
+    DirectPageAbout, DirectPageAsk, DirectPageNotPaged, DirectPageNotPagedReason,
+    DirectPageOutcome, DirectPagePaged, DirectPageRequest, DirectPageRun, DirectPageTargets,
+    DirectPageWorkflow,
 };
 
 /// Triggered record kind for an escalation execution run.
@@ -167,6 +167,10 @@ impl UserNotificationExecutionStatus {
 /// (`ON_CALL_PAGE_PASSED_ON_STATUS_MESSAGE`, `Types/OnCallDutyPolicy/OnCallPagePassOn.ts`).
 pub const PASSED_ON_STATUS_MESSAGE: &str = "Escalated: could not take this page.";
 
+/// The notifications of a page that are passed on with it: never one that was answered or skipped
+/// (`PASS_ON_MOVES_ON_FROM` in Node's `OnCallNotificationStatus.ts`, #13929).
+pub(crate) const PASS_ON_MOVES_ON_FROM: [&str; 4] = ["Sending", "Sent", "Error", "Not Answered"];
+
 /// The line of a level that names nobody, passed at once
 /// (`ON_CALL_LEVEL_HAS_NO_RESPONDERS_TIMELINE_MESSAGE`, `OnCallEmptyLevel.ts`).
 pub const LEVEL_HAS_NO_RESPONDERS_MESSAGE: &str =
@@ -189,17 +193,19 @@ pub const PAGING_LEVEL_MESSAGE_START: &str = "Paging level ";
 
 /// A run's status message while it waits out a level none of whose pages was delivered, no
 /// level after it having anybody to page.
-const NOBODY_LATER_PAGED_MESSAGE: &str =
+pub(crate) const NOBODY_LATER_PAGED_MESSAGE: &str =
     "Nobody at a later level could be paged. Waiting before it goes on.";
 
-/// A level none of whose pages was delivered, as its run moves on from it at once
+/// A level that has nobody left whom a page of it can reach, as its run moves on from it at once
 /// (`OnCallNotDeliveredLevel`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotDeliveredLevel {
-    /// The level.
-    pub rule_id: String,
-    /// When its own wait would have run out.
-    pub wait_ends_at: DateTime<Utc>,
+    /// Where the run stood when the level's pages were read. A run that is somewhere else by now
+    /// was moved on by somebody else.
+    pub place: RunPlace,
+    /// Whether somebody there escalated their page. The level does not say then that none of its
+    /// pages was delivered.
+    pub is_escalated: bool,
 }
 
 /// How a run that reached nobody at all ends (`ON_CALL_POLICY_RUN_NOBODY_NOTIFIED_MESSAGE`,
@@ -210,6 +216,20 @@ pub const RUN_NOBODY_NOTIFIED_MESSAGE: &str = "Execution completed, but no one w
 /// policy's run past its last rule, and a direct page whose pages are over
 /// (`ON_CALL_POLICY_RUN_WENT_THROUGH_EVERY_RULE_MESSAGE`, `OnCallDutyPolicyRunEnding.ts`).
 pub const RUN_WENT_THROUGH_EVERY_RULE_MESSAGE: &str = "Execution completed.";
+
+/// How long a test page waits for an answer before it ends
+/// (`ON_CALL_TEST_PAGE_ANSWER_WINDOW_IN_MINUTES`, `OnCallTestPage.ts`).
+pub(crate) const TEST_PAGE_ANSWER_MINUTES: i64 = 15;
+
+/// The run of a test of the first level alone, once that level was paged
+/// (`ON_CALL_TEST_PAGE_FIRST_LEVEL_PAGED_MESSAGE`).
+const TEST_PAGE_SENT_TO_FIRST_LEVEL_MESSAGE: &str =
+    "Test page sent to the first escalation level. Waiting for somebody to acknowledge it.";
+
+/// How a test of the first level alone ends that reached nobody there
+/// (`ON_CALL_TEST_PAGE_FIRST_LEVEL_REACHED_NOBODY_MESSAGE`).
+const TEST_PAGE_FIRST_LEVEL_REACHED_NOBODY_MESSAGE: &str =
+    "Test ended: the first escalation level reached nobody. Each person's line says why.";
 
 /// The line of a level passed over for a later one picked to page
 /// (`ON_CALL_LEVEL_SKIPPED_BY_ESCALATION_TIMELINE_MESSAGE`).
@@ -237,21 +257,6 @@ pub fn page_status_text(status: UserNotificationExecutionStatus) -> String {
         .unwrap_or_default()
 }
 
-/// The policy a merged page's line names when its name is not known
-/// (`ON_CALL_PAGE_MERGE_UNNAMED_POLICY`, `OnCallPageMerge.ts`).
-pub const MERGED_PAGE_UNNAMED_POLICY: &str = "another on-call policy";
-
-/// The line of a page merged into the person's open page from another policy's run, on the
-/// run's timeline: "Already paged about this by Payments, so not paged again."
-/// (`getOnCallPageMergedMessage`, `OnCallPageMerge.ts`).
-pub fn merged_page_message(policy_name: Option<&str>) -> String {
-    let name = policy_name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(MERGED_PAGE_UNNAMED_POLICY);
-    format!("Already paged about this by {name}, so not paged again.")
-}
-
 /// One `OnCallDutyPolicyExecutionLog` row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,7 +271,7 @@ pub struct ExecutionLogRecord {
     pub record_kind: TriggeredRecordKind,
     /// Triggered record UUID.
     pub record_id: String,
-    /// Human-readable reason / title.
+    /// Human-readable reason / title. Empty for a test page, which is about no record.
     pub trigger_title: String,
     /// Current run status.
     pub status: OnCallDutyPolicyStatus,
@@ -329,6 +334,14 @@ pub struct ExecutionLogRecord {
     /// feed entries, its chat message and a page merged into its own say paged.
     #[serde(default)]
     pub triggered_by_workflow_name: Option<String>,
+    /// The person who started the run (`triggeredByUserId`): none for a run a record or
+    /// OneUptime itself started.
+    #[serde(default)]
+    pub triggered_by_user_id: Option<String>,
+    /// Which page again after an acknowledgement the run is (`pageAgainNumber`); 0 for a run
+    /// that is none.
+    #[serde(default)]
+    pub page_again_number: i32,
 }
 
 /// Where a run stands in its escalation. Whoever ends it or moves it on changes this.
@@ -355,6 +368,23 @@ impl RunPlace {
 }
 
 impl ExecutionLogRecord {
+    /// Whether the run goes on when somebody acknowledges its record, until one of the people
+    /// it paged answers it (`isOnCallPageEndedOnlyByAnAnswer`).
+    pub(crate) fn ends_only_by_answer(&self) -> bool {
+        ends_only_by_answer(RunOrigin {
+            page_again_number: self.page_again_number,
+            is_observer_page: self.is_observer_page,
+            is_started_by_person: self.triggered_by_user_id.is_some(),
+            is_started_by_workflow: self.triggered_by_workflow_id.is_some(),
+        })
+    }
+
+    /// Whether a person answers their page in the run as the page it is once its record is
+    /// acknowledged (`isOnCallPageAnsweredAsAPage`). An observer says they have seen it instead.
+    pub(crate) fn is_answered_as_a_page(&self) -> bool {
+        self.ends_only_by_answer() && !self.is_observer_page
+    }
+
     /// Where the run stands.
     pub fn place(&self) -> RunPlace {
         RunPlace {
@@ -365,6 +395,12 @@ impl ExecutionLogRecord {
                 .map(str::to_lowercase),
             since: self.last_escalation_rule_executed_at,
         }
+    }
+
+    /// Whether it tests the first level of its policy alone (#13876). It pages no other level:
+    /// whoever sends it is shown the people of that one.
+    fn tests_first_level_only(&self) -> bool {
+        self.is_test_page && !self.walks_escalation
     }
 
     /// Whether its level is being paged, or stopped part way: whoever does that, or goes on with
@@ -526,6 +562,15 @@ pub struct StartExecutionRequest {
     pub is_test_page: bool,
 }
 
+/// What a run that only tests a policy stands in for, and who sent it.
+#[derive(Debug, Clone)]
+pub struct TestRun {
+    /// `Incident` or `Alert`.
+    pub record_kind: String,
+    pub severity_id: Option<String>,
+    pub sent_by_user_id: Option<String>,
+}
+
 /// Outcome of a single escalation advance attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -552,7 +597,7 @@ pub struct AdvanceOutcome {
 /// `Types/OnCallDutyPolicy/OnCallPagePassOn.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PassOnRefusal {
-    /// Somebody took it: the run, or a page of the person's in it, was acknowledged.
+    /// Somebody took it: answered the page, or took its record.
     RecordAcknowledged,
     /// The person passed this page on already.
     AlreadyPassedOn,
@@ -566,8 +611,8 @@ pub enum PassOnRefusal {
 }
 
 impl PassOnRefusal {
-    /// The refusal as the person reads it (`getOnCallPassOnRefusalSentence`).
-    pub fn sentence(self) -> &'static str {
+    /// The refusal as the person reads it, naming neither the record nor who acknowledged it.
+    pub(crate) fn sentence(self) -> &'static str {
         match self {
             Self::RecordAcknowledged => {
                 "It is already acknowledged, so there is nothing to escalate."
@@ -638,11 +683,12 @@ pub struct PassOnResult {
     /// Total escalation levels in the policy (for `"Level {order} of {count}"`).
     #[serde(default)]
     pub rule_count: usize,
-    /// Display names of people paged on the target level (`NextRulePaged`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The people paged on the target level (`NextRulePaged`), by name. Always a list: the
+    /// Dashboard counts them.
+    #[serde(default)]
     pub paged_names: Vec<String>,
-    /// Display names of people still being paged on this level (`OthersStillPaged`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The people still being paged on this level (`OthersStillPaged`), by name. Always a list.
+    #[serde(default)]
     pub still_paged_names: Vec<String>,
     /// Next escalation rule after the current level (for `OthersStillPaged`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -676,90 +722,6 @@ impl Default for PassOnResult {
     }
 }
 
-/// Builds a human-readable English sentence describing [`PassOnResult`] (`getOnCallPassOnSentence`,
-/// `OnCallPagePassOn.ts`).
-pub fn pass_on_result_sentence(result: &PassOnResult) -> String {
-    let level_label = |rule: Option<&PassOnRuleInfo>| -> String {
-        match rule {
-            Some(r) if r.order > 0 => {
-                let count = result.rule_count.max(usize::try_from(r.order).unwrap_or(1));
-                let place = format!("Level {} of {count}", r.order);
-                let name = r.name.trim();
-                let default_name = format!("Level {}", r.order);
-                if name.is_empty() || name.eq_ignore_ascii_case(&default_name) {
-                    place
-                } else {
-                    format!("{name} ({place})")
-                }
-            }
-            _ => "the next level".to_string(),
-        }
-    };
-    let join_names = |names: &[String]| -> String {
-        match names {
-            [] => String::new(),
-            [one] => one.clone(),
-            [init @ .., last] => format!("{} and {last}", init.join(", ")),
-        }
-    };
-    match (result.outcome, result.is_preview) {
-        (PassOnOutcomeKind::NextRulePaged, true) => format!(
-            "This will immediately page {}, without waiting.",
-            level_label(result.rule.as_ref())
-        ),
-        (PassOnOutcomeKind::NextRulePaged, false) => {
-            let label = level_label(result.rule.as_ref());
-            if result.paged_names.is_empty() {
-                format!("Escalated. Paging {label} now.")
-            } else {
-                format!(
-                    "Escalated. Paging {} ({label}) now.",
-                    join_names(&result.paged_names)
-                )
-            }
-        }
-        (PassOnOutcomeKind::PolicyStartedAgain, true) => {
-            "This will start the policy again from its first level immediately.".to_string()
-        }
-        (PassOnOutcomeKind::PolicyStartedAgain, false) => {
-            "Escalated. Starting the policy again from its first level now.".to_string()
-        }
-        (PassOnOutcomeKind::OthersStillPaged, true) => {
-            if result.still_paged_names.is_empty() {
-                "Others on this level are still being paged, so the policy will wait for them."
-                    .to_string()
-            } else {
-                format!(
-                    "{} will keep being paged on this level.",
-                    join_names(&result.still_paged_names)
-                )
-            }
-        }
-        (PassOnOutcomeKind::OthersStillPaged, false) => {
-            if result.still_paged_names.is_empty() {
-                "Escalated. Others on this level are still being paged.".to_string()
-            } else {
-                format!(
-                    "Escalated. {} will keep being paged on this level.",
-                    join_names(&result.still_paged_names)
-                )
-            }
-        }
-        (PassOnOutcomeKind::AlreadyEscalated, true) => {
-            "This page has already escalated to a later level.".to_string()
-        }
-        (PassOnOutcomeKind::AlreadyEscalated, false) => {
-            "You will not be paged again for this. The policy has already moved on.".to_string()
-        }
-        (PassOnOutcomeKind::PagingStopped, true) => {
-            "Nobody else is left to page on this policy.".to_string()
-        }
-        (PassOnOutcomeKind::PagingStopped, false) => {
-            "Escalated. Nobody else is left to page on this policy.".to_string()
-        }
-    }
-}
-
 /// What passing one page on answers (`OnCallPassOnAnswer`): done, with what came of it, or
 /// refused, with why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -776,7 +738,10 @@ pub struct PassOnOutcome {
     /// Why it was not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<PassOnRefusal>,
-    /// The refusal as the person reads it.
+    /// Who acknowledged the record, when that is why it was not and somebody is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_by_name: Option<String>,
+    /// All of it as the person reads it ([`PassOnWords::answer`]), for whoever shows it as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sentence: Option<String>,
     /// How the run moved, when passing on moved it.
@@ -792,7 +757,8 @@ impl PassOnOutcome {
             passed_on: false,
             result: None,
             refusal: Some(refusal),
-            sentence: Some(refusal.sentence().to_string()),
+            acknowledged_by_name: None,
+            sentence: None,
             advance: None,
         }
     }
@@ -829,8 +795,6 @@ pub(crate) struct PersonToPage<'a> {
     /// The line the level wrote for them before its paging stopped part way, with no page
     /// behind it yet: this page is that line's.
     pub(crate) line_id: Option<String>,
-    /// Whether their open page about the record from another run stands for this one.
-    pub(crate) may_merge: bool,
 }
 
 /// What paging one person came to ([`EscalationEngine::page_person`]).
@@ -850,11 +814,23 @@ pub(crate) enum PersonPaged {
 }
 
 /// Core Wave 4 Escalation Chain Execution Engine.
-#[derive(Debug)]
 pub struct EscalationEngine {
     oncall_store: Arc<dyn OnCallStore>,
     dispatcher: Arc<dyn NotificationDispatcher>,
     clock: Arc<dyn DomainClock>,
+    /// Where a move and a level are marked while they are under way, for the job that goes on
+    /// with what stopped part way.
+    cache: Option<Arc<dyn CacheBackend>>,
+}
+
+impl std::fmt::Debug for EscalationEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EscalationEngine")
+            .field("oncall_store", &self.oncall_store)
+            .field("dispatcher", &self.dispatcher)
+            .field("clock", &self.clock)
+            .finish_non_exhaustive()
+    }
 }
 
 /// How working-hours holds are decided when starting or scheduling an execution.
@@ -907,7 +883,10 @@ pub async fn schedule_layer_inputs(
 mod actions;
 mod execution;
 mod level_wait;
+mod pass_on_words;
 
 use actions::*;
-pub(crate) use level_wait::LevelWait;
+pub(crate) use level_wait::{minutes_waited, LevelWait};
+pub use pass_on_words::{pass_on_refusal, PassOnReader, PassOnWords};
+pub(crate) use targets::NOT_A_PROJECT_MEMBER_LINE;
 use targets::{NamedTargets, PagedThrough, SkipReason, SkippedTarget, TargetPerson, TargetStep};

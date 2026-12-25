@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse가 응답하지 않음
 
-ClickHouse에는 로그, 메트릭, 트레이스, 모니터 결과가 저장됩니다. ClickHouse가 응답하지 않는 동안에는 이 중 어느 것도 저장되지 않습니다. 흔한 원인은 컨테이너나 파드가 멈춘 경우, 디스크가 가득 찬 경우, 메모리가 부족한 경우입니다.
+ClickHouse에는 로그, 메트릭, 트레이스, 모니터 결과가 저장됩니다. ClickHouse가 응답하지 않는 동안에는 이 중 어느 것도 저장되지 않습니다. 로그, 메트릭, 트레이스 모니터는 응답을 기다립니다. 그 밖의 모든 모니터, 인시던트, 온콜 호출은 계속됩니다. OneUptime은 이것이 없어도 시작하고, 응답하는 즉시 사용합니다. 흔한 원인은 컨테이너나 파드가 멈춘 경우, 디스크가 가득 찬 경우, 메모리가 부족한 경우입니다.
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey가 응답하지 않음
 
-Valkey는 OneUptime의 캐시, 요청 제한 카운터, 잠금을 담고 실시간 업데이트를 전달합니다. 응답하지 않는 동안에는 실시간 업데이트가 멈추고, 시도 횟수를 셀 수 없어 아무도 로그인할 수 없습니다. 모니터, 온콜 호출과 그 밖의 백그라운드 작업은 계속됩니다. 흔한 원인은 컨테이너나 파드가 멈춘 경우, 메모리가 부족한 경우, OneUptime이 연결할 때 쓰는 비밀번호가 Valkey의 비밀번호와 다른 경우입니다.
+Valkey는 OneUptime의 캐시, 요청 제한 카운터, 잠금을 담고 실시간 업데이트를 전달합니다. 응답하지 않는 동안에는 실시간 업데이트가 멈추고, 시도 횟수를 셀 수 없어 아무도 로그인할 수 없습니다. 모니터, 온콜 호출과 그 밖의 백그라운드 작업은 계속됩니다. OneUptime은 이것이 없어도 시작하고, 응답하는 즉시 사용합니다. 흔한 원인은 컨테이너나 파드가 멈춘 경우, 메모리가 부족한 경우, OneUptime이 연결할 때 쓰는 비밀번호가 Valkey의 비밀번호와 다른 경우입니다.
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 `DATABASE_SSL_REJECT_UNAUTHORIZED=true`를 설정하고, 공개 CA가 서명한 것이 아니라면 PostgreSQL의 인증서에 서명한 CA를 `DATABASE_SSL_CA`에 넣은 다음 `npm start`를 실행하세요. 인증서가 검증을 통과하지 못하면 OneUptime은 연결하지 않으며, app의 로그에 그 이유가 나옵니다:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 app이 Helm 값에서 무엇을 받는지 확인하세요:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 `externalPostgres.ssl.verify: true`를 설정하고, 공개 CA가 서명한 것이 아니라면 PostgreSQL의 인증서에 서명한 CA를 `externalPostgres.ssl.ca`에 넣은 다음 `helm upgrade`를 실행하세요. 인증서가 검증을 통과하지 못하면 OneUptime은 연결하지 않으며, app과 migrate Job이 그 이유를 로그에 남깁니다:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ Helm 값에서 `probes.<name>.monitorFetchLimit` 값을 높이고(예: `50`) `pr
 
 프로브가 네이티브 ICMP 핑을 보낼 수 없어서 핑 모니터가 대체 방식으로 전환되거나 실패합니다. 프로브에는 `NET_RAW` 기능이나, 프로브의 사용자를 포함하는 `net.ipv4.ping_group_range`가 필요합니다.
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-OneUptime의 프로브 `probe-1`과 `probe-2`에는 `NET_RAW`가 부여됩니다. 직접 실행하는 프로브라면 `docker run`에 `--cap-add NET_RAW`를 추가하거나, Compose 서비스에 `cap_add: [NET_RAW]`를 추가하세요.
+OneUptime의 프로브 `probe-1`과 `probe-2`에는 `NET_RAW`가 부여됩니다. 발견 항목에 `no-new-privileges`가 나오면 Compose 파일이 프로브 이미지보다 오래된 것입니다. `npm run update`를 실행하면 둘 다 같은 릴리스가 됩니다. 직접 실행하는 프로브라면 `docker run`에 `--cap-add NET_RAW`를 추가하거나, Compose 서비스에 `cap_add: [NET_RAW]`를 추가하세요.
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-차트는 프로브에 `NET_RAW`를 부여합니다. 이를 제거하는 Pod Security admission 수준이나 정책이 있으면 핑이 작동하지 않습니다. 프로브의 파드에 이를 허용하거나, 파드 보안 컨텍스트에서 sysctl `net.ipv4.ping_group_range`를 `0 2147483647`로 설정하세요.
+차트는 프로브에 `NET_RAW`를 부여하고 파드의 sysctl `net.ipv4.ping_group_range`를 `0 2147483647`로 설정하므로, 정책이 이 기능을 제거하는 곳에서도 핑을 보냅니다. 그래도 프로브가 핑을 보낼 수 없으면 Helm 값의 `probes.<name>.podSecurityContext.sysctls`에 이 sysctl을 추가하세요. 그곳에 설정한 목록이 차트의 목록을 대신합니다.
 :::
 
 ### 프로브 신세틱 브라우저

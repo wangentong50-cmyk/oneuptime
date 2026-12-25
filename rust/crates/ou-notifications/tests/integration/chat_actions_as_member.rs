@@ -7,8 +7,9 @@
 //! and changes nothing: an account that is not connected, a member whose role only reads, one
 //! who left the project, a press on a record of a project the workspace is not connected to,
 //! and a private incident they do not own. A command lists only what the member may read, and
-//! nothing for an account that is not connected.
-use crate::router_support::{router, send, FakeProvider, Reply, TestResult};
+//! nothing for an account that is not connected. Notification Logs name whoever pressed a button
+//! that did something, and nobody whose press did nothing.
+use crate::router_support::{router, send, until, Captured, FakeProvider, Reply, TestResult};
 use aws_lc_rs::encoding::AsDer;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::{KeySize, PrivateDecryptingKey};
@@ -18,7 +19,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use ou_db_pg::{find_table, InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor};
 use ou_notifications::router::NotificationRouterState;
@@ -42,6 +43,8 @@ const RESPONDER: &str = "U0RESPONDER";
 const VIEWER: &str = "U0VIEWER";
 const LEFT: &str = "U0LEFT";
 const STRANGER: &str = "U0STRANGER";
+/// The channel the Slack buttons are pressed in.
+const CHANNEL: &str = "C0INCIDENT";
 pub(crate) const RESPONDER_TEAMS: &str = "aad-responder";
 const VIEWER_TEAMS: &str = "aad-viewer";
 /// The token the bot posts in a Teams conversation with.
@@ -317,7 +320,7 @@ pub(crate) async fn world(pool: PgPool) -> Result<World, Box<dyn std::error::Err
         severity,
         "Checkout is down",
         false,
-        Some("C0INCIDENT"),
+        Some(CHANNEL),
     )
     .await?;
     let private_incident = incident_private(&pool, project, created, severity).await?;
@@ -414,7 +417,7 @@ async fn slack_post(
     send(app, request).await
 }
 
-/// A press of a button, by the Slack account `person`.
+/// A press of a button in the incident's channel, by the Slack account `person`.
 async fn press(
     app: &Router,
     person: &str,
@@ -425,6 +428,7 @@ async fn press(
         "type": "block_actions",
         "team": { "id": SLACK_TEAM },
         "user": { "id": person },
+        "channel": { "id": CHANNEL },
         "trigger_id": format!("trigger-{}", Uuid::new_v4().simple()),
         "actions": [{ "action_id": action_id, "value": value }]
     });
@@ -465,8 +469,82 @@ async fn notes(pool: &PgPool, incident: Uuid) -> Result<Vec<(String, Option<Uuid
     .await
 }
 
+/// What Slack was sent at `path`.
+fn sent(slack: &FakeProvider, path: &str) -> Vec<Captured> {
+    let requests = slack.requests().into_iter();
+    requests.filter(|request| request.path == path).collect()
+}
+
 fn message(answer: &Value) -> &str {
     answer["message"].as_str().unwrap_or_default()
+}
+
+/// An alert, an episode of incidents, one of alerts and a maintenance event of the incident's
+/// project, each in the first state of its kind.
+async fn other_records(world: &World) -> Result<[Uuid; 4], sqlx::Error> {
+    let records = [id(), id(), id(), id()];
+    let incident = s(world.incident);
+    for states in [
+        r#"INSERT INTO "AlertState" ("_id", "projectId", "name", "color", "order", "isCreatedState", "isAcknowledgedState", "isResolvedState", "version")
+           SELECT gen_random_uuid(), s."projectId", s."name", s."color", s."order", s."isCreatedState", s."isAcknowledgedState", s."isResolvedState", 1
+           FROM "IncidentState" s JOIN "Incident" i ON i."projectId" = s."projectId" WHERE i."_id" = $1"#,
+        r#"INSERT INTO "AlertSeverity" ("_id", "projectId", "name", "slug", "color", "order", "version")
+           SELECT gen_random_uuid(), s."projectId", s."name", s."slug", s."color", s."order", 1
+           FROM "IncidentSeverity" s JOIN "Incident" i ON i."projectId" = s."projectId" WHERE i."_id" = $1"#,
+        r#"INSERT INTO "ScheduledMaintenanceState" ("_id", "projectId", "name", "slug", "color", "order", "isScheduledState", "isOngoingState", "isEndedState", "isResolvedState", "version")
+           SELECT gen_random_uuid(), i."projectId", s.name, s.name, '#000000', s.nth, s.nth = 1, s.nth = 2, s.nth = 3, s.nth = 4, 1
+           FROM "Incident" i, (VALUES ('Scheduled', 1), ('Ongoing', 2), ('Ended', 3), ('Completed', 4)) AS s(name, nth) WHERE i."_id" = $1"#,
+    ] {
+        exec(&world.pool, states, std::slice::from_ref(&incident)).await?;
+    }
+    let of_the_incident = r#"INSERT INTO "IncidentEpisode" ("_id", "projectId", "title", "currentIncidentStateId", "incidentSeverityId", "version")
+        SELECT $1, "projectId", 'Checkout keeps failing', "currentIncidentStateId", "incidentSeverityId", 1 FROM "Incident" WHERE "_id" = $2"#;
+    let [alert, incident_episode, alert_episode, event] = records;
+    exec(
+        &world.pool,
+        of_the_incident,
+        &[s(incident_episode), incident],
+    )
+    .await?;
+    for (record, row) in [
+        (
+            alert,
+            r#"INSERT INTO "Alert" ("_id", "projectId", "title", "currentAlertStateId", "alertSeverityId", "version")
+               SELECT $1, s."projectId", 'Checkout is slow', s."_id", v."_id", 1 FROM "AlertState" s, "AlertSeverity" v WHERE s."isCreatedState""#,
+        ),
+        (
+            alert_episode,
+            r#"INSERT INTO "AlertEpisode" ("_id", "projectId", "title", "currentAlertStateId", "alertSeverityId", "version")
+               SELECT $1, s."projectId", 'Checkout stays slow', s."_id", v."_id", 1 FROM "AlertState" s, "AlertSeverity" v WHERE s."isCreatedState""#,
+        ),
+        (
+            event,
+            r#"INSERT INTO "ScheduledMaintenance" ("_id", "projectId", "title", "slug", "startsAt", "endsAt", "currentScheduledMaintenanceStateId", "version")
+               SELECT $1, s."projectId", 'Database upgrade', 'database-upgrade', NOW(), NOW() + INTERVAL '1 hour', s."_id", 1 FROM "ScheduledMaintenanceState" s WHERE s."isScheduledState""#,
+        ),
+    ] {
+        exec(&world.pool, row, &[s(record)]).await?;
+    }
+    Ok(records)
+}
+
+/// A button's row in Notification Logs: what it says, the workspace, the channel, who pressed it,
+/// and the record's column with its id.
+type Pressed = (String, String, Option<String>, Option<Uuid>, Value);
+
+/// Every button's row in Notification Logs, oldest first.
+async fn pressed(pool: &PgPool) -> Result<Vec<Pressed>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT "message", "workspaceType", "channelId", "userId",
+                  jsonb_strip_nulls(jsonb_build_object(
+                      'incidentId', "incidentId", 'alertId', "alertId",
+                      'incidentEpisodeId', "incidentEpisodeId", 'alertEpisodeId', "alertEpisodeId",
+                      'scheduledMaintenanceId', "scheduledMaintenanceId"))
+           FROM "WorkspaceNotificationLog"
+           WHERE "actionType" = 'ButtonPressed' AND "status" = 'Success' ORDER BY "createdAt""#,
+    )
+    .fetch_all(pool)
+    .await
 }
 
 #[tokio::test]
@@ -486,7 +564,7 @@ async fn a_slack_button_acknowledges_an_incident_as_the_member_who_pressed_it() 
     )
     .await?;
 
-    assert_eq!(message(&answer), "Incident marked as Acknowledged.");
+    assert_eq!(message(&answer), "You acknowledged Incident");
     assert_eq!(
         timeline(&world.pool, world.incident).await?,
         vec![(world.acknowledged, Some(world.responder))]
@@ -494,8 +572,8 @@ async fn a_slack_button_acknowledges_an_incident_as_the_member_who_pressed_it() 
     Ok(())
 }
 
-/// Somebody was faster, or pressed twice: what the incident is already is said in short, also in
-/// a state of the project's own that is placed after it, and nothing is written.
+/// Somebody was faster, or pressed twice: what the incident is already is said, also in a state of
+/// the project's own that is placed after it, and nothing is written.
 #[tokio::test]
 async fn a_button_on_an_incident_that_is_there_already_says_so() -> TestResult {
     let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
@@ -533,39 +611,35 @@ async fn a_button_on_an_incident_that_is_there_already_says_so() -> TestResult {
         (
             "Created",
             "AcknowledgeIncident",
-            "Incident marked as Acknowledged.",
+            "You acknowledged Incident",
         ),
         (
             "Acknowledged",
             "AcknowledgeIncident",
-            "Incident is already acknowledged.",
+            "Incident is already acknowledged",
         ),
         (
             "Monitoring",
             "AcknowledgeIncident",
-            "Incident is already acknowledged.",
+            "Incident is already acknowledged",
         ),
-        (
-            "Monitoring",
-            "ResolveIncident",
-            "Incident marked as Resolved.",
-        ),
+        ("Monitoring", "ResolveIncident", "You resolved Incident"),
         (
             "Resolved",
             "AcknowledgeIncident",
-            "Incident is already resolved.",
+            "Incident is already resolved",
         ),
         (
             "Resolved",
             "ResolveIncident",
-            "Incident is already resolved.",
+            "Incident is already resolved",
         ),
         (
             "Closed",
             "AcknowledgeIncident",
-            "Incident is already resolved.",
+            "Incident is already resolved",
         ),
-        ("Closed", "ResolveIncident", "Incident is already resolved."),
+        ("Closed", "ResolveIncident", "Incident is already resolved"),
     ] {
         exec(
             &world.pool,
@@ -584,7 +658,7 @@ async fn a_button_on_an_incident_that_is_there_already_says_so() -> TestResult {
         assert_eq!(message(&answer), said, "{action} in {state}");
         assert_eq!(
             timeline(&world.pool, world.incident).await?.len(),
-            usize::from(said.contains("marked as")),
+            usize::from(said.starts_with("You ")),
             "{action} in {state}"
         );
     }
@@ -604,7 +678,10 @@ async fn a_slack_button_changes_nothing_for_anybody_who_may_not_change_the_incid
 
     // An account that is not connected to anybody in OneUptime.
     let answer = press(&app, STRANGER, "AcknowledgeIncident", &incident).await?;
-    assert_eq!(message(&answer), NOT_CONNECTED);
+    assert_eq!(
+        message(&answer),
+        "Connect your Slack account to acknowledge this incident"
+    );
 
     // A member whose role only reads.
     let answer = press(&app, VIEWER, "ResolveIncident", &incident).await?;
@@ -651,6 +728,249 @@ async fn a_slack_button_changes_nothing_for_anybody_who_may_not_change_the_incid
     ] {
         assert_eq!(timeline(&world.pool, incident).await?, vec![]);
     }
+    assert_eq!(pressed(&world.pool).await?, vec![]);
+    Ok(())
+}
+
+/// Notification Logs name who moved a record with a button, the channel and the record, for every
+/// kind of record a chat can move (#17478).
+#[tokio::test]
+async fn notification_logs_name_who_moved_a_record_with_a_button() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let world = world(pool).await?;
+    let slack = FakeProvider::start(StatusCode::OK, r#"{"ok":true}"#).await?;
+    let app = app(&world, &slack, None);
+    let incident = world.incident;
+    let [alert, incident_episode, alert_episode, event] = other_records(&world).await?;
+
+    let mut expected = Vec::new();
+    for (column, record, moves) in [
+        (
+            "incidentId",
+            incident,
+            [
+                ("AcknowledgeIncident", "acknowledge_incident"),
+                ("ResolveIncident", "resolve_incident"),
+            ],
+        ),
+        (
+            "alertId",
+            alert,
+            [
+                ("AcknowledgeAlert", "acknowledge_alert"),
+                ("ResolveAlert", "resolve_alert"),
+            ],
+        ),
+        (
+            "incidentEpisodeId",
+            incident_episode,
+            [
+                ("AcknowledgeIncidentEpisode", "acknowledge_incident_episode"),
+                ("ResolveIncidentEpisode", "resolve_incident_episode"),
+            ],
+        ),
+        (
+            "alertEpisodeId",
+            alert_episode,
+            [
+                ("AcknowledgeAlertEpisode", "acknowledge_alert_episode"),
+                ("ResolveAlertEpisode", "resolve_alert_episode"),
+            ],
+        ),
+        (
+            "scheduledMaintenanceId",
+            event,
+            [
+                ("MarkAsOngoing", "mark_scheduled_maintenance_as_ongoing"),
+                ("MarkAsComplete", "mark_scheduled_maintenance_as_complete"),
+            ],
+        ),
+    ] {
+        for (action, button) in moves {
+            let answer = press(&app, RESPONDER, action, &record.to_string()).await?;
+            assert!(message(&answer).starts_with("You "), "{action}: {answer}");
+            expected.push((
+                format!("User pressed button: {button}"),
+                "Slack".to_owned(),
+                Some(CHANNEL.to_owned()),
+                Some(world.responder),
+                json!({ column: record.to_string() }),
+            ));
+        }
+    }
+
+    assert_eq!(pressed(&world.pool).await?, expected);
+    Ok(())
+}
+
+/// What Slack shows somebody who pressed a button with a response URL: the text of its blocks.
+async fn told_in_slack(
+    app: &Router,
+    slack: &FakeProvider,
+    person: &str,
+    action_id: &str,
+    record: Uuid,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let payload = json!({
+        "type": "block_actions",
+        "team": { "id": SLACK_TEAM },
+        "user": { "id": person },
+        "channel": { "id": CHANNEL },
+        "trigger_id": Uuid::new_v4(),
+        "response_url": format!("{}/answers", slack.base_url),
+        "actions": [{ "action_id": action_id, "value": record.to_string() }]
+    });
+    let payload = payload.to_string();
+    let body: String = url::form_urlencoded::byte_serialize(payload.as_bytes()).collect();
+    let body = format!("payload={body}");
+    let form = "application/x-www-form-urlencoded";
+    let reply = slack_post(app, "/api/slack/actions", &body, form).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    let requests = slack.requests();
+    let answered = requests.last().ok_or("nothing was answered")?;
+    assert_eq!(answered.path, "/answers");
+    let answer: Value = serde_json::from_slice(&answered.body)?;
+    assert_eq!(answer["response_type"], "ephemeral");
+    let text = answer["blocks"][0]["text"]["text"].as_str();
+    Ok(text.unwrap_or_default().to_owned())
+}
+
+/// Puts a record in the state its newest timeline row names, as the domain that keeps the records
+/// does: it is not in this crate.
+async fn follow_the_timeline(pool: &PgPool, table: &str, record: Uuid) -> Result<(), sqlx::Error> {
+    let kind = if table == "Incident" {
+        "incident"
+    } else {
+        "scheduledMaintenance"
+    };
+    let update = format!(
+        r#"UPDATE "{table}" SET "current{table}StateId" =
+               (SELECT "{kind}StateId" FROM "{table}StateTimeline" WHERE "{kind}Id" = $1
+                ORDER BY "createdAt" DESC LIMIT 1)
+           WHERE "_id" = $1"#
+    );
+    exec(pool, &update, &[s(record)]).await
+}
+
+/// The moment Slack draws in each reader's zone, with what it shows where it cannot.
+fn slack_time(at: DateTime<Utc>) -> String {
+    let clock = at.format("%H:%M UTC");
+    format!("<!date^{}^{{time}}|{clock}>", at.timestamp())
+}
+
+/// Whoever comes too late is told who was first and when, and nothing changes; whoever may not do
+/// it is told that and no more (#16932).
+#[tokio::test]
+async fn a_late_press_says_who_was_first_and_when() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let world = world(pool).await?;
+    let slack = FakeProvider::start(StatusCode::OK, r#"{"ok":true}"#).await?;
+    let app = app(&world, &slack, None);
+    let (incident, me) = (world.incident, RESPONDER);
+    let name = r#"SELECT "name" FROM "User" WHERE "_id" = $1"#;
+    let name: String = sqlx::query_scalar(name)
+        .bind(world.responder)
+        .fetch_one(&world.pool)
+        .await?;
+
+    let told = told_in_slack(&app, &slack, me, "AcknowledgeIncident", incident).await?;
+    assert_eq!(told, "✅ You acknowledged *Incident*.");
+    follow_the_timeline(&world.pool, "Incident", incident).await?;
+    let since = r#"SELECT MAX(COALESCE("startsAt", "createdAt")) FROM "IncidentStateTimeline"
+                   WHERE "incidentId" = $1"#;
+    let acknowledged: DateTime<Utc> = sqlx::query_scalar(since)
+        .bind(incident)
+        .fetch_one(&world.pool)
+        .await?;
+    let told = told_in_slack(&app, &slack, me, "AcknowledgeIncident", incident).await?;
+    let at = slack_time(acknowledged);
+    assert_eq!(
+        told,
+        format!("✅ *Incident* was already acknowledged by *{name}* at {at}.")
+    );
+
+    told_in_slack(&app, &slack, me, "ResolveIncident", incident).await?;
+    follow_the_timeline(&world.pool, "Incident", incident).await?;
+    for late in ["AcknowledgeIncident", "ResolveIncident"] {
+        let told = told_in_slack(&app, &slack, me, late, incident).await?;
+        let expected = format!("✅ *Incident* was already resolved by *{name}* at ");
+        assert!(told.starts_with(&expected), "{late}: {told}");
+    }
+    let told = told_in_slack(&app, &slack, VIEWER, "AcknowledgeIncident", incident).await?;
+    assert!(
+        told.starts_with("You do not have permission to acknowledge this incident."),
+        "{told}"
+    );
+
+    assert_eq!(timeline(&world.pool, incident).await?.len(), 2);
+    // Notification Logs have what was done, and nothing of the late ones.
+    assert_eq!(pressed(&world.pool).await?.len(), 2);
+    Ok(())
+}
+
+/// Mark as Completed completes a maintenance event, as the Dashboard's button does, also one that
+/// has ended; on one that is complete it says who completed it and when (#17049).
+#[tokio::test]
+async fn mark_as_completed_completes_a_maintenance_event() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let world = world(pool).await?;
+    let slack = FakeProvider::start(StatusCode::OK, r#"{"ok":true}"#).await?;
+    let app = app(&world, &slack, None);
+    let [_, _, _, event] = other_records(&world).await?;
+    let end = r#"UPDATE "ScheduledMaintenance" SET "currentScheduledMaintenanceStateId" =
+                     (SELECT "_id" FROM "ScheduledMaintenanceState" WHERE "isEndedState")
+                 WHERE "_id" = $1"#;
+    exec(&world.pool, end, &[s(event)]).await?;
+
+    let told = told_in_slack(&app, &slack, RESPONDER, "MarkAsOngoing", event).await?;
+    assert_eq!(told, "✅ *Scheduled Maintenance* has already started.");
+    let told = told_in_slack(&app, &slack, RESPONDER, "MarkAsComplete", event).await?;
+    assert_eq!(told, "✅ You completed *Scheduled Maintenance*.");
+    let states: Vec<String> = sqlx::query_scalar(
+        r#"SELECT s."name" FROM "ScheduledMaintenanceStateTimeline" t
+           JOIN "ScheduledMaintenanceState" s ON s."_id" = t."scheduledMaintenanceStateId"
+           WHERE t."scheduledMaintenanceId" = $1"#,
+    )
+    .bind(event)
+    .fetch_all(&world.pool)
+    .await?;
+    assert_eq!(states, ["Completed"]);
+    follow_the_timeline(&world.pool, "ScheduledMaintenance", event).await?;
+
+    let told = told_in_slack(&app, &slack, RESPONDER, "MarkAsComplete", event).await?;
+    assert!(
+        told.starts_with("✅ *Scheduled Maintenance* was already completed by *"),
+        "{told}"
+    );
+    Ok(())
+}
+
+/// A button does its work also while Notification Logs cannot be written (#17478).
+#[tokio::test]
+async fn a_button_works_while_notification_logs_cannot_be_written() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let world = world(pool).await?;
+    let slack = FakeProvider::start(StatusCode::OK, r#"{"ok":true}"#).await?;
+    let app = app(&world, &slack, None);
+    let no_log = r#"ALTER TABLE "WorkspaceNotificationLog" RENAME TO "Away""#;
+    exec(&world.pool, no_log, &[]).await?;
+
+    let incident = world.incident.to_string();
+    let answer = press(&app, RESPONDER, "AcknowledgeIncident", &incident).await?;
+
+    assert_eq!(message(&answer), "You acknowledged Incident");
+    assert_eq!(
+        timeline(&world.pool, world.incident).await?,
+        vec![(world.acknowledged, Some(world.responder))]
+    );
     Ok(())
 }
 
@@ -760,13 +1080,18 @@ async fn a_note_form_is_opened_only_for_a_member_who_could_save_it() -> TestResu
     assert!(message(&refused)
         .starts_with("You do not have permission to add a private note to this incident."));
     let stranger = press(&app, STRANGER, "AddIncidentNote", &incident).await?;
-    assert_eq!(message(&stranger), NOT_CONNECTED);
-    assert!(slack.requests().is_empty(), "no form was opened");
+    assert_eq!(
+        message(&stranger),
+        "Connect your Slack account to add a note to this incident"
+    );
+    assert!(sent(&slack, "/views.open").is_empty(), "no form was opened");
 
     let opened = press(&app, RESPONDER, "AddIncidentNote", &incident).await?;
     assert_eq!(message(&opened), "Opened note dialog.");
-    let request = slack.single_request()?;
-    assert_eq!(request.path, "/views.open");
+    let forms = sent(&slack, "/views.open");
+    let [request] = &forms[..] else {
+        return Err(format!("{forms:?}").into());
+    };
     let view = request.json()?;
     assert_eq!(view["view"]["private_metadata"], json!(incident));
     Ok(())
@@ -875,32 +1200,41 @@ async fn a_pin_saves_a_message_as_a_note_only_for_a_member_who_may_add_it() -> T
     Ok(())
 }
 
-/// `/oneuptime <text>`, typed by the Slack account `person`.
+/// `/oneuptime <text>`, typed in the incident's channel by the Slack account `person`, and what
+/// they alone are told: at once, or behind the request.
 async fn command(
     app: &Router,
+    slack: &FakeProvider,
     person: &str,
     text: &str,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let body = format!(
-        "command=%2Foneuptime&text={}&team_id={SLACK_TEAM}&user_id={person}",
-        url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>()
-    );
-    let reply = slack_post(
-        app,
-        "/api/slack/command",
-        &body,
-        "application/x-www-form-urlencoded",
-    )
-    .await?;
+    const ANSWERS: &str = "/answers";
+    let before = sent(slack, ANSWERS).len();
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("command", "/oneuptime"),
+            ("text", text),
+            ("team_id", SLACK_TEAM),
+            ("user_id", person),
+            ("channel_id", CHANNEL),
+            ("response_url", &format!("{}{ANSWERS}", slack.base_url)),
+        ])
+        .finish();
+    let form = "application/x-www-form-urlencoded";
+    let reply = slack_post(app, "/api/slack/command", &body, form).await?;
     assert_eq!(reply.status, StatusCode::OK);
-    Ok(reply.json()?["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned())
+    if !reply.body.is_empty() {
+        return Ok(reply.text());
+    }
+    until(|| sent(slack, ANSWERS).len() > before).await;
+    let answers = sent(slack, ANSWERS);
+    let answer = answers.get(before).ok_or("no answer")?.json()?;
+    assert_eq!(answer["response_type"], "ephemeral");
+    Ok(answer.to_string())
 }
 
 #[tokio::test]
-async fn a_command_lists_only_what_the_member_may_read() -> TestResult {
+async fn a_command_shows_only_what_the_member_may_read() -> TestResult {
     let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
         return Ok(());
     };
@@ -908,30 +1242,49 @@ async fn a_command_lists_only_what_the_member_may_read() -> TestResult {
     let slack = FakeProvider::start(StatusCode::OK, r#"{"ok":true}"#).await?;
     let app = app(&world, &slack, None);
 
-    let listed = command(&app, RESPONDER, "incident").await?;
+    // In the incident's own channel.
+    let shown = command(&app, &slack, RESPONDER, "incident").await?;
+    assert!(shown.contains("Checkout is down"), "{shown}");
+    for (person, why) in [
+        (
+            STRANGER,
+            "Connect your Slack account to declare an incident",
+        ),
+        (LEFT, NOT_A_MEMBER),
+    ] {
+        let refused = command(&app, &slack, person, "incident").await?;
+        assert!(refused.contains(why), "{refused}");
+        assert!(!refused.contains("Checkout is down"), "{refused}");
+    }
+
+    // The Home lists what is open: no private incident they do not own, and none of a project
+    // that is connected to another workspace.
+    let opened = json!({
+        "type": "event_callback",
+        "team_id": SLACK_TEAM,
+        "event": { "type": "app_home_opened", "user": RESPONDER, "tab": "home" },
+    });
+    let events = "/api/slack/events";
+    slack_post(&app, events, &opened.to_string(), "application/json").await?;
+    until(|| !sent(&slack, "/views.publish").is_empty()).await;
+    let homes = sent(&slack, "/views.publish");
+    let listed = homes.first().ok_or("no Home was drawn")?.json()?;
+    let listed = listed.to_string();
     assert!(listed.contains("Checkout is down"), "{listed}");
     assert!(!listed.contains("Payroll export leaked"), "{listed}");
     assert!(!listed.contains("Another project's incident"), "{listed}");
 
-    for person in [STRANGER, LEFT] {
-        let refused = command(&app, person, "incident").await?;
-        assert!(!refused.contains("Checkout is down"), "{refused}");
-        let expected = if person == STRANGER {
-            NOT_CONNECTED
-        } else {
-            NOT_A_MEMBER
-        };
-        assert_eq!(refused, expected);
-    }
-
-    let summary = command(&app, RESPONDER, "oncall").await?;
-    assert!(summary.starts_with("Open incidents: *1*"), "{summary}");
+    let on_call = command(&app, &slack, RESPONDER, "oncall").await?;
+    assert!(on_call.contains("No on-call schedules yet."), "{on_call}");
 
     // A question is not answered with OneUptime AI on this server yet, and says so rather than
     // showing the member's records in its place (#15091).
-    let asked = command(&app, RESPONDER, "ask why is checkout slow?").await?;
-    assert_eq!(asked, ou_notifications::router::CHAT_AI_NOT_AVAILABLE);
-    assert!(!asked.contains("Open incidents"), "{asked}");
+    let asked = command(&app, &slack, RESPONDER, "ask why is checkout slow?").await?;
+    assert!(
+        asked.contains(ou_notifications::router::CHAT_AI_NOT_AVAILABLE),
+        "{asked}"
+    );
+    assert!(!asked.contains("Checkout is down"), "{asked}");
     Ok(())
 }
 
@@ -941,6 +1294,13 @@ async fn a_menu_offers_choices_only_to_a_connected_member() -> TestResult {
         return Ok(());
     };
     let world = world(pool).await?;
+    exec(
+        &world.pool,
+        r#"INSERT INTO "Service" ("_id", "projectId", "name", "slug", "version")
+           SELECT $1, "projectId", 'checkout', 'checkout', 1 FROM "Incident" WHERE "_id" = $2"#,
+        &[s(id()), s(world.incident)],
+    )
+    .await?;
     let slack = FakeProvider::start(StatusCode::OK, r#"{"ok":true}"#).await?;
     let app = app(&world, &slack, None);
     let load = |person: &str| {
@@ -948,8 +1308,8 @@ async fn a_menu_offers_choices_only_to_a_connected_member() -> TestResult {
             "type": "block_suggestion",
             "team": { "id": SLACK_TEAM },
             "user": { "id": person },
-            "action_id": "incident_severity",
-            "value": ""
+            "action_id": "affectedResources",
+            "value": "check"
         });
         format!(
             "payload={}",
@@ -966,7 +1326,7 @@ async fn a_menu_offers_choices_only_to_a_connected_member() -> TestResult {
     )
     .await?
     .json()?;
-    assert_eq!(offered["options"][0]["text"]["text"], "Critical");
+    assert_eq!(offered["options"][0]["text"]["text"], "checkout (Service)");
 
     let stranger = slack_post(
         &app,
@@ -1132,13 +1492,22 @@ async fn a_teams_button_acts_only_as_a_connected_member_who_may_act() -> TestRes
     )
     .await?;
     assert!(
-        responder.contains("Incident marked as Acknowledged."),
+        responder.contains("✅ You acknowledged **Incident**."),
         "{responder}"
     );
     assert_eq!(
         timeline(&world.pool, world.incident).await?,
         vec![(world.acknowledged, Some(world.responder))]
     );
+    // Notification Logs name the one whose press did something, and none of the others.
+    let acknowledged: Pressed = (
+        "User pressed button: acknowledge_incident".to_owned(),
+        "MicrosoftTeams".to_owned(),
+        Some("19:channel@thread.tacv2".to_owned()),
+        Some(world.responder),
+        json!({ "incidentId": incident }),
+    );
+    assert_eq!(pressed(&world.pool).await?, vec![acknowledged]);
     Ok(())
 }
 
@@ -1312,7 +1681,7 @@ async fn a_teams_button_sent_as_a_message_is_pressed_and_answered_in_the_convers
     assert!(
         replies[1]
             .to_string()
-            .contains("Incident marked as Acknowledged."),
+            .contains("✅ You acknowledged **Incident**."),
         "{}",
         replies[1]
     );

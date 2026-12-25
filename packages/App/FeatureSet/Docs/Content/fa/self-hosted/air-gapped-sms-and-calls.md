@@ -61,6 +61,7 @@ flowchart TB
 
 - **سیگنالینگ:** SIP مطابق با RFC 3261 روی UDP، TCP یا TLS با احراز هویت Digest از نوع RFC 2617 MD5 و RFC 7616 SHA-256.
 - **رسانه:** جریان صوتی RTP مطابق با RFC 3550 با نرخ 8 kHz و کدک‌های G.711 PCMU (`PT 0`) و PCMA (`PT 8`).
+- **مدت زنگ خوردن:** تلفن فردی که فراخوانده می‌شود 30 ثانیه زنگ می‌خورد. اگر در این مدت کسی پاسخ ندهد، درگاه زنگ را قطع می‌کند و به OneUptime خبر می‌دهد که کسی پاسخ نداد.
 - **DTMF تعاملی:** هم بسته‌های `telephone-event` مطابق با RFC 4733 و هم تون‌های صوتی درون‌باند Goertzel را با قطع فوری پخش در حین شنیدن (`1` تأیید، `2` تشدید، `3` برطرف کردن) دریافت می‌کند.
 - **تبدیل متن به گفتار آفلاین:** در صورت وجود، از مدل‌های صوتی عصبی محلی Piper ONNX مونت‌شده در `/voices` استفاده می‌کند و در غیر این صورت به‌طور خودکار به موتور چندزبانه داخلی eSpeak-NG بازمی‌گردد.
 - **احراز هویت:** تمام درخواست‌های `/call`، `/test`، پیوندهای اقدام و وب‌هوک‌های وضعیت تماس با HMAC-SHA256 (`X-OneUptime-Signature`) امضا می‌شوند.
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > هر تماس دو پورت از بازه صوتی را به کار می‌گیرد، بنابراین بازه پیش‌فرض (10000 تا 10200) برای 101 تماس هم‌زمان کافی است. وقتی هم‌زمان با افراد بیشتری تماس گرفته شود، تماس بعدی تا یک دقیقه منتظر یک پورت می‌ماند. پس از آن از هر پورت آزاد دیگری استفاده می‌کند و فایروالی که فقط این بازه را عبور می‌دهد ممکن است تماس را بی‌صدا کند. برای بزرگ‌تر کردن بازه، `sipVoiceGateway.rtp.portMin` و `sipVoiceGateway.rtp.portMax` یا در `config.env` مقدارهای `SIP_RTP_PORT_MIN` و `SIP_RTP_PORT_MAX` را تنظیم کنید.
 
+> [!IMPORTANT]
+> فقط PBX شما باید به پورت‌های صوتی (10000 تا 10200) دسترسی داشته باشد. در فایروال، این پورت‌ها را تنها برای نشانی PBX باز کنید و اگر PBX تلفن‌ها را وادار می‌کند صدایشان را مستقیم بفرستند (direct media)، برای نشانی تلفن‌های خود نیز باز کنید. درگاه صدا و کلیدها را فقط از نشانی‌ای می‌پذیرد که PBX برای هر تماس اعلام می‌کند. پشت ترجمه نشانی (NAT)، نشانی واقعی را یک بار در آغاز تماس یاد می‌گیرد. هرگاه چیز دیگری را دور بیندازد، در هر تماس یک بار آن را در گزارش خود می‌نویسد. اگر PBX شما می‌تواند صدا را رمزگذاری کند، در `config.env` مقدار `SIP_SRTP_MODE=required` یا `sipVoiceGateway.sip.srtpMode: required` را تنظیم کنید.
+
 ### نصب صداهای عصبی آفلاین Piper
 
 ایمیج کانتینر هر دو باینری گفتار عصبی **Piper ONNX** (`piper`) و **eSpeak-NG** را بدون هیچ دانلودی در زمان اجرا در خود جای داده است تا تماس‌های صوتی به‌صورت آفلاین فوراً کار کنند. برای تغییر از eSpeak-NG به صداهای عصبی چندزبانه طبیعی (برای نمونه فرانسوی `fr_FR`، آلمانی `de_DE` یا انگلیسی `en_US`)، فایل‌های جفت‌شده `.onnx` و `.onnx.json` را در `/voices` قرار دهید:
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 برای Docker Compose، مقادیر `SIP_REGISTER_ENABLED=true`، `SIP_REGISTER_EXPIRES=300` و به‌صورت اختیاری `SIP_AUTH_USERNAME` و `SIP_PUBLIC_HOST` را در `config.env` تنظیم کنید. وضعیت زنده ثبت (`disabled`، `registering`، `registered`، `failed`)، زمان انقضا و وضعیت افت سلامت در `GET /healthz` و `POST /test` گزارش می‌شود و درگاه هنگام خاموش شدن لغو ثبت منظم با `Expires: 0` ارسال می‌کند.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### رسانه صوتی رمزنگاری‌شده (SDES-SRTP)
 

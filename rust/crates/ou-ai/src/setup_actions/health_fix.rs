@@ -579,6 +579,7 @@ impl SetupAction for ApplySetupHealthFix {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
         let mut arguments = args;
@@ -600,7 +601,9 @@ impl SetupAction for ApplySetupHealthFix {
                         ],
                         named_arguments: vec!["fix".to_string(), "channel".to_string()],
                         described_arguments: Vec::new(),
+                        ..CardWords::default()
                     },
+                    not_run_without_approval: None,
                 }
             }
             FixPlan::CreateOnCallRule {
@@ -655,7 +658,9 @@ impl SetupAction for ApplySetupHealthFix {
                         description: lines,
                         named_arguments: vec!["fix".to_string(), "policy".to_string()],
                         described_arguments: vec!["target".to_string(), "monitors".to_string()],
+                        ..CardWords::default()
                     },
+                    not_run_without_approval: None,
                 }
             }
         }
@@ -728,6 +733,7 @@ impl SetupAction for ApplySetupHealthFix {
                         link: Some(target),
                         test_page: None,
                     }),
+                    record_seen: None,
                 })
             }
             FixPlan::CreateOnCallRule {
@@ -883,6 +889,7 @@ impl SetupAction for ApplySetupHealthFix {
                         link: Some(target),
                         test_page: None,
                     }),
+                    record_seen: None,
                 })
             }
         }

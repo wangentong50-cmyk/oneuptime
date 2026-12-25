@@ -29,7 +29,7 @@ use ou_domain_incidents::policy_runs::schedule_handoff::{
     HandoffDeps, EVENT_NEXT_ON_CALL_ROSTER, EVENT_NO_LONGER_ON_CALL_ROSTER, EVENT_ON_CALL_ROSTER,
 };
 use ou_domain_incidents::policy_runs::schedule_roster::run_refresh_handoff_time;
-use ou_model_hooks::feed::{GREEN_500, RED_500};
+use ou_model_hooks::feed::{GREEN_500, RED_500, YELLOW_500};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
 use ou_notifications::email_settings::{
@@ -43,6 +43,7 @@ use ou_workers::catalog::{find_job_spec, DomainExecutorRegistry};
 use ou_workers::cron::WorkerJobContext;
 use ou_workers::execution::JobDeadline;
 use ou_workers::executors::support::ExecutorDeps;
+use ou_workers::notices_on_their_way;
 use ou_workers::user_notifications::{ChannelDispatcher, UserNotificationService};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
@@ -179,7 +180,7 @@ fn deps(pool: &PgPool, mailbox: &Arc<Mailbox>) -> ExecutorDeps {
     .with_mail_service(mail)
 }
 
-/// Runs the job as the server's registry resolves it.
+/// Runs the job as the server's registry resolves it, until all are told.
 async fn run_from_the_registry(deps: &ExecutorDeps) -> TestResult<u64> {
     let mut registry = DomainExecutorRegistry::ported_only();
     ou_workers::register_executors(&mut registry, deps);
@@ -187,14 +188,12 @@ async fn run_from_the_registry(deps: &ExecutorDeps) -> TestResult<u64> {
     let spec = find_job_spec(JOB, false).ok_or("the job is in the catalog")?;
     assert!(registry.runs(spec), "{JOB} runs on the server");
     let ctx = WorkerJobContext::new(JOB, spec.queue, json!({}), JobDeadline::none());
-    Ok(registry
-        .resolve(spec)
-        .execute(spec, &ctx)
-        .await?
-        .records_processed)
+    let ran = registry.resolve(spec).execute(spec, &ctx).await?;
+    notices_on_their_way::finish().await;
+    Ok(ran.records_processed)
 }
 
-/// Runs the job's work at `now`, texting through `twilio`.
+/// Runs the job's work at `now`, texting through `twilio`, until all are told.
 async fn run_at(deps: &ExecutorDeps, twilio: &str, now: DateTime<Utc>) -> TestResult<u64> {
     let store = PgOnCallStore::new(deps.pool.clone(), String::new(), None);
     let notifications = UserNotificationService::new(
@@ -210,7 +209,9 @@ async fn run_at(deps: &ExecutorDeps, twilio: &str, now: DateTime<Utc>) -> TestRe
         channels: &PolicyChannels::from_executor_deps(deps),
         user_groups: deps.workspace_user_groups.as_ref(),
     };
-    Ok(run_refresh_handoff_time(&handoff, now, &|| false).await?)
+    let handed_over = run_refresh_handoff_time(&handoff, now, &|| false).await?;
+    notices_on_their_way::finish().await;
+    Ok(handed_over)
 }
 
 async fn exec(pool: &PgPool, sql: &'static str, ids: &[Uuid]) -> TestResult {
@@ -759,7 +760,9 @@ async fn a_layer_change_made_through_the_api_is_told_once_it_is_quiet_then_let_g
     assert!(registry.runs(spec), "{job} runs on the server");
     let run = || async {
         let ctx = WorkerJobContext::new(job, spec.queue, json!({}), JobDeadline::none());
-        registry.resolve(spec).execute(spec, &ctx).await
+        let ran = registry.resolve(spec).execute(spec, &ctx).await;
+        notices_on_their_way::finish().await;
+        ran
     };
     assert_eq!(run().await?.records_processed, 0);
     assert!(mailbox.take().is_empty());
@@ -817,7 +820,7 @@ async fn feed(
 }
 
 /// What one channel's words are for, and what they are in Slack and in Mattermost.
-type Said = (
+pub(crate) type Said = (
     Vec<WorkspaceUpdateKind>,
     Option<Vec<WorkspaceUpdateKind>>,
     Option<Vec<WorkspaceUpdateKind>>,
@@ -827,7 +830,7 @@ type Said = (
 );
 
 /// What `messages` said of `policy`, in order.
-fn said_of(messages: &[WorkspaceMessage], policy: Uuid) -> Vec<Said> {
+pub(crate) fn said_of(messages: &[WorkspaceMessage], policy: Uuid) -> Vec<Said> {
     messages
         .iter()
         .filter(|message| message.record.id == policy.to_string())
@@ -1117,6 +1120,262 @@ async fn each_policys_feed_and_channels_are_told_a_hand_off_once() -> TestResult
             gap(&ana_named, &words(day(3))),
         )]
     );
+    Ok(())
+}
+
+/// What channels were told, with the kinds of news it was.
+type Told = Vec<(Vec<WorkspaceUpdateKind>, String)>;
+
+/// A schedule in UTC that covers only the hours in which Ana, its only person, is on call: 08:00 to
+/// 16:00 each day from tomorrow.
+struct Office {
+    pool: PgPool,
+    seeded: Seeded,
+    /// Midnight before the schedule's first day.
+    begins: DateTime<Utc>,
+    deps: ExecutorDeps,
+    twilio: String,
+    mailbox: Arc<Mailbox>,
+    channels: Arc<RecordedChannels>,
+}
+
+impl Office {
+    async fn open(pool: &PgPool) -> TestResult<Self> {
+        let seeded = seed(pool).await?;
+        let begins = Utc::now().duration_trunc(ChronoDuration::days(1))? + ChronoDuration::days(1);
+        exec(
+            pool,
+            r#"DELETE FROM "OnCallDutyPolicyScheduleLayerUser" WHERE "userId" <> $1"#,
+            &[seeded.ana],
+        )
+        .await?;
+        exec(
+            pool,
+            r#"UPDATE "OnCallDutyPolicySchedule" SET "coversOnlyActiveHours" = TRUE WHERE "_id" = $1"#,
+            &[seeded.schedule],
+        )
+        .await?;
+        sqlx::query(
+            r#"UPDATE "OnCallDutyPolicyScheduleLayer"
+               SET "startsAt" = $2, "handOffTime" = $2, "restrictionTimes" = $3
+               WHERE "onCallDutyPolicyScheduleId" = $1"#,
+        )
+        .bind(seeded.schedule)
+        .bind(begins)
+        .bind(json!({"_type": "RestrictionTimes", "value": {
+            "restictionType": "Daily",
+            "dayRestrictionTimes": {
+                "startTime": {"_type": "DateTime", "value": "2026-01-01T08:00:00.000Z"},
+                "endTime": {"_type": "DateTime", "value": "2026-01-01T16:00:00.000Z"}
+            },
+            "weeklyRestrictionTimes": []
+        }}))
+        .execute(pool)
+        .await?;
+        let account = WorkspaceAccount {
+            id: "U0ANA".to_string(),
+            name: Some("ana.lee".to_string()),
+            connected_as: None,
+        };
+        let channels = Arc::new(RecordedChannels::connected_to(
+            vec![WorkspaceType::Slack],
+            vec![(seeded.ana.to_string(), WorkspaceType::Slack, account)],
+        ));
+        let mailbox = Arc::new(Mailbox::default());
+        let deps = deps(pool, &mailbox)
+            .with_workspace_messaging(Arc::clone(&channels) as Arc<dyn WorkspaceMessaging>);
+        let (twilio, _texts) = start_twilio().await?;
+        Ok(Self {
+            pool: pool.clone(),
+            seeded,
+            begins,
+            deps,
+            twilio,
+            mailbox,
+            channels,
+        })
+    }
+
+    /// `hour`:00 of the schedule's `day`, the first being 0.
+    fn at(&self, day: i64, hour: i64) -> DateTime<Utc> {
+        self.begins + ChronoDuration::hours(day * 24 + hour)
+    }
+
+    /// Ana is away from `from` to `until`, and nobody covers for her.
+    async fn is_away(&self, from: DateTime<Utc>, until: DateTime<Utc>) -> TestResult {
+        sqlx::query(
+            r#"INSERT INTO "OnCallDutyPolicyUserOverride" ("_id", "projectId", "overrideUserId",
+                   "startsAt", "endsAt", "version", "createdAt", "updatedAt")
+               VALUES ($1, $2, $3, $4, $5, 1, NOW(), NOW())"#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(self.seeded.project)
+        .bind(self.seeded.ana)
+        .bind(from)
+        .bind(until)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// The job's run at `now`: whether Ana is on call then, until when nobody is meant to be, and
+    /// what the channels of Payments were told, with what it was about.
+    async fn runs_at(&self, now: DateTime<Utc>) -> TestResult<(bool, Option<DateTime<Utc>>, Told)> {
+        run_at(&self.deps, &self.twilio, now).await?;
+        let (on_call, off_hours_until): (Option<Uuid>, Option<DateTime<Utc>>) = sqlx::query_as(
+            r#"SELECT "currentUserIdOnRoster", "rosterOffHoursUntil"
+               FROM "OnCallDutyPolicySchedule" WHERE "_id" = $1"#,
+        )
+        .bind(self.seeded.schedule)
+        .fetch_one(&self.pool)
+        .await?;
+        let told = said_of(&self.channels.take(), self.seeded.payments)
+            .into_iter()
+            .map(|(kinds, .., in_slack, _)| (kinds, in_slack))
+            .collect();
+        Ok((on_call.is_some(), off_hours_until, told))
+    }
+
+    /// The last entry of Payments' feed, as (event, color, text), and how many there are.
+    async fn last_entry(&self) -> TestResult<((String, String, String), usize)> {
+        let mut entries = feed(&self.pool, self.seeded.payments).await?;
+        let count = entries.len();
+        let (event, color, _, text) = entries.pop().ok_or("no entry")?;
+        Ok(((event, color, text), count))
+    }
+
+    /// Payments, as the lines about it link it.
+    fn payments(&self) -> String {
+        format!(
+            "[Payments](https://app.example.com/dashboard/{}/on-call-duty/policies/{})",
+            self.seeded.project, self.seeded.payments
+        )
+    }
+
+    /// Ana, as the feed links her.
+    fn ana(&self) -> String {
+        format!(
+            "**[Ana](https://app.example.com/dashboard/{}/users/{})**",
+            self.seeded.project, self.seeded.ana
+        )
+    }
+}
+
+/// `at`, as Slack is handed it.
+fn in_slack(at: DateTime<Utc>) -> String {
+    let at = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    format!("{{{{DATE({at}, SHORT)}}}} at {{{{TIME({at})}}}}")
+}
+
+/// `at`, as the feed of a policy of a schedule in UTC writes it.
+fn in_feed(at: DateTime<Utc>) -> String {
+    dates_in_timezones(at, &["UTC"], true).join("")
+}
+
+/// Ana is away for two days. While the hours of the schedule run, nobody on call is a gap, told as
+/// it starts; the evening between is off hours. The roster follows from the one to the other and
+/// back by itself, and tells nobody anything again.
+#[tokio::test]
+async fn nobody_on_call_is_a_gap_while_the_hours_run_and_off_hours_until_they_do() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let office = Office::open(&pool).await?;
+    let at = |day, hour| office.at(day, hour);
+    let a_minute_past = |day, hour| at(day, hour) + ChronoDuration::minutes(1);
+    office.is_away(at(1, 9), at(3, 7)).await?;
+
+    let (is_on_call, off_hours_until, _) = office.runs_at(a_minute_past(1, 8)).await?;
+    assert_eq!((is_on_call, off_hours_until), (true, None));
+    let (is_on_call, off_hours_until, told) = office.runs_at(a_minute_past(1, 9)).await?;
+    assert_eq!((is_on_call, off_hours_until), (false, None));
+    let gap = |until: &str, ana: &str| {
+        let payments = office.payments();
+        format!("⚠️ Nobody is on call for {payments} until {until}, when {ana} takes over.")
+    };
+    assert_eq!(
+        told,
+        [(
+            vec![WorkspaceUpdateKind::NobodyOnCall],
+            gap(&in_slack(at(3, 8)), "@ana.lee")
+        )]
+    );
+    let (entry, entries) = office.last_entry().await?;
+    assert_eq!(
+        entry,
+        (
+            "CoverageGapStarted".to_string(),
+            RED_500.to_string(),
+            gap(&in_feed(at(3, 8)), &office.ana())
+        )
+    );
+    office.mailbox.take();
+
+    for (now, off_hours_until) in [
+        (a_minute_past(1, 12), None),
+        (a_minute_past(1, 16), Some(at(2, 8))),
+        (a_minute_past(1, 23), Some(at(2, 8))),
+        (a_minute_past(2, 8), None),
+        (a_minute_past(2, 16), Some(at(3, 8))),
+    ] {
+        let roster = office.runs_at(now).await?;
+        assert_eq!(roster, (false, off_hours_until, Vec::new()), "{now}");
+        assert!(office.mailbox.take().is_empty(), "{now}");
+        assert_eq!(office.last_entry().await?.1, entries, "{now}");
+    }
+    let (is_on_call, off_hours_until, told) = office.runs_at(a_minute_past(3, 8)).await?;
+    assert_eq!((is_on_call, off_hours_until), (true, None));
+    assert_eq!(told.len(), 2, "with Ana mentioned, and without: {told:?}");
+    Ok(())
+}
+
+/// Ana is away on the second day. The evening before, the channels are told not only that it is off
+/// hours but also that nobody is on call as they end, while somebody can still be found; the
+/// morning tells them nothing more.
+#[tokio::test]
+async fn a_gap_with_which_the_on_call_hours_begin_is_told_with_the_off_hours_before() -> TestResult
+{
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let office = Office::open(&pool).await?;
+    let at = |day, hour| office.at(day, hour);
+    let a_minute_past = |day, hour| at(day, hour) + ChronoDuration::minutes(1);
+    office.is_away(at(1, 7), at(2, 7)).await?;
+
+    office.runs_at(a_minute_past(0, 8)).await?;
+    let (is_on_call, off_hours_until, told) = office.runs_at(a_minute_past(0, 16)).await?;
+    assert_eq!((is_on_call, off_hours_until), (false, Some(at(1, 8))));
+    let line = |until: &str, back_at: &str, ana: &str| {
+        let payments = office.payments();
+        format!("🌙 Off hours for {payments} until {until}. ⚠️ Nobody is on call from then until {back_at}, when {ana} takes over.")
+    };
+    assert_eq!(
+        told,
+        [(
+            vec![WorkspaceUpdateKind::NobodyOnCall],
+            line(&in_slack(at(1, 8)), &in_slack(at(2, 8)), "@ana.lee")
+        )]
+    );
+    let (entry, entries) = office.last_entry().await?;
+    assert_eq!(
+        entry,
+        (
+            "RosterHandoff".to_string(),
+            YELLOW_500.to_string(),
+            line(&in_feed(at(1, 8)), &in_feed(at(2, 8)), &office.ana())
+        )
+    );
+
+    let morning = office.runs_at(a_minute_past(1, 8)).await?;
+    assert_eq!(morning, (false, None, Vec::new()));
+    assert_eq!(office.last_entry().await?.1, entries);
+    // The evening before a day on which somebody is there says when they take over, as ever.
+    office.runs_at(a_minute_past(2, 8)).await?;
+    let (_, off_hours_until, told) = office.runs_at(a_minute_past(2, 16)).await?;
+    assert_eq!(off_hours_until, Some(at(3, 8)));
+    let expected = format!(
+        "🌙 Off hours for {} until {}, when @ana.lee takes over. Pages that reach nobody wait until then.",
+        office.payments(),
+        in_slack(at(3, 8))
+    );
+    assert_eq!(told, [(vec![WorkspaceUpdateKind::NobodyOnCall], expected)]);
     Ok(())
 }
 

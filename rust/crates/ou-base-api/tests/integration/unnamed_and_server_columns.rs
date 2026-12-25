@@ -10,23 +10,28 @@
 
 use axum::body::Body;
 use axum::Router;
-use http::{header, Method, Request, StatusCode};
+use http::{header, request, Method, Request, StatusCode};
 use http_body_util::BodyExt as _;
 use ou_base_api::router::TABLES_WITHOUT_ROUTES;
 use ou_base_api::{
     BaseApiConfig, BaseApiRouter, InMemoryAuthResolver, ProjectAuthState, UserSessionClaims,
 };
-use ou_db_pg::metadata::{is_replaced_on_create, is_server_owned_on_create};
-use ou_db_pg::rbac::effective_column_permissions;
-use ou_db_pg::{
-    DatabaseRequestType, InMemoryPgExecutor, PgServiceConfig, PlanType, UserGlobalAccessPermission,
-    UserPermission, UserTenantAccessPermission,
+use ou_db_pg::metadata::{
+    is_replaced_on_create, is_server_owned_on_create, SYSTEM_SERVER_OWNED_COLUMNS,
 };
-use ou_schema_ir::{pg_tables, PgTableDescriptor};
+use ou_db_pg::rbac::{
+    answer_of_create, effective_column_permissions, effective_relation_permissions,
+};
+use ou_db_pg::{
+    DatabaseRequestType, InMemoryPgExecutor, PgRow, PgServiceConfig, PlanType,
+    UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission, LAST_MODIFIED_COLUMNS,
+};
+use ou_schema_ir::{find_pg_table, pg_tables, PgColumnDescriptor, PgTableDescriptor};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use tower::ServiceExt as _;
+use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -34,6 +39,9 @@ const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
 const OTHER_PROJECT: &str = "22222222-2222-4222-8222-222222222222";
 const MEMBER: &str = "55555555-5555-4555-8555-555555555555";
 const RECORD: &str = "66666666-6666-4666-8666-666666666666";
+/// The instance's master key, and the server admin it acts as.
+const MASTER_KEY: &str = "77777777-7777-4777-8777-777777777777";
+const ADMIN: &str = "88888888-8888-4888-8888-888888888888";
 /// What every text column of a seeded record holds: no answer may hold it.
 const KEPT: &str = "kept-back-from-whoever-asks";
 
@@ -69,6 +77,7 @@ async fn server(
         },
         Vec::new(),
     );
+    resolver.set_master_api_key(Uuid::parse_str(MASTER_KEY)?, Some(ADMIN.to_string()));
     let token = resolver.sign_user_jwt(&UserSessionClaims {
         user_id: MEMBER.to_string(),
         session_id: None,
@@ -100,6 +109,15 @@ async fn send(
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header("tenantid", project);
     }
+    answered(app, request, body).await
+}
+
+/// What the server answers `request` with `body`.
+async fn answered(
+    app: &Router,
+    request: request::Builder,
+    body: Option<Value>,
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
     let body = match body {
         Some(body) => Body::from(serde_json::to_vec(&body)?),
         None => Body::empty(),
@@ -292,6 +310,29 @@ fn value_for(sql_type: &str) -> Value {
     }
 }
 
+/// Columns nobody may read that OneUptime fills in, and whose value a create leaves out all the
+/// same: clients send a project's id with every create, and the others say what is sent is
+/// replaced.
+const LEFT_OUT_ALL_THE_SAME: [(&str, &str); 4] = [
+    ("File", "projectId"),
+    ("Form", "shareKey"),
+    ("LlmProvider", "hasAdditionalParams"),
+    ("PacketCapture", "name"),
+];
+
+/// Whether a create goes on without the value it is sent for a column only the server sets: one
+/// its caller may read, as a record read and sent back whole carries it. One nobody may read is
+/// refused, but for what every record carries.
+fn is_left_out(table: &PgTableDescriptor, column: &PgColumnDescriptor) -> bool {
+    let readers = effective_column_permissions(table, column, DatabaseRequestType::Read);
+    let is_made_up = column.computed
+        && readers.is_empty()
+        && column.server_owned != Some("always")
+        && !SYSTEM_SERVER_OWNED_COLUMNS.contains(&column.name)
+        && !LEFT_OUT_ALL_THE_SAME.contains(&(table.table_name, column.name));
+    is_server_owned_on_create(column) && !is_made_up
+}
+
 #[tokio::test]
 async fn a_create_takes_no_value_for_a_column_only_the_server_sets() -> TestResult {
     let exec = Arc::new(InMemoryPgExecutor::new());
@@ -317,7 +358,7 @@ async fn a_create_takes_no_value_for_a_column_only_the_server_sets() -> TestResu
         }
         for column in table.columns() {
             let may_set = effective_column_permissions(table, column, DatabaseRequestType::Create);
-            let is_left_out = is_server_owned_on_create(column)
+            let is_left_out = is_left_out(table, column)
                 || is_replaced_on_create(table.table_name, column)
                 || table.tenant_column == Some(column.name);
             if !may_set.is_empty() || is_left_out {
@@ -354,10 +395,195 @@ async fn a_create_takes_no_value_for_a_column_only_the_server_sets() -> TestResu
         ("LlmProvider", "isGlobalLlm"),
         ("Probe", "isGlobalProbe"),
         ("StatusPageDomain", "isCnameVerified"),
+        ("StatusPageDomain", "cnameVerificationToken"),
+        ("StatusPageSubscriber", "unsubscribeToken"),
+        ("StatusPage", "masterPasswordSalt"),
+        ("ApiKey", "apiKey"),
+        ("UserSMS", "verificationCode"),
+        ("Workflow", "webhookSecretKeyHash"),
     ] {
         assert!(refused.contains(&expected), "{expected:?} was not asked");
     }
     assert!(refused.len() > 900, "{} columns asked", refused.len());
+    Ok(())
+}
+
+/// What a create answers holds no column nobody may read, whatever its record holds, but for the
+/// keys OneUptime makes and answers once, to the create (#17081).
+#[test]
+fn the_answer_of_a_create_holds_no_column_nobody_may_read() {
+    let read = DatabaseRequestType::Read;
+    let mut unreadable = Vec::new();
+    let mut taken_out = BTreeSet::new();
+    for table in pg_tables() {
+        let columns = table.columns().iter().map(|column| column.name);
+        let relations = table
+            .relations()
+            .iter()
+            .map(|relation| relation.property_name);
+        let record: Map<String, Value> = columns
+            .chain(relations)
+            .chain(["of a hook's own"])
+            .map(|name| (name.to_string(), json!(KEPT)))
+            .collect();
+        let answer = answer_of_create(table, record);
+        assert!(answer.contains_key("of a hook's own"));
+        let readers_of_columns = table.columns().iter().map(|column| {
+            (
+                column.name,
+                effective_column_permissions(table, column, read),
+            )
+        });
+        let readers_of_relations = table.relations().iter().map(|relation| {
+            let readers = effective_relation_permissions(table, relation, read);
+            (relation.property_name, readers)
+        });
+        for (name, readers) in readers_of_columns.chain(readers_of_relations) {
+            let is_answered = answer.contains_key(name);
+            if !readers.is_empty() {
+                assert!(is_answered, "{}.{name}", table.table_name);
+            } else if !is_answered {
+                taken_out.insert((table.table_name, name));
+            } else if name != "_id" {
+                unreadable.push((table.table_name, name));
+            }
+        }
+    }
+    unreadable.sort_unstable();
+    assert_eq!(
+        unreadable,
+        [
+            ("ApiKey", "apiKey"),
+            ("ProjectSCIM", "bearerToken"),
+            ("SecurityBlocklistFeed", "secret"),
+            ("StatusPageSCIM", "bearerToken"),
+        ]
+    );
+    for secret in [
+        ("StatusPageSubscriber", "unsubscribeToken"),
+        ("StatusPageSubscriber", "subscriptionConfirmationToken"),
+        ("StatusPageSubscriber", "slackIncomingWebhookUrl"),
+        ("StatusPagePrivateUser", "resetPasswordToken"),
+        ("ProjectSMTPConfig", "password"),
+        ("ProjectCallSMSConfig", "providerSecrets"),
+        ("CodeRepository", "secretToken"),
+    ] {
+        assert!(taken_out.contains(&secret), "{secret:?} is answered");
+    }
+}
+
+/// Whether a field says who did something to a record, or when they turned one of its switches:
+/// `createdByUserId`, `archivedByUser`, `lastModifiedAt`.
+fn says_who(field: &str) -> bool {
+    field.trim_end_matches("Id").ends_with("ByUser")
+        || field.starts_with("createdByActor")
+        || field.starts_with("lastModified")
+        || ["archivedAt", "markedAsResolvedAt", "markedAsArchivedAt"].contains(&field)
+}
+
+/// A column of words that takes any, and is kept as it is sent.
+fn takes_any_words(column: &PgColumnDescriptor) -> bool {
+    matches!(column.column_type, Some("Text" | "Long Text" | "Name"))
+        && column.allowed_values().is_empty()
+        && !says_who(column.name)
+        && !(column.encrypted || column.hashed || column.unique)
+}
+
+/// A record goes on naming whoever created it, archived it or answered it, whoever says
+/// otherwise: the instance's master key too. Beside a change such a field is left out, and
+/// alone it is refused, by its name (Node's `decideUserAttributionOnUpdate`).
+#[tokio::test]
+async fn nobody_changes_who_did_something_to_a_record() -> TestResult {
+    let exec = Arc::new(InMemoryPgExecutor::new());
+    let owner = vec![UserPermission::allow("ProjectOwner")];
+    let (app, token) = server(&exec, owner).await?;
+    let mut changed = 0;
+    for table in pg_tables() {
+        let Some(path) = crud_path(table) else {
+            continue;
+        };
+        let fields = table.field_order().iter().copied();
+        let said: Vec<&str> = fields.filter(|field| says_who(field)).collect();
+        let mut record = PgRow::new();
+        for column in table.columns() {
+            let stands = match column.name {
+                "_id" if table.tenant_column == Some("_id") => json!(PROJECT),
+                "_id" => json!(RECORD),
+                "projectId" => json!(PROJECT),
+                "userId" => json!(MEMBER),
+                "createdByActorType" => json!("User"),
+                name if says_who(name) && column.sql_type == "uuid" => json!(MEMBER),
+                _ => Value::Null,
+            };
+            record.insert(column.name.to_string(), stands);
+        }
+        let uri = format!("{path}/{}", record["_id"].as_str().ok_or("no ID")?);
+        exec.seed_row(table.table_name, record.clone());
+
+        let somebody_else = |field: &&str| ((*field).to_string(), json!(OTHER_PROJECT));
+        let mut sent: PgRow = said.iter().map(somebody_else).collect();
+        let master_key = || {
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&uri)
+                .header("apikey", MASTER_KEY)
+        };
+        let alone = Some(json!({ "data": sent }));
+        let (status, answer) = answered(&app, master_key(), alone).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {answer}");
+        let words = format!(
+            "{} are recorded by OneUptime and cannot be changed.",
+            said.join(", ")
+        );
+        assert!(answer.contains(&words), "{uri}: {answer}");
+        assert_eq!(exec.all_rows(table.table_name), [record.clone()], "{uri}");
+
+        let Some(column) = table
+            .columns()
+            .iter()
+            .find(|column| takes_any_words(column))
+        else {
+            continue;
+        };
+        sent.insert(column.name.to_string(), json!("Changed"));
+        let beside = Some(json!({ "data": sent }));
+        let (status, answer) = answered(&app, master_key(), beside).await?;
+        assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
+        let rows = exec.all_rows(table.table_name);
+        let row = rows.first().ok_or("the record is gone")?;
+        assert_eq!(row[column.name], json!("Changed"), "{uri}");
+        for field in table.columns().iter().map(|column| column.name) {
+            if says_who(field) && !LAST_MODIFIED_COLUMNS.contains(&field) {
+                assert_eq!(row[field], record[field], "{uri} {field}");
+            }
+        }
+        // The admin the key acts as changed it, and that is what it says.
+        assert_eq!(
+            row["lastModifiedByActorType"],
+            json!("MasterAdmin"),
+            "{uri}"
+        );
+        assert_eq!(row["lastModifiedByUserId"], json!(ADMIN), "{uri}");
+        changed += 1;
+    }
+    assert!(changed > 450, "{changed} kinds of records changed");
+
+    // A person's request is answered the same.
+    let label = format!("/api/label/{RECORD}");
+    let signed_in = Some((token.as_str(), PROJECT));
+    let creator = json!({ "createdByUserId": OTHER_PROJECT });
+    let sent = Some(json!({ "data": creator }));
+    let (status, answer) = send(&app, Method::PUT, &label, signed_in, sent).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let words = "createdByUserId is recorded by OneUptime and cannot be changed.";
+    assert!(answer.contains(words), "{answer}");
+    let sent = json!({ "data": { "name": "Renamed", "createdByUserId": OTHER_PROJECT } });
+    let (status, answer) = send(&app, Method::PUT, &label, signed_in, Some(sent)).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let rows = exec.all_rows("Label");
+    let row = rows.first().ok_or("the label is gone")?;
+    assert_eq!(row["name"], json!("Renamed"));
+    assert_eq!(row["createdByUserId"], json!(MEMBER));
     Ok(())
 }
 
@@ -389,6 +615,113 @@ async fn a_field_no_record_has_is_left_out_of_a_create_and_refused_in_a_read() -
         );
         let said = refusal["error"].as_str().unwrap_or_default();
         assert!(said.starts_with(&words), "{path} {answer}");
+    }
+    Ok(())
+}
+
+/// A filter, an order or a choice of fields written as text or as a list is refused, where it
+/// was passed over and every record answered. Nothing in their place asks for nothing.
+#[tokio::test]
+async fn a_filter_an_order_or_a_select_that_names_no_field_is_refused() -> TestResult {
+    let exec = Arc::new(InMemoryPgExecutor::new());
+    let label = json!({ "_id": RECORD, "projectId": PROJECT, "name": "Production" });
+    exec.seed_row("Label", label.as_object().cloned().ok_or("row")?);
+    let (app, token) = server(&exec, vec![UserPermission::allow("ProjectOwner")]).await?;
+    let signed_in = Some((token.as_str(), PROJECT));
+    let (list, count) = ("/api/label/get-list", "/api/label/count");
+    let item = format!("/api/label/{RECORD}/get-item");
+    let query = "Invalid column on Label - 0. Column does not exist.";
+    let sort = "Labels have no field \"0\" to sort by.";
+    let select =
+        "Invalid select clause. Cannot select on \"0\". This column does not exist on Label.";
+    for (path, part, words) in [
+        (list, "query", query),
+        (count, "query", query),
+        (list, "sort", sort),
+        (list, "select", select),
+        (&item, "select", select),
+    ] {
+        for unread in [json!("name = Production"), json!(["name"])] {
+            let asked = Some(json!({ part: unread }));
+            let (status, answer) = send(&app, Method::POST, path, signed_in, asked).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {part} {answer}");
+            let refusal: Value = serde_json::from_str(&answer)?;
+            let said = refusal["error"].as_str().unwrap_or_default();
+            assert!(said.starts_with(words), "{path} {part} {answer}");
+        }
+        for nothing in [
+            json!(""),
+            json!([]),
+            json!({}),
+            json!(5),
+            json!(true),
+            json!(null),
+        ] {
+            let asked = Some(json!({ part: nothing }));
+            let (status, answer) = send(&app, Method::POST, path, signed_in, asked).await?;
+            assert_eq!(status, StatusCode::OK, "{path} {part} {nothing} {answer}");
+        }
+    }
+    Ok(())
+}
+
+/// Who may read incidents and not monitors sees which monitors an incident names, and not when they
+/// were made or how often they changed (#17317).
+#[tokio::test]
+async fn the_times_of_a_related_record_are_for_who_may_read_it() -> TestResult {
+    let exec = Arc::new(InMemoryPgExecutor::new());
+    let times = json!({
+        "createdAt": "2026-03-01T08:00:00.000Z", "updatedAt": "2026-03-02T08:00:00.000Z",
+        "deletedAt": null, "version": 7,
+    });
+    let times = times.as_object().ok_or("times")?;
+    for table in ["Incident", "Monitor"] {
+        let mut record = record_of(find_pg_table(table).ok_or(table)?);
+        record.extend(times.clone());
+        exec.seed_row(table, record);
+    }
+    let id = Uuid::parse_str(RECORD)?;
+    exec.seed_m2m("IncidentMonitor", id, id);
+
+    let incidents = UserPermission::allow("ReadProjectIncident");
+    let monitors = UserPermission::allow("ReadProjectMonitor");
+    let named = json!({ "_id": true, "name": true });
+    for (permissions, may_read_monitors) in [
+        (vec![incidents.clone()], false),
+        (vec![incidents, monitors], true),
+    ] {
+        let (app, token) = server(&exec, permissions).await?;
+        let signed_in = Some((token.as_str(), PROJECT));
+        let mut all = named.clone();
+        for time in times.keys() {
+            all[time] = json!(true);
+            let select = json!({ "select": { "monitors": { time: true } } });
+            let path = "/api/incident/get-list";
+            let (status, answer) = send(&app, Method::POST, path, signed_in, Some(select)).await?;
+            if may_read_monitors {
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            let words = format!(
+                "You do not have permissions to read {time} of Monitor through monitors on Incident."
+            );
+            assert!(answer.contains(&words), "{answer}");
+        }
+        let readable = json!({ "select": { "monitors": all }, "readableColumnsOnly": true });
+        let path = format!("/api/incident/{RECORD}/get-item");
+        let (status, answer) = send(&app, Method::POST, &path, signed_in, Some(readable)).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let incident: Value = serde_json::from_str(&answer)?;
+        let monitor = incident["monitors"][0].as_object().ok_or("no monitor")?;
+        assert_eq!(monitor["name"], KEPT);
+        for time in times.keys() {
+            assert_eq!(
+                monitor.contains_key(time),
+                may_read_monitors,
+                "{time}: {answer}"
+            );
+        }
     }
     Ok(())
 }

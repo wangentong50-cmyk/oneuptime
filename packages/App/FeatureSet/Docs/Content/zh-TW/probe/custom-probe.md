@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## 更新探測器
 
 探測器執行的是它啟動時所用映像的版本。若要更新它，請以相同的探測器 ID 和金鑰，從 OneUptime 所執行版本的映像 `oneuptime/probe:{{PROBE_IMAGE_TAG}}` 再次啟動它。`oneuptime/probe:release` 映像永遠是最新的版本，可能比自行託管的 OneUptime 還新。
@@ -636,7 +647,7 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 
 在容器中，只有使用主機網路或發佈連接埠時，其他機器才能連到該連接埠。
 
-Syslog 接收器每分鐘最多轉送 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` 則訊息，預設 `600` 則。超過後，它仍會轉送它讀取為網路事件的訊息，最多再轉送同樣多的數量，捨棄其餘的訊息，並記錄捨棄了多少則。
+Syslog 接收器每分鐘最多轉送 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` 則訊息，預設 `600` 則。超過後，對於傳送量不到其十分之一的裝置，它仍會轉送其訊息，最多再轉送同樣多的數量；對於它讀取為網路事件的訊息也是如此，最多再轉送同樣多的數量。它會捨棄其餘的訊息，並記錄捨棄了多少則，以及哪個位址傳送得最多。
 
 無法連線到 OneUptime 時（包括探測器先於 OneUptime 啟動時），探測器會保留收到的 SNMP Trap、Syslog 訊息和流記錄，並在 OneUptime 回應後從最早的開始傳送。最多保留 2,000 則 Trap、5,000 則訊息和 15,000 筆流記錄，內容較大時會更少；超過後會捨棄最早的，並記錄捨棄了多少則。它們只保存在探測器的記憶體中，因此重新啟動探測器會遺失它們。
 
@@ -653,11 +664,11 @@ Syslog 接收器每分鐘最多轉送 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` 則�
 :::steps
 #### 閱讀啟動時印出的環境資訊區塊
 
-每個探測器在啟動時都會印出一個 JSON 區塊，其中包含它使用的 OneUptime URL、其請求期限、其 Proxy 設定、它繼承的 DNS 解析器、Node/OS 版本，以及是否已停用 TLS 驗證。它的頁面會在 **啟動設定** 下顯示它。回報問題時，請一併附上這個區塊。
+每個探測器在啟動時都會把自己的設定印成一行，以 `Settings of this probe` 開頭，其中包含它使用的 OneUptime URL、其請求期限、其 Proxy 設定、它繼承的 DNS 解析器、它的版本以及它執行所在的作業系統。它的頁面會在 **啟動設定** 下顯示它們。回報問題時，請一併附上這些設定。
 
 #### 找到失敗報告
 
-每個送往 OneUptime 的失敗請求都會記錄一個包含 `stalledAt` 和 `whatThisMeans` 的區塊。`stalledAt` 是請求始終沒能通過的階段：
+每個送往 OneUptime 的失敗請求都會記錄一行，其中包含 `stalledAt` 及其含義。`stalledAt` 是請求始終沒能通過的階段：
 
 | `stalledAt` | 意義 |
 | --- | --- |
@@ -668,8 +679,6 @@ Syslog 接收器每分鐘最多轉送 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` 則�
 | `WaitingForServerResponse` | 請求已送達，伺服器卻沒有傳回任何內容。 **探測器的網路沒有問題** ：請檢查 OneUptime 伺服器、它的負載平衡器和反向 Proxy。 |
 | `ResponseBody` | 伺服器開始回應，卻在中途停住了。 |
 | `Unknown` | 探測器無法判斷請求停在了哪裡。接下來請閱讀下方的連線自我測試。 |
-
-同一個區塊也會回報 `deadlineOverrunInMs`。如果 45000ms 的期限在實際時間上用了遠超過 45000ms，表示是探測器處理程序本身被阻塞了：在排查網路之前，請先檢查區塊中的 `probeProcess.eventLoopMaxDriftInMs`。
 
 #### 閱讀連線自我測試
 

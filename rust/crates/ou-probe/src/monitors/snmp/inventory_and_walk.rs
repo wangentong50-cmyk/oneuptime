@@ -4,20 +4,25 @@ use super::value_text::format_walk_row;
 use super::*;
 
 /// The columns of `entPhysicalTable` that say what a chassis is.
-pub(super) const ENT_PHYSICAL_WALK_COLUMNS: [&str; 6] = [
-    "1.3.6.1.2.1.47.1.1.1.1.2",  // entPhysicalDescr
+pub(super) const ENT_PHYSICAL_WALK_COLUMNS: [&str; 7] = [
     "1.3.6.1.2.1.47.1.1.1.1.5",  // entPhysicalClass
     "1.3.6.1.2.1.47.1.1.1.1.8",  // entPhysicalHardwareRev
+    "1.3.6.1.2.1.47.1.1.1.1.9",  // entPhysicalFirmwareRev
+    "1.3.6.1.2.1.47.1.1.1.1.10", // entPhysicalSoftwareRev
     "1.3.6.1.2.1.47.1.1.1.1.11", // entPhysicalSerialNum
     "1.3.6.1.2.1.47.1.1.1.1.12", // entPhysicalMfgName
     "1.3.6.1.2.1.47.1.1.1.1.13", // entPhysicalModelName
 ];
 
+/// `entPhysicalClass` of a chassis.
+pub(super) const ENT_PHYSICAL_CLASS_CHASSIS: u32 = 3;
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct EntPhysicalRow {
-    descr: Option<String>,
     class: Option<u32>,
     hw_rev: Option<String>,
+    fw_rev: Option<String>,
+    sw_rev: Option<String>,
     serial: Option<String>,
     mfg: Option<String>,
     model: Option<String>,
@@ -39,9 +44,10 @@ pub(super) fn parse_ent_physical_rows(varbinds: &[SnmpVarbind]) -> BTreeMap<u32,
             (!t.is_empty()).then(|| t.to_string())
         };
         match prefix {
-            "1.3.6.1.2.1.47.1.1.1.1.2" => row.descr = text(),
             "1.3.6.1.2.1.47.1.1.1.1.5" => row.class = vb.value.as_u64().map(|v| v as u32),
             "1.3.6.1.2.1.47.1.1.1.1.8" => row.hw_rev = text(),
+            "1.3.6.1.2.1.47.1.1.1.1.9" => row.fw_rev = text(),
+            "1.3.6.1.2.1.47.1.1.1.1.10" => row.sw_rev = text(),
             "1.3.6.1.2.1.47.1.1.1.1.11" => row.serial = text(),
             "1.3.6.1.2.1.47.1.1.1.1.12" => row.mfg = text(),
             "1.3.6.1.2.1.47.1.1.1.1.13" => row.model = text(),
@@ -51,34 +57,30 @@ pub(super) fn parse_ent_physical_rows(varbinds: &[SnmpVarbind]) -> BTreeMap<u32,
     rows
 }
 
-/// Extracts chassis `entityInfo` JSON from walked `entPhysicalTable` varbinds.
-pub(super) fn parse_chassis_entity_info(varbinds: &[SnmpVarbind]) -> Option<Value> {
-    let rows = parse_ent_physical_rows(varbinds);
-    // Prefer physical class `chassis(3)` or `stack(11)`, else first row with serial/model/mfg.
+/// What `entPhysicalTable` says of the device, by the names of the report's `entityInfo`: its
+/// chassis, or else its first part that has a serial number (`pickEntityInfo`). In a stack that
+/// is the first switch, not the stack itself, which has nothing to say.
+pub(super) fn parse_chassis_entity_info(varbinds: &[SnmpVarbind]) -> Map<String, Value> {
+    let mut rows = parse_ent_physical_rows(varbinds);
     let chassis = rows
-        .values()
-        .find(|r| matches!(r.class, Some(3 | 11)))
-        .or_else(|| {
-            rows.values()
-                .find(|r| r.mfg.is_some() || r.model.is_some() || r.serial.is_some())
-        })?;
-    let mut obj = serde_json::Map::new();
-    if let Some(ref v) = chassis.mfg {
-        obj.insert("manufacturer".to_string(), Value::String(v.clone()));
-    }
-    if let Some(ref v) = chassis.model {
-        obj.insert("modelName".to_string(), Value::String(v.clone()));
-    }
-    if let Some(ref v) = chassis.serial {
-        obj.insert("serialNumber".to_string(), Value::String(v.clone()));
-    }
-    if let Some(ref v) = chassis.hw_rev {
-        obj.insert("hardwareRev".to_string(), Value::String(v.clone()));
-    }
-    if let Some(ref v) = chassis.descr {
-        obj.insert("description".to_string(), Value::String(v.clone()));
-    }
-    (!obj.is_empty()).then_some(Value::Object(obj))
+        .iter()
+        .find(|(_, row)| row.class == Some(ENT_PHYSICAL_CLASS_CHASSIS))
+        .or_else(|| rows.iter().find(|(_, row)| row.serial.is_some()))
+        .map(|(index, _)| *index);
+    let Some(chassis) = chassis.and_then(|index| rows.remove(&index)) else {
+        return Map::new();
+    };
+    [
+        ("manufacturer", chassis.mfg),
+        ("model", chassis.model),
+        ("serialNumber", chassis.serial),
+        ("hardwareRevision", chassis.hw_rev),
+        ("firmwareVersion", chassis.fw_rev),
+        ("softwareVersion", chassis.sw_rev),
+    ]
+    .into_iter()
+    .filter_map(|(field, value)| Some((field.to_string(), Value::String(value?))))
+    .collect()
 }
 
 /// Request parameters for an on-demand SNMP walk diagnostic (`NetworkDeviceSnmpWalkRequest`).
@@ -168,7 +170,8 @@ pub struct SnmpWalkResult {
     pub rows: Vec<SnmpWalkRow>,
     /// Stop reason (`"complete"`, `"oidLimit"`, `"timeLimit"`, `"failed"`).
     pub stop_reason: String,
-    /// Last OID read, when more rows may remain.
+    /// Where the next walk goes on, when more rows may remain: after the last OID read, or, when
+    /// none was, where this walk went on from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_oid: Option<String>,
     /// Structured failure when `stop_reason == "failed"`.
@@ -193,23 +196,15 @@ struct SnmpWalkState {
 }
 
 impl SnmpWalkState {
-    fn finish(
-        self,
-        stop_reason: &str,
-        include_next_oid: bool,
-        failure: Option<SnmpWalkFailure>,
-    ) -> SnmpWalkResult {
-        let next_oid = if include_next_oid {
-            self.rows.last().map(|r| r.oid.clone())
-        } else {
-            None
-        };
+    fn finish(self, stop_reason: &str, failure: Option<SnmpWalkFailure>) -> SnmpWalkResult {
+        let last_oid = self.rows.last().map(|row| row.oid.clone());
+        let next_oid = last_oid.or_else(|| self.after_oid.clone());
         SnmpWalkResult {
             root_oid: self.root_oid,
             after_oid: self.after_oid,
             rows: self.rows,
             stop_reason: stop_reason.to_string(),
-            next_oid,
+            next_oid: next_oid.filter(|_| stop_reason != "complete"),
             failure,
             snmp_version: self.snmp_version,
             request_count: self.request_count,
@@ -225,7 +220,6 @@ impl SnmpWalkState {
     ) -> SnmpWalkResult {
         self.finish(
             "failed",
-            true,
             Some(SnmpWalkFailure {
                 kind: kind.to_string(),
                 authentication_reason,
@@ -233,7 +227,18 @@ impl SnmpWalkState {
             }),
         )
     }
+
+    /// The end of a walk whose question got no answer that could be read.
+    fn unanswered(self, (cause, is_timeout): (String, bool)) -> SnmpWalkResult {
+        let (kind, reason) = classify_walk_exchange_error(&cause, is_timeout);
+        self.fail(kind, reason, cause)
+    }
 }
+
+/// The error-statuses by which a device says that the credentials may not read a part of its tree
+/// (RFC 3416).
+const NO_ACCESS: i64 = 6;
+const AUTHORIZATION_ERROR: i64 = 16;
 
 fn classify_walk_exchange_error(cause: &str, is_timeout: bool) -> (&'static str, Option<String>) {
     if is_timeout {
@@ -242,20 +247,13 @@ fn classify_walk_exchange_error(cause: &str, is_timeout: bool) -> (&'static str,
     if !is_non_retryable_snmp_error(cause) {
         return ("unreachable", None);
     }
-    let reason = if cause.contains("usmStatsUnknownUserNames") {
-        Some("unknownUser".to_string())
-    } else if cause.contains("usmStatsWrongDigests") || cause.contains("HMAC verification failed") {
-        Some("wrongDigest".to_string())
-    } else if cause.contains("usmStatsDecryptionErrors") || cause.contains("decryption failed") {
-        Some("decryptionError".to_string())
-    } else if cause.contains("usmStatsUnsupportedSecLevels") {
-        Some("unsupportedSecurityLevel".to_string())
-    } else if cause.contains("usmStatsNotInTimeWindows") {
-        Some("notInTimeWindow".to_string())
-    } else {
-        None
+    let reason = match USM_OBJECTIONS.iter().find(|(_, words, _)| *words == cause) {
+        Some((.., reason)) => Some(*reason),
+        None if cause.contains("HMAC verification failed") => Some("wrongDigest"),
+        None if cause.contains("decryption failed") => Some("decryption"),
+        None => None,
     };
-    ("authentication", reason)
+    ("authentication", reason.map(str::to_string))
 }
 
 /// Walks an arbitrary OID subtree with bounded OID count, time budget, and cursor resumption.
@@ -299,81 +297,65 @@ pub async fn walk_oid_tree(config: &SnmpPollConfig, req: &SnmpWalkRequest) -> Sn
         Ok(s) => s,
         Err(cause) => return state.fail("configuration", None, cause),
     };
+    // A walk is dozens of requests, and one lost datagram does not end it.
+    session.retries = 1;
 
     let max_oids = req.max_oids.max(1);
     let budget = Duration::from_millis(req.time_budget_in_ms.max(100));
     let pause = Duration::from_millis(req.pause_between_requests_in_ms);
-    let max_rep = i64::from(req.max_repetitions.max(1));
+    let is_v1 = session.version == SnmpVersion::V1;
+    let mut max_rep = i64::from(req.max_repetitions.max(1));
     let mut cursor = after_oid.unwrap_or_else(|| root_oid.clone());
+    let mut is_at_end = false;
 
-    loop {
+    while !is_at_end {
+        // Read between two questions only: the last one gets its answer, however slow the device.
         if state.start.elapsed() >= budget {
-            return state.finish("timeLimit", true, None);
+            return state.finish("timeLimit", None);
         }
-        if state.rows.len() >= max_oids {
-            return state.finish("oidLimit", true, None);
-        }
-
         if state.request_count > 0 && !pause.is_zero() {
             tokio::time::sleep(pause).await;
         }
         state.request_count = state.request_count.saturating_add(1);
 
-        let remaining_budget = budget.saturating_sub(state.start.elapsed());
-        let this_timeout = req_timeout.min(remaining_budget.max(Duration::from_millis(50)));
-        let (pdu_tag, pdu_max_rep) = if session.version == SnmpVersion::V1 {
+        let room = i64::try_from(max_oids - state.rows.len()).unwrap_or(i64::MAX);
+        let (pdu_tag, asked_for) = if is_v1 {
             (PDU_GET_NEXT_REQUEST, 0)
         } else {
-            (PDU_GET_BULK_REQUEST, max_rep)
+            (PDU_GET_BULK_REQUEST, max_rep.min(room))
+        };
+        let from = std::slice::from_ref(&cursor);
+        let answer = session.exchange(pdu_tag, 0, asked_for, from, req_timeout);
+        let reply = match answer.await {
+            Ok(reply) => reply,
+            Err(failure) => return state.unanswered(failure),
         };
 
-        let reply = match session
-            .exchange(
-                pdu_tag,
-                0,
-                pdu_max_rep,
-                std::slice::from_ref(&cursor),
-                this_timeout,
-            )
-            .await
-        {
-            Ok(msg) => msg,
-            Err((cause, is_timeout)) => {
-                let (kind, auth_reason) = classify_walk_exchange_error(&cause, is_timeout);
-                return state.fail(kind, auth_reason, cause);
+        match reply.error_status {
+            0 => {}
+            // SNMPv1 has no other word for the end of the tree.
+            NO_SUCH_NAME if is_v1 => break,
+            // The answer does not fit into one message.
+            TOO_BIG if asked_for > 1 => {
+                max_rep = asked_for / 2;
+                continue;
             }
-        };
-
-        if reply.pdu_tag == PDU_REPORT {
-            return state.fail("authentication", None, format_snmp_report_error(&reply));
-        }
-
-        if reply.error_status != 0 {
-            if session.version == SnmpVersion::V1 && reply.error_status == 2 {
-                return state.finish("complete", false, None);
+            NO_ACCESS | AUTHORIZATION_ERROR => {
+                let reason = Some("accessDenied".to_string());
+                return state.fail("authentication", reason, refusal(&reply));
             }
-            let (kind, auth_reason) = if reply.error_status == 16 {
-                ("authentication", Some("accessDenied".to_string()))
-            } else {
-                ("agentError", None)
-            };
-            return state.fail(
-                kind,
-                auth_reason,
-                format!(
-                    "SNMP agent returned error-status {} at index {}",
-                    reply.error_status, reply.error_index
-                ),
-            );
+            _ => return state.fail("agentError", None, refusal(&reply)),
         }
 
-        if reply.varbinds.is_empty() {
-            return state.finish("complete", false, None);
-        }
-
+        is_at_end = reply.varbinds.is_empty();
         for vb in reply.varbinds {
-            if matches!(vb.value, SnmpValue::EndOfMibView) || !oid_is_under(&vb.oid, &root_oid) {
-                return state.finish("complete", false, None);
+            let has_no_value = matches!(
+                vb.value,
+                SnmpValue::NoSuchObject | SnmpValue::NoSuchInstance | SnmpValue::EndOfMibView
+            );
+            if has_no_value || !oid_is_under(&vb.oid, &root_oid) {
+                is_at_end = true;
+                break;
             }
             if compare_oid_str(&vb.oid, &cursor) != Ordering::Greater {
                 return state.fail(
@@ -388,8 +370,22 @@ pub async fn walk_oid_tree(config: &SnmpPollConfig, req: &SnmpWalkRequest) -> Sn
             cursor = vb.oid.clone();
             state.rows.push(format_walk_row(&vb));
             if state.rows.len() >= max_oids {
-                return state.finish("oidLimit", true, None);
+                return state.finish("oidLimit", None);
             }
         }
     }
+
+    // A walk that finds nothing may have started at an object and not above one, such as
+    // 1.3.6.1.2.1.1.5.0, the device's name. That one is read then, as `snmpwalk` does.
+    if state.rows.is_empty() && state.after_oid.is_none() {
+        state.request_count = state.request_count.saturating_add(1);
+        let root = std::slice::from_ref(&root_oid);
+        match session.get_scalars(root, req_timeout).await {
+            Ok(read) => state.rows = read.iter().map(format_walk_row).collect(),
+            // The device refuses it: the root is no object that these credentials may read.
+            Err((cause, _)) if is_refusal(&cause) => {}
+            Err(failure) => return state.unanswered(failure),
+        }
+    }
+    state.finish("complete", None)
 }

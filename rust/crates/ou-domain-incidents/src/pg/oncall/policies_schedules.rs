@@ -191,6 +191,17 @@ impl PgOnCallStore {
         self.policies(r#"p."projectId" = $1"#, id).await
     }
 
+    pub(super) async fn list_policies_in_service_impl(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<OnCallPolicyRecord>, DomainError> {
+        let Some(id) = uuid_of(project_id) else {
+            return Ok(Vec::new());
+        };
+        self.policies(r#"p."projectId" = $1 AND NOT p."isArchived""#, id)
+            .await
+    }
+
     /// Writes the policy's name, its repeats and its owner teams. Node keeps no working
     /// hours on a policy (an on-call rule pages during them): a policy is read with none.
     pub(super) async fn upsert_policy_impl(
@@ -588,34 +599,6 @@ impl PgOnCallStore {
         .await
         .map_err(failed)?;
         Ok(())
-    }
-
-    pub(super) async fn resolve_label_names_impl(
-        &self,
-        project_id: &str,
-        label_ids: &[String],
-    ) -> Result<HashMap<String, String>, DomainError> {
-        let Some(pid) = uuid_of(project_id) else {
-            return Ok(HashMap::new());
-        };
-        let uuids: Vec<Uuid> = label_ids.iter().filter_map(|s| uuid_of(s)).collect();
-        if uuids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(
-            r#"SELECT "_id", "name"
-               FROM "Label"
-               WHERE "projectId" = $1 AND "_id" = ANY($2) AND "deletedAt" IS NULL"#,
-        )
-        .bind(pid)
-        .bind(&uuids)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(failed)?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, name)| (id.to_string().to_lowercase(), name))
-            .collect())
     }
 
     /// `ProjectScopedReferenceValidator.findProjectMemberIds`: a `TeamMember` row in any of

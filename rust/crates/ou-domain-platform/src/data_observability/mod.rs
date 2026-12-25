@@ -25,6 +25,10 @@
 //! [`check_ingest`] write down what was found - no new table past a project's free ones where
 //! watched tables are charged and it has no way to pay ([`watched_tables`]).
 //!
+//! A database OneUptime cannot reach is collected by a Database Agent beside it
+//! ([`database_agents`]) or by a probe of the project ([`probe_collections`]), and recorded the
+//! same.
+//!
 //! And what the product's pages ask of its databases, over HTTP: [`store_routes`] serves the
 //! lists of [`stores`], the settings and changes of [`store_settings`], the [`overview`] and what
 //! needs someone ([`attention`]), within what the caller may read ([`read_scope`]).
@@ -62,6 +66,7 @@ pub mod overview;
 pub mod personal_data_columns;
 pub mod pipeline_schedule;
 pub mod pipeline_schedule_check;
+pub mod probe_collections;
 pub mod product_badge;
 pub mod product_check;
 pub mod product_freshness;
@@ -70,7 +75,6 @@ pub mod read_scope;
 pub mod reconciliation;
 pub mod reconciliation_compare;
 pub mod reconciliation_sync;
-pub mod skipped_tables;
 pub mod spend_ingest;
 pub mod staging_comparison;
 pub mod storage_paths;
@@ -87,6 +91,9 @@ pub mod table_usage_jobs;
 pub mod table_usage_matching;
 pub mod trace_job_discovery;
 pub mod watched_tables;
+
+/// The tables a database keeps refusing, remembered alike by the server and by a custom probe.
+pub use ou_data_source_reader::skipped_tables;
 
 use crate::data_observability::metric_rows::MetricWriteError;
 

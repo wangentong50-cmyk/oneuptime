@@ -6,8 +6,10 @@
 
 mod ai_logs;
 mod approval;
+mod approved_rollback;
 mod autonomy;
 mod chat_approvals;
+mod code_repositories;
 mod command_rounds;
 mod commands;
 mod fix_card;
@@ -16,7 +18,9 @@ mod mcp_round;
 mod openstack_workflow_fix;
 mod plan;
 mod queue;
+mod recent_changes;
 mod rollback_rules;
+mod rounds;
 mod service;
 mod signals;
 mod stranded;

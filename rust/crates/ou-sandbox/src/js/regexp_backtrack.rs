@@ -10,6 +10,12 @@
 //! - ASCII `\w`, `\W`, `\d`, `\D`, `\b`, `\B` and identity escapes in non-unicode mode
 //! - ECMAScript 2025 modifier groups (`(?i:...)`, `(?-i:...)`, `(?ims-ims:...)`), which turn the
 //!   `i`, `m` and `s` flags on or off inside the group alone
+//! - Unicode properties (`\p{L}`, `\P{Script=Han}`) with the `u` or the `v` flag, and the letter
+//!   `p` without
+//!
+//! Its parser reads the patterns of every engine: what `regex-automata` runs (`regexp_automaton`)
+//! and what `regexp_linear` does is made of what it read. What a class matches is worked out while
+//! it is read (`regexp_class`).
 //!
 //! Execution is strictly step-bounded (`MAX_BACKTRACK_STEPS`) so catastrophic backtracking
 //! terminates cleanly instead of stalling the sandbox thread.
@@ -17,10 +23,18 @@
 use crate::error::SandboxError;
 use crate::host::HostRuntime;
 use crate::js::regexp::MatchGroups;
-use crate::js::regexp_case;
-use crate::js::regexp_linear::{self, LinearRegex};
+use crate::js::regexp_automaton::Automaton;
+use crate::js::regexp_case::CaseMatching;
+use crate::js::regexp_class::{
+    class_escape, property_in_braces, CharacterClass, ClassPart, ClassParts, PropertyFlags,
+};
+use crate::js::regexp_linear::{
+    self, assertion_holds, char_after, char_before, LinearReader, LinearRegex,
+};
+use regex_automata::nfa::thompson::WhichCaptures;
+use regex_syntax::hir::ClassUnicode;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy)]
 struct RepeatSpec<'r> {
@@ -112,11 +126,11 @@ impl BacktrackBudget {
 const MAX_PARSE_DEPTH: usize = 128;
 
 type ParsedPattern = (Node, usize, Vec<(String, usize)>);
-type CaptureSlots = Vec<Option<(usize, usize)>>;
-type MatchOutcome = Result<Option<(usize, CaptureSlots)>, SandboxError>;
-type MatchCont<'c, 'a> = &'c mut dyn FnMut(&mut Matcher<'a>, usize, CaptureSlots) -> MatchOutcome;
+/// Where in the text the way that leads to a match ends; none when no way does.
+type MatchOutcome = Result<Option<usize>, SandboxError>;
+type MatchCont<'c, 'a> = &'c mut dyn FnMut(&mut Matcher<'a>, usize) -> MatchOutcome;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BacktrackRegex {
     root: Node,
     pub group_count: usize,
@@ -128,13 +142,6 @@ pub struct BacktrackRegex {
     linear: OnceLock<Option<LinearRegex>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct BacktrackMatch {
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub groups: MatchGroups,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Node {
     Empty,
@@ -142,10 +149,7 @@ pub(super) enum Node {
     Alt(Vec<Node>),
     Literal(char),
     Dot,
-    CharClass {
-        negated: bool,
-        items: Vec<ClassItem>,
-    },
+    CharClass(Arc<CharacterClass>),
     Anchor(AnchorKind),
     Group {
         index: Option<usize>,
@@ -180,13 +184,20 @@ pub(super) struct Flags {
     pub(super) dot_all: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum ClassItem {
-    Single(char),
-    Range(char, char),
-    Digit(bool),
-    Word(bool),
-    Space(bool),
+impl Flags {
+    /// Those among `flags`, as `RegExp.prototype.flags` writes them.
+    fn of(flags: &str) -> Self {
+        Self {
+            ignore_case: flags.contains('i'),
+            multiline: flags.contains('m'),
+            dot_all: flags.contains('s'),
+        }
+    }
+}
+
+/// Whether an expression with these flags is read by code points: with `u`, or with `v`.
+fn is_unicode(flags: &str) -> bool {
+    flags.contains(['u', 'v'])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,76 +208,15 @@ pub(super) enum AnchorKind {
     NonWordBoundary,
 }
 
+/// The characters that end a line.
+pub(super) const LINE_TERMINATORS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
 pub(super) fn is_line_terminator(ch: char) -> bool {
-    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+    LINE_TERMINATORS.contains(&ch)
 }
 
 pub(super) fn is_ascii_word(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
-}
-
-fn is_js_whitespace(ch: char) -> bool {
-    ou_config::js::is_whitespace(ch)
-}
-
-/// How characters of another case match: not at all, as JavaScript's `i` flag does without the
-/// `u` flag (`regexp_case`), or with it, as Unicode folds case.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CaseMatching {
-    Exact,
-    JavaScript,
-    Unicode,
-}
-
-impl CaseMatching {
-    const fn of(ignore_case: bool, unicode: bool) -> Self {
-        match (ignore_case, unicode) {
-            (false, _) => Self::Exact,
-            (true, false) => Self::JavaScript,
-            (true, true) => Self::Unicode,
-        }
-    }
-}
-
-fn chars_equal(a: char, b: char, case: CaseMatching) -> bool {
-    if a == b {
-        return true;
-    }
-    match case {
-        CaseMatching::Exact => false,
-        CaseMatching::JavaScript => regexp_case::matches(a, b),
-        CaseMatching::Unicode if a.is_ascii() && b.is_ascii() => a.eq_ignore_ascii_case(&b),
-        CaseMatching::Unicode => a.to_lowercase().eq(b.to_lowercase()),
-    }
-}
-
-fn class_item_matches(item: &ClassItem, ch: char, case: CaseMatching) -> bool {
-    match item {
-        ClassItem::Single(target) => chars_equal(*target, ch, case),
-        ClassItem::Range(lo, hi) => {
-            if case == CaseMatching::Exact {
-                ch >= *lo && ch <= *hi
-            } else if case == CaseMatching::JavaScript {
-                regexp_case::in_range(ch, *lo, *hi)
-            } else if lo.is_ascii() && hi.is_ascii() && ch.is_ascii() {
-                let c = ch.to_ascii_lowercase();
-                let l = lo.to_ascii_lowercase();
-                let h = hi.to_ascii_lowercase();
-                (ch >= *lo && ch <= *hi)
-                    || (l <= h && c >= l && c <= h)
-                    || (ch.to_ascii_uppercase() >= lo.to_ascii_uppercase()
-                        && ch.to_ascii_uppercase() <= hi.to_ascii_uppercase())
-            } else {
-                let c_lo = ch.to_lowercase().next().unwrap_or(ch);
-                let l_lo = lo.to_lowercase().next().unwrap_or(*lo);
-                let h_lo = hi.to_lowercase().next().unwrap_or(*hi);
-                (ch >= *lo && ch <= *hi) || (l_lo <= h_lo && c_lo >= l_lo && c_lo <= h_lo)
-            }
-        }
-        ClassItem::Digit(neg) => ch.is_ascii_digit() ^ *neg,
-        ClassItem::Word(neg) => is_ascii_word(ch) ^ *neg,
-        ClassItem::Space(neg) => is_js_whitespace(ch) ^ *neg,
-    }
 }
 
 impl Node {
@@ -275,11 +225,9 @@ impl Node {
     pub(super) fn reads(&self, ch: char, flags: Flags, unicode: bool) -> bool {
         let case = CaseMatching::of(flags.ignore_case, unicode);
         match self {
-            Node::Literal(expected) => chars_equal(*expected, ch, case),
+            Node::Literal(expected) => case.matches(*expected, ch),
             Node::Dot => flags.dot_all || !is_line_terminator(ch),
-            Node::CharClass { negated, items } => {
-                items.iter().any(|item| class_item_matches(item, ch, case)) ^ *negated
-            }
+            Node::CharClass(class) => class.has(ch),
             _ => false,
         }
     }
@@ -287,8 +235,11 @@ impl Node {
 
 struct Parser<'a> {
     src: &'a str,
+    /// The expression's flags, as `RegExp.prototype.flags` writes them.
+    source_flags: &'a str,
     chars: Vec<(usize, char)>,
     pos: usize,
+    /// Whether it is read by code points: it has the `u` or the `v` flag.
     unicode: bool,
     /// The flags the part of the pattern being read is read with.
     flags: Flags,
@@ -300,14 +251,15 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(src: &'a str, unicode: bool, flags: Flags) -> Self {
+    fn new(src: &'a str, source_flags: &'a str) -> Self {
         let chars: Vec<(usize, char)> = src.char_indices().collect();
         Self {
             src,
+            source_flags,
             chars,
             pos: 0,
-            unicode,
-            flags,
+            unicode: is_unicode(source_flags),
+            flags: Flags::of(source_flags),
             group_count: 0,
             named_groups: Vec::new(),
             named_lookup: HashMap::new(),
@@ -331,7 +283,10 @@ impl<'a> Parser<'a> {
     }
 
     fn syntax_err(&self, msg: &str) -> SandboxError {
-        SandboxError::SyntaxError(format!("Invalid regular expression: /{}/: {msg}", self.src))
+        SandboxError::SyntaxError(format!(
+            "Invalid regular expression: /{}/{}: {msg}",
+            self.src, self.source_flags
+        ))
     }
 
     fn parse_all(mut self) -> Result<ParsedPattern, SandboxError> {
@@ -646,30 +601,6 @@ impl<'a> Parser<'a> {
         match ch {
             'b' => Ok(Node::Anchor(AnchorKind::WordBoundary)),
             'B' => Ok(Node::Anchor(AnchorKind::NonWordBoundary)),
-            'd' => Ok(Node::CharClass {
-                negated: false,
-                items: vec![ClassItem::Digit(false)],
-            }),
-            'D' => Ok(Node::CharClass {
-                negated: false,
-                items: vec![ClassItem::Digit(true)],
-            }),
-            'w' => Ok(Node::CharClass {
-                negated: false,
-                items: vec![ClassItem::Word(false)],
-            }),
-            'W' => Ok(Node::CharClass {
-                negated: false,
-                items: vec![ClassItem::Word(true)],
-            }),
-            's' => Ok(Node::CharClass {
-                negated: false,
-                items: vec![ClassItem::Space(false)],
-            }),
-            'S' => Ok(Node::CharClass {
-                negated: false,
-                items: vec![ClassItem::Space(true)],
-            }),
             'k' if self.peek() == Some('<') => {
                 self.bump();
                 let mut name = String::new();
@@ -706,7 +637,44 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Node::Backref(num))
             }
-            other => Ok(Node::Literal(self.decode_char_escape(other)?)),
+            other => match self.parse_class_escape(other, "Invalid property name")? {
+                Some(set) => Ok(Node::CharClass(Arc::new(CharacterClass::of_escape(set)))),
+                None => Ok(Node::Literal(self.decode_char_escape(other)?)),
+            },
+        }
+    }
+
+    /// How case is matched where the pattern is being read.
+    const fn case_matching(&self) -> CaseMatching {
+        CaseMatching::of(self.flags.ignore_case, self.unicode)
+    }
+
+    /// `\d`, `\w`, `\s` and what they leave out, and `\p{...}` and `\P{...}` with the `u` or the
+    /// `v` flag, the letter `escape` just read; none for an escape that is one character. A name
+    /// that no property has is refused as `unknown` says.
+    fn parse_class_escape(
+        &mut self,
+        escape: char,
+        unknown: &str,
+    ) -> Result<Option<Arc<ClassUnicode>>, SandboxError> {
+        if !(self.unicode && matches!(escape, 'p' | 'P')) {
+            return Ok(class_escape(escape, self.case_matching()));
+        }
+        let flags = PropertyFlags {
+            ignore_case: self.flags.ignore_case,
+            unicode_sets: self.source_flags.contains('v'),
+        };
+        let braces = self
+            .chars
+            .get(self.pos)
+            .map_or("", |(start, _)| &self.src[*start..]);
+        match property_in_braces(braces, escape == 'P', flags) {
+            Some((property, length)) => {
+                // A property's name is ASCII: as many characters as bytes.
+                self.pos += length;
+                Ok(Some(property))
+            }
+            None => Err(self.syntax_err(unknown)),
         }
     }
 
@@ -823,58 +791,56 @@ impl<'a> Parser<'a> {
 
     fn parse_char_class(&mut self) -> Result<Node, SandboxError> {
         self.bump(); // '['
-        let negated = if self.peek() == Some('^') {
+        let negated = self.peek() == Some('^');
+        if negated {
             self.bump();
-            true
-        } else {
-            false
-        };
-        let mut items = Vec::new();
-        while let Some(ch) = self.peek() {
-            if ch == ']' {
-                self.bump();
-                return Ok(Node::CharClass { negated, items });
-            }
+        }
+        let mut parts = ClassParts::default();
+        while self.peek() != Some(']') {
             let first = self.parse_class_atom()?;
-            if self.peek() == Some('-') && self.peek_at(1).is_some_and(|c| c != ']') {
-                if let ClassItem::Single(lo) = first {
-                    let save = self.pos;
-                    self.bump(); // '-'
-                    let second = self.parse_class_atom()?;
-                    if let ClassItem::Single(hi) = second {
-                        if lo > hi {
-                            return Err(self.syntax_err("Range out of order in character class"));
-                        }
-                        items.push(ClassItem::Range(lo, hi));
-                        continue;
+            if self.peek() != Some('-') || self.peek_at(1).is_none_or(|c| c == ']') {
+                parts.add(first);
+                continue;
+            }
+            self.bump(); // '-'
+            let second = self.parse_class_atom()?;
+            match (first, second) {
+                (ClassPart::Character(low), ClassPart::Character(high)) => {
+                    if low > high {
+                        return Err(self.syntax_err("Range out of order in character class"));
                     }
-                    self.pos = save;
+                    parts.add_range(low, high);
+                }
+                // `[+-\d]`: no range where either end is a class, but the two and the hyphen.
+                (first, second) => {
+                    parts.add(first);
+                    parts.add(ClassPart::Character('-'));
+                    parts.add(second);
                 }
             }
-            items.push(first);
         }
-        Err(self.syntax_err("Unterminated character class"))
+        self.bump(); // ']'
+        let class = CharacterClass::new(negated, parts, self.case_matching());
+        Ok(Node::CharClass(Arc::new(class)))
     }
 
-    fn parse_class_atom(&mut self) -> Result<ClassItem, SandboxError> {
+    fn parse_class_atom(&mut self) -> Result<ClassPart, SandboxError> {
         let Some(ch) = self.bump() else {
             return Err(self.syntax_err("Unterminated character class"));
         };
         if ch != '\\' {
-            return Ok(ClassItem::Single(ch));
+            return Ok(ClassPart::Character(ch));
         }
-        let Some(esc) = self.bump() else {
+        let Some(escape) = self.bump() else {
             return Err(self.syntax_err("Unterminated character class"));
         };
-        match esc {
-            'd' => Ok(ClassItem::Digit(false)),
-            'D' => Ok(ClassItem::Digit(true)),
-            'w' => Ok(ClassItem::Word(false)),
-            'W' => Ok(ClassItem::Word(true)),
-            's' => Ok(ClassItem::Space(false)),
-            'S' => Ok(ClassItem::Space(true)),
-            'b' => Ok(ClassItem::Single('\x08')),
-            other => Ok(ClassItem::Single(self.decode_char_escape(other)?)),
+        if escape == 'b' {
+            return Ok(ClassPart::Character('\x08'));
+        }
+        let unknown = "Invalid property name in character class";
+        match self.parse_class_escape(escape, unknown)? {
+            Some(set) => Ok(ClassPart::Escape(set)),
+            None => Ok(ClassPart::Character(self.decode_char_escape(escape)?)),
         }
     }
 
@@ -966,9 +932,61 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// What the groups captured on the way being tried. There is one list for a whole match: a part of the
+/// pattern that finds no match puts back what it wrote.
+struct Captures {
+    groups: MatchGroups,
+    /// The groups written, in order, and what each held before.
+    written: Vec<(usize, Option<(usize, usize)>)>,
+}
+
+impl Captures {
+    fn write(&mut self, group: usize, captured: Option<(usize, usize)>) {
+        if let Some(held) = self.groups.get_mut(group) {
+            self.written
+                .push((group, std::mem::replace(held, captured)));
+        }
+    }
+
+    /// Forgets what the groups from `first` to `last` captured.
+    fn forget(&mut self, first: usize, last: usize) {
+        if last < first {
+            return;
+        }
+        if last - first < self.written.len() {
+            for group in first..=last {
+                self.forget_one(group);
+            }
+        } else {
+            // No other group can hold anything.
+            for index in 0..self.written.len() {
+                let group = self.written[index].0;
+                if (first..=last).contains(&group) {
+                    self.forget_one(group);
+                }
+            }
+        }
+    }
+
+    fn forget_one(&mut self, group: usize) {
+        if self.groups.get(group).is_some_and(Option::is_some) {
+            self.write(group, None);
+        }
+    }
+
+    /// Puts back what was written after the first `kept`.
+    fn undo(&mut self, kept: usize) {
+        while self.written.len() > kept {
+            if let Some((group, held)) = self.written.pop() {
+                self.groups[group] = held;
+            }
+        }
+    }
+}
+
 struct Matcher<'a> {
     text: &'a str,
-    chars: &'a [(usize, char)],
+    captures: Captures,
     budget: &'a mut BacktrackBudget,
     depth: usize,
     host: Option<&'a HostRuntime>,
@@ -980,7 +998,7 @@ struct Matcher<'a> {
 }
 
 fn is_single_char_atom(node: &Node) -> bool {
-    matches!(node, Node::Literal(_) | Node::Dot | Node::CharClass { .. })
+    matches!(node, Node::Literal(_) | Node::Dot | Node::CharClass(_))
 }
 
 /// Returns `true` when two single-character atoms cannot both match any
@@ -989,37 +1007,11 @@ fn is_single_char_atom(node: &Node) -> bool {
 /// backtracking counts.
 fn single_char_atoms_disjoint(a: &Node, b: &Node, cm: CaseMatching) -> bool {
     match (a, b) {
-        (Node::Literal(x), Node::Literal(y)) => !chars_equal(*x, *y, cm),
-        (
-            Node::CharClass {
-                negated: true,
-                items,
-            },
-            Node::Literal(y),
-        )
-        | (
-            Node::Literal(y),
-            Node::CharClass {
-                negated: true,
-                items,
-            },
-        ) => items
-            .iter()
-            .any(|it| matches!(it, ClassItem::Single(x) if chars_equal(*x, *y, cm))),
-        (
-            Node::CharClass {
-                negated: false,
-                items,
-            },
-            Node::Literal(y),
-        )
-        | (
-            Node::Literal(y),
-            Node::CharClass {
-                negated: false,
-                items,
-            },
-        ) => !items.iter().any(|it| class_item_matches(it, *y, cm)),
+        (Node::Literal(x), Node::Literal(y)) => !cm.matches(*x, *y),
+        // A class matches every case of what it matches.
+        (Node::CharClass(class), Node::Literal(c)) | (Node::Literal(c), Node::CharClass(class)) => {
+            !class.has(*c)
+        }
         _ => false,
     }
 }
@@ -1028,13 +1020,15 @@ impl<'a> Matcher<'a> {
     fn new(
         re: &BacktrackRegex,
         text: &'a str,
-        chars: &'a [(usize, char)],
         host: Option<&'a HostRuntime>,
         budget: &'a mut BacktrackBudget,
     ) -> Self {
         Self {
             text,
-            chars,
+            captures: Captures {
+                groups: vec![None; re.group_count + 1],
+                written: Vec::new(),
+            },
             budget,
             depth: 0,
             host,
@@ -1054,24 +1048,6 @@ impl<'a> Matcher<'a> {
         CaseMatching::of(self.flags.ignore_case, self.unicode)
     }
 
-    fn byte_offset_of(&self, char_idx: usize) -> usize {
-        self.chars
-            .get(char_idx)
-            .map(|(b, _)| *b)
-            .unwrap_or(self.text.len())
-    }
-
-    fn char_index_for_byte(&self, byte_offset: usize) -> usize {
-        self.chars
-            .binary_search_by_key(&byte_offset, |(b, _)| *b)
-            .unwrap_or_else(|idx| idx)
-    }
-
-    fn advance_to(&mut self, char_idx: usize) {
-        let byte_pos = self.byte_offset_of(char_idx);
-        self.budget.advance_to(byte_pos);
-    }
-
     fn step(&mut self) -> Result<(), SandboxError> {
         self.budget.step(self.host)
     }
@@ -1086,95 +1062,91 @@ impl<'a> Matcher<'a> {
         Ok(())
     }
 
-    fn matches_single_char(&self, node: &Node, pos: usize) -> bool {
-        self.chars
-            .get(pos)
-            .is_some_and(|&(_, ch)| node.reads(ch, self.flags, self.unicode))
+    /// Where the character at `pos` ends, if `atom` reads it.
+    fn read(&self, atom: &Node, pos: usize) -> Option<usize> {
+        char_after(self.text, pos)
+            .filter(|c| atom.reads(*c, self.flags, self.unicode))
+            .map(|c| pos + c.len_utf8())
     }
 
-    /// Evaluates `node` starting at `pos` with current `caps`, invoking `cont` with
-    /// `(next_pos, next_caps)` and returning the first successful match state.
-    fn eval_node(
+    /// Reads the characters that `atom` reads from `pos` on, `max` of them at most: how many they
+    /// are, and where the last one ends.
+    fn read_many(
         &mut self,
-        node: &Node,
+        atom: &Node,
         pos: usize,
-        caps: CaptureSlots,
-        cont: MatchCont<'_, 'a>,
-    ) -> MatchOutcome {
-        self.advance_to(pos);
+        max: Option<usize>,
+    ) -> Result<(usize, usize), SandboxError> {
+        let (mut count, mut at) = (0, pos);
+        while at < self.text.len() && max.is_none_or(|max| count < max) {
+            self.budget.advance_to(at);
+            self.step()?;
+            let Some(next) = self.read(atom, at) else {
+                break;
+            };
+            at = next;
+            count += 1;
+        }
+        Ok((count, at))
+    }
+
+    /// `found`, with what was written of the captures after the first `kept` put back when it is no
+    /// match.
+    fn or_undo(&mut self, kept: usize, found: MatchOutcome) -> MatchOutcome {
+        if matches!(found, Ok(None)) {
+            self.captures.undo(kept);
+        }
+        found
+    }
+
+    /// Matches `node` from `pos` on, and goes on with `cont` wherever it can end, until that finds
+    /// a match.
+    fn eval_node(&mut self, node: &Node, pos: usize, cont: MatchCont<'_, 'a>) -> MatchOutcome {
+        self.budget.advance_to(pos);
         self.step()?;
         self.enter_recursion()?;
-        let res = self.eval_node_inner(node, pos, caps, cont);
+        let found = self.eval_node_inner(node, pos, cont);
         self.depth -= 1;
-        res
+        found
     }
 
     fn eval_node_inner(
         &mut self,
         node: &Node,
         pos: usize,
-        caps: CaptureSlots,
         cont: MatchCont<'_, 'a>,
     ) -> MatchOutcome {
         match node {
-            Node::Empty => cont(self, pos, caps),
-            Node::Seq(nodes) => self.eval_seq(nodes, pos, caps, cont),
+            Node::Empty => cont(self, pos),
+            Node::Seq(nodes) => self.eval_seq(nodes, pos, cont),
             Node::Alt(branches) => {
                 for branch in branches {
-                    if let Some(res) = self.eval_node(branch, pos, caps.clone(), cont)? {
-                        return Ok(Some(res));
+                    if let Some(end) = self.eval_node(branch, pos, cont)? {
+                        return Ok(Some(end));
                     }
                 }
                 Ok(None)
             }
-            Node::Literal(_) | Node::Dot | Node::CharClass { .. } => {
-                if self.matches_single_char(node, pos) {
-                    cont(self, pos + 1, caps)
-                } else {
-                    Ok(None)
-                }
-            }
+            Node::Literal(_) | Node::Dot | Node::CharClass(_) => match self.read(node, pos) {
+                Some(next) => cont(self, next),
+                None => Ok(None),
+            },
             Node::Anchor(kind) => {
-                let ok = match kind {
-                    AnchorKind::Start => {
-                        pos == 0
-                            || (self.flags.multiline
-                                && pos > 0
-                                && is_line_terminator(self.chars[pos - 1].1))
-                    }
-                    AnchorKind::End => {
-                        pos == self.chars.len()
-                            || (self.flags.multiline
-                                && pos < self.chars.len()
-                                && is_line_terminator(self.chars[pos].1))
-                    }
-                    AnchorKind::WordBoundary => {
-                        let before = pos > 0 && is_ascii_word(self.chars[pos - 1].1);
-                        let after = pos < self.chars.len() && is_ascii_word(self.chars[pos].1);
-                        before != after
-                    }
-                    AnchorKind::NonWordBoundary => {
-                        let before = pos > 0 && is_ascii_word(self.chars[pos - 1].1);
-                        let after = pos < self.chars.len() && is_ascii_word(self.chars[pos].1);
-                        before == after
-                    }
-                };
-                if ok {
-                    cont(self, pos, caps)
+                if assertion_holds(*kind, self.flags.multiline, self.text, pos) {
+                    cont(self, pos)
                 } else {
                     Ok(None)
                 }
             }
             Node::Group { index, body } => {
-                let start = pos;
-                let idx = *index;
-                self.eval_node(body, pos, caps, &mut |m, end_pos, mut next_caps| {
-                    if let Some(g) = idx {
-                        if g < next_caps.len() {
-                            next_caps[g] = Some((start, end_pos));
-                        }
+                let index = *index;
+                self.eval_node(body, pos, &mut |m, end| {
+                    let kept = m.captures.written.len();
+                    if let Some(group) = index {
+                        m.captures.write(group, Some((pos, end)));
                     }
-                    cont(m, end_pos, next_caps)
+                    let found = cont(m, end);
+                    m.or_undo(kept, found)
                 })
             }
             Node::Repeat {
@@ -1194,9 +1166,9 @@ impl<'a> Matcher<'a> {
                     capture_end: *capture_end,
                 };
                 if is_single_char_atom(body) {
-                    self.eval_repeat_single_char(spec, pos, caps, cont)
+                    self.eval_repeat_single_char(spec, pos, cont)
                 } else {
-                    self.eval_repeat(spec, 0, pos, caps, cont)
+                    self.eval_repeat(spec, 0, pos, cont)
                 }
             }
             Node::Lookaround {
@@ -1204,67 +1176,59 @@ impl<'a> Matcher<'a> {
                 behind,
                 body,
             } => {
-                let found = if !*behind {
-                    self.eval_node(body, pos, caps.clone(), &mut |_, end_p, c| {
-                        Ok(Some((end_p, c)))
-                    })?
+                let kept = self.captures.written.len();
+                let holds = if *behind {
+                    self.eval_lookbehind(body, pos)?.is_some()
                 } else {
-                    self.eval_lookbehind(body, pos, &caps)?
+                    self.eval_node(body, pos, &mut |_, end| Ok(Some(end)))?
+                        .is_some()
                 };
-                match (positive, found) {
-                    (true, Some((_, updated_caps))) => cont(self, pos, updated_caps),
-                    (false, None) => cont(self, pos, caps),
-                    _ => Ok(None),
-                }
+                // What the groups of a look-around captured stays, once it holds.
+                let found = if holds == *positive {
+                    cont(self, pos)
+                } else {
+                    Ok(None)
+                };
+                self.or_undo(kept, found)
             }
             Node::Modified { flags, body } => {
                 // Its body with its flags; what follows it with the flags around it, given back
                 // when what follows fails and the body is tried another way.
                 let outer = self.flags;
                 self.flags = *flags;
-                let found = self.eval_node(body, pos, caps, &mut |m, end_pos, next_caps| {
+                let found = self.eval_node(body, pos, &mut |m, end| {
                     let inner = m.flags;
                     m.flags = outer;
-                    let found = cont(m, end_pos, next_caps);
+                    let found = cont(m, end);
                     m.flags = inner;
                     found
                 });
                 self.flags = outer;
                 found
             }
-            Node::Backref(group_idx) => {
-                if *group_idx == 0 || *group_idx >= caps.len() {
+            Node::Backref(group) => {
+                let Some(captured) = self.captures.groups.get(*group).filter(|_| *group > 0) else {
                     return Ok(None);
-                }
-                let Some((cap_start, cap_end)) = caps[*group_idx] else {
-                    // Per ECMAScript, an unmatched capture group matches empty string.
-                    return cont(self, pos, caps);
                 };
-                let cap_len = cap_end.saturating_sub(cap_start);
-                if pos + cap_len > self.chars.len() {
-                    return Ok(None);
-                }
-                for offset in 0..cap_len {
-                    if !chars_equal(
-                        self.chars[cap_start + offset].1,
-                        self.chars[pos + offset].1,
-                        self.case_matching(),
-                    ) {
-                        return Ok(None);
+                let Some((start, end)) = *captured else {
+                    // Per ECMAScript, an unmatched capture group matches empty string.
+                    return cont(self, pos);
+                };
+                let mut at = pos;
+                for expected in self.text[start..end].chars() {
+                    match char_after(self.text, at) {
+                        Some(c) if self.case_matching().matches(expected, c) => {
+                            at += c.len_utf8();
+                        }
+                        _ => return Ok(None),
                     }
                 }
-                cont(self, pos + cap_len, caps)
+                cont(self, at)
             }
         }
     }
 
-    fn eval_seq(
-        &mut self,
-        nodes: &[Node],
-        pos: usize,
-        caps: CaptureSlots,
-        cont: MatchCont<'_, 'a>,
-    ) -> MatchOutcome {
+    fn eval_seq(&mut self, nodes: &[Node], pos: usize, cont: MatchCont<'_, 'a>) -> MatchOutcome {
         let mut idx = 0usize;
         let mut cur_pos = pos;
         while idx < nodes.len() {
@@ -1273,14 +1237,13 @@ impl<'a> Matcher<'a> {
                     idx += 1;
                 }
                 atom if is_single_char_atom(atom) => {
-                    self.advance_to(cur_pos);
+                    self.budget.advance_to(cur_pos);
                     self.step()?;
-                    if self.matches_single_char(atom, cur_pos) {
-                        cur_pos += 1;
-                        idx += 1;
-                    } else {
+                    let Some(next) = self.read(atom, cur_pos) else {
                         return Ok(None);
-                    }
+                    };
+                    cur_pos = next;
+                    idx += 1;
                 }
                 Node::Repeat {
                     body,
@@ -1294,38 +1257,25 @@ impl<'a> Matcher<'a> {
                             && single_char_atoms_disjoint(body, next, self.case_matching())
                     }) =>
                 {
-                    let available = self.chars.len().saturating_sub(cur_pos);
-                    if available < *min {
+                    if self.text.len() - cur_pos < *min {
                         return Ok(None);
                     }
-                    let upper = max.map_or(available, |mx| mx.min(available));
-                    let mut matched = 0usize;
-                    while matched < upper {
-                        self.advance_to(cur_pos + matched);
-                        self.step()?;
-                        if self.matches_single_char(body, cur_pos + matched) {
-                            matched += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if matched < *min {
+                    let (count, end) = self.read_many(body, cur_pos, *max)?;
+                    if count < *min {
                         return Ok(None);
                     }
-                    cur_pos += matched;
+                    cur_pos = end;
                     idx += 1;
                 }
                 _ => break,
             }
         }
         match &nodes[idx..] {
-            [] => cont(self, cur_pos, caps),
-            [only] => self.eval_node(only, cur_pos, caps, cont),
-            [first, rest @ ..] => {
-                self.eval_node(first, cur_pos, caps, &mut |m, next_pos, next_caps| {
-                    m.eval_seq(rest, next_pos, next_caps, cont)
-                })
-            }
+            [] => cont(self, cur_pos),
+            [only] => self.eval_node(only, cur_pos, cont),
+            [first, rest @ ..] => self.eval_node(first, cur_pos, &mut |m, next_pos| {
+                m.eval_seq(rest, next_pos, cont)
+            }),
         }
     }
 
@@ -1336,7 +1286,6 @@ impl<'a> Matcher<'a> {
         &mut self,
         spec: RepeatSpec<'_>,
         pos: usize,
-        caps: CaptureSlots,
         cont: MatchCont<'_, 'a>,
     ) -> MatchOutcome {
         let RepeatSpec {
@@ -1346,60 +1295,41 @@ impl<'a> Matcher<'a> {
             greedy,
             ..
         } = spec;
-        let available = self.chars.len().saturating_sub(pos);
-        if available < min {
+        if self.text.len() - pos < min {
             return Ok(None);
         }
-        let upper = max.map_or(available, |mx| mx.min(available));
+        let first = if greedy { max } else { Some(min) };
+        let (mut count, mut at) = self.read_many(body, pos, first)?;
+        if count < min {
+            return Ok(None);
+        }
         if greedy {
-            let mut matched = 0usize;
-            while matched < upper {
-                self.advance_to(pos + matched);
+            loop {
                 self.step()?;
-                if self.matches_single_char(body, pos + matched) {
-                    matched += 1;
-                } else {
-                    break;
+                if let Some(end) = cont(self, at)? {
+                    return Ok(Some(end));
                 }
+                if count == min {
+                    return Ok(None);
+                }
+                count -= 1;
+                at -= char_before(self.text, at).map_or(0, char::len_utf8);
             }
-            if matched < min {
+        }
+        loop {
+            self.budget.advance_to(at);
+            self.step()?;
+            if let Some(end) = cont(self, at)? {
+                return Ok(Some(end));
+            }
+            if max.is_some_and(|max| count >= max) {
                 return Ok(None);
             }
-            let mut final_caps = Some(caps);
-            for count in (min..=matched).rev() {
-                self.step()?;
-                let attempt_caps = if count == min {
-                    final_caps.take().unwrap_or_default()
-                } else {
-                    final_caps.as_ref().cloned().unwrap_or_default()
-                };
-                if let Some(res) = cont(self, pos + count, attempt_caps)? {
-                    return Ok(Some(res));
-                }
-            }
-            Ok(None)
-        } else {
-            let mut count = 0usize;
-            while count < min {
-                self.advance_to(pos + count);
-                self.step()?;
-                if self.matches_single_char(body, pos + count) {
-                    count += 1;
-                } else {
-                    return Ok(None);
-                }
-            }
-            loop {
-                self.advance_to(pos + count);
-                self.step()?;
-                if let Some(res) = cont(self, pos + count, caps.clone())? {
-                    return Ok(Some(res));
-                }
-                if count >= upper || !self.matches_single_char(body, pos + count) {
-                    return Ok(None);
-                }
-                count += 1;
-            }
+            let Some(next) = self.read(body, at) else {
+                return Ok(None);
+            };
+            at = next;
+            count += 1;
         }
     }
 
@@ -1408,14 +1338,13 @@ impl<'a> Matcher<'a> {
         spec: RepeatSpec<'_>,
         count: usize,
         pos: usize,
-        caps: CaptureSlots,
         cont: MatchCont<'_, 'a>,
     ) -> MatchOutcome {
         self.step()?;
         self.enter_recursion()?;
-        let res = self.eval_repeat_inner(spec, count, pos, caps, cont);
+        let found = self.eval_repeat_inner(spec, count, pos, cont);
         self.depth -= 1;
-        res
+        found
     }
 
     fn eval_repeat_inner(
@@ -1423,7 +1352,6 @@ impl<'a> Matcher<'a> {
         spec: RepeatSpec<'_>,
         count: usize,
         pos: usize,
-        caps: CaptureSlots,
         cont: MatchCont<'_, 'a>,
     ) -> MatchOutcome {
         let RepeatSpec {
@@ -1434,110 +1362,62 @@ impl<'a> Matcher<'a> {
             capture_start,
             capture_end,
         } = spec;
-        if count < min {
-            let mut cleared = caps;
-            if count > 0 {
-                for g in capture_start..=capture_end {
-                    if g < cleared.len() {
-                        cleared[g] = None;
-                    }
-                }
-            }
-            return self.eval_node(body, pos, cleared, &mut |m, next_pos, next_caps| {
-                m.eval_repeat(spec, count + 1, next_pos, next_caps, cont)
-            });
+        let may_end = count >= min;
+        if may_end && max.is_some_and(|max| count >= max) {
+            return cont(self, pos);
         }
-
-        let can_more = max.is_none_or(|mx| count < mx);
-        if !can_more {
-            return cont(self, pos, caps);
-        }
-
-        if !greedy {
-            if let Some(res) = cont(self, pos, caps.clone())? {
-                return Ok(Some(res));
-            }
-            let mut cleared = caps;
-            for g in capture_start..=capture_end {
-                if g < cleared.len() {
-                    cleared[g] = None;
-                }
-            }
-            let start_pos = pos;
-            return self.eval_node(body, pos, cleared, &mut |m, next_pos, next_caps| {
-                // Zero-width repetition guard (ECMAScript RepeatMatcher): prevent infinite loop.
-                if next_pos == start_pos {
-                    return Ok(None);
-                }
-                m.eval_repeat(spec, count + 1, next_pos, next_caps, cont)
-            });
-        }
-
-        // Greedy: try repeating first, then fall back to `cont`.
-        let mut cleared = caps.clone();
-        for g in capture_start..=capture_end {
-            if g < cleared.len() {
-                cleared[g] = None;
+        if may_end && !greedy {
+            if let Some(end) = cont(self, pos)? {
+                return Ok(Some(end));
             }
         }
-        let start_pos = pos;
-        let tried_more = self.eval_node(body, pos, cleared, &mut |m, next_pos, next_caps| {
-            if next_pos == start_pos {
+        // Once more. Each repetition forgets what the one before it captured.
+        let kept = self.captures.written.len();
+        self.captures.forget(capture_start, capture_end);
+        let again = self.eval_node(body, pos, &mut |m, next_pos| {
+            // Zero-width repetition guard (ECMAScript RepeatMatcher): prevent infinite loop.
+            if may_end && next_pos == pos {
                 return Ok(None);
             }
-            m.eval_repeat(spec, count + 1, next_pos, next_caps, cont)
-        })?;
-        if tried_more.is_some() {
-            return Ok(tried_more);
+            m.eval_repeat(spec, count + 1, next_pos, cont)
+        });
+        let again = self.or_undo(kept, again)?;
+        if again.is_some() || !may_end || !greedy {
+            return Ok(again);
         }
-        cont(self, pos, caps)
+        cont(self, pos)
     }
 
     /// Evaluates a lookbehind assertion `(?<=body)` ending at `end_pos` by searching
     /// starting positions from `end_pos` backwards down to `0` (rightmost-first matching
     /// ECMAScript lookbehind semantics).
-    fn eval_lookbehind(
-        &mut self,
-        body: &Node,
-        end_pos: usize,
-        caps: &[Option<(usize, usize)>],
-    ) -> MatchOutcome {
-        for start in (0..=end_pos).rev() {
+    fn eval_lookbehind(&mut self, body: &Node, end_pos: usize) -> MatchOutcome {
+        let mut start = end_pos;
+        loop {
             self.step()?;
-            if let Some(res) =
-                self.eval_node(body, start, caps.to_vec(), &mut |_, reached, c| {
-                    if reached == end_pos {
-                        Ok(Some((reached, c)))
-                    } else {
-                        Ok(None)
-                    }
-                })?
-            {
-                return Ok(Some(res));
+            let found = self.eval_node(body, start, &mut |_, reached| {
+                Ok((reached == end_pos).then_some(reached))
+            })?;
+            if found.is_some() {
+                return Ok(found);
             }
+            let Some(before) = char_before(self.text, start) else {
+                return Ok(None);
+            };
+            start -= before.len_utf8();
         }
-        Ok(None)
     }
 }
 
 impl BacktrackRegex {
-    pub fn compile(
-        pattern: &str,
-        ignore_case: bool,
-        multiline: bool,
-        dot_all: bool,
-        unicode: bool,
-    ) -> Result<Self, SandboxError> {
-        let parser = Parser::new(
-            pattern,
-            unicode,
-            Flags {
-                ignore_case,
-                multiline,
-                dot_all,
-            },
-        );
-        let (root, group_count, named_groups) = parser.parse_all()?;
+    /// The expression `pattern` with these flags, as `RegExp.prototype.flags` writes them.
+    pub fn compile(pattern: &str, flags: &str) -> Result<Self, SandboxError> {
+        let (root, group_count, named_groups) = Parser::new(pattern, flags).parse_all()?;
+        let Flags {
+            ignore_case,
+            multiline,
+            dot_all,
+        } = Flags::of(flags);
         Ok(Self {
             root,
             group_count,
@@ -1545,7 +1425,7 @@ impl BacktrackRegex {
             ignore_case,
             multiline,
             dot_all,
-            unicode,
+            unicode: is_unicode(flags),
             linear: OnceLock::new(),
         })
     }
@@ -1563,87 +1443,71 @@ impl BacktrackRegex {
     /// The pattern as `regexp_linear` runs it, compiled when it is first asked for; none for one
     /// that cannot be run so.
     pub(super) fn linear(&self) -> Option<&LinearRegex> {
-        let flags = Flags {
-            ignore_case: self.ignore_case,
-            multiline: self.multiline,
-            dot_all: self.dot_all,
-        };
         self.linear
-            .get_or_init(|| LinearRegex::compile(&self.root, self.group_count, flags, self.unicode))
+            .get_or_init(|| {
+                LinearRegex::compile(&self.root, self.group_count, self.flags(), self.unicode)
+            })
             .as_ref()
     }
 
-    pub fn match_at(
-        &self,
-        text: &str,
-        byte_offset: usize,
-        anchored: bool,
-    ) -> Option<BacktrackMatch> {
+    /// The pattern as `regexp_linear` reads a match whose start is known; none for one that cannot
+    /// be read so.
+    pub(super) fn reader(&self) -> Option<LinearReader> {
+        LinearReader::compile(&self.root, self.group_count, self.flags(), self.unicode)
+    }
+
+    /// The pattern as `regex-automata` runs it, with these of its groups; none for one that it
+    /// cannot run, and for one that takes more memory than an automaton may.
+    pub(super) fn automaton(&self, groups: WhichCaptures) -> Option<Automaton> {
+        Automaton::of(&self.root, self.flags(), self.unicode, groups)
+    }
+
+    fn flags(&self) -> Flags {
+        Flags {
+            ignore_case: self.ignore_case,
+            multiline: self.multiline,
+            dot_all: self.dot_all,
+        }
+    }
+
+    pub fn match_at(&self, text: &str, byte_offset: usize, anchored: bool) -> Option<MatchGroups> {
         let mut budget = BacktrackBudget::default();
-        self.match_at_budgeted(text, None, byte_offset, anchored, None, &mut budget)
+        self.match_at_budgeted(text, byte_offset, anchored, None, &mut budget)
             .ok()
             .flatten()
     }
 
+    /// The first match from `byte_offset` on, or only one that starts there when `anchored`.
     pub(crate) fn match_at_budgeted(
         &self,
         text: &str,
-        precomputed_chars: Option<&[(usize, char)]>,
         byte_offset: usize,
         anchored: bool,
         host: Option<&HostRuntime>,
         budget: &mut BacktrackBudget,
-    ) -> Result<Option<BacktrackMatch>, SandboxError> {
+    ) -> Result<Option<MatchGroups>, SandboxError> {
         if byte_offset > text.len() {
             return Ok(None);
         }
-        let owned_chars;
-        let chars = match precomputed_chars {
-            Some(c) => c,
-            None => {
-                owned_chars = text.char_indices().collect::<Vec<_>>();
-                &owned_chars
-            }
-        };
-        let mut matcher = Matcher::new(self, text, chars, host, budget);
-        let start_char = matcher.char_index_for_byte(byte_offset);
-        let max_start = if anchored {
-            start_char
-        } else {
-            matcher.chars.len()
-        };
-        let slot_count = self.group_count + 1;
+        let mut start = text.ceil_char_boundary(byte_offset);
+        let mut matcher = Matcher::new(self, text, host, budget);
 
         // `matcher.budget` is strictly cumulative across all start positions and
         // global matches: linear forward progress advances the high-water mark
         // with a small capped credit, while non-advancing backtracking burns
         // `MAX_BACKTRACK_STEPS` so catastrophic patterns abort quickly.
-        for pos in start_char..=max_start {
-            matcher.advance_to(pos);
+        loop {
+            matcher.budget.advance_to(start);
             matcher.step()?;
-            let caps = vec![None; slot_count];
-            if let Some((end_char, mut final_caps)) =
-                matcher.eval_node(&self.root, pos, caps, &mut |_, end_p, c| {
-                    Ok(Some((end_p, c)))
-                })?
-            {
-                final_caps[0] = Some((pos, end_char));
-                let byte_start = matcher.byte_offset_of(pos);
-                let byte_end = matcher.byte_offset_of(end_char);
-                let groups = final_caps
-                    .into_iter()
-                    .map(|opt| {
-                        opt.map(|(s, e)| (matcher.byte_offset_of(s), matcher.byte_offset_of(e)))
-                    })
-                    .collect();
-                return Ok(Some(BacktrackMatch {
-                    byte_start,
-                    byte_end,
-                    groups,
-                }));
+            if let Some(end) = matcher.eval_node(&self.root, start, &mut |_, end| Ok(Some(end)))? {
+                matcher.captures.write(0, Some((start, end)));
+                return Ok(Some(matcher.captures.groups));
+            }
+            match char_after(text, start) {
+                Some(c) if !anchored => start += c.len_utf8(),
+                _ => return Ok(None),
             }
         }
-        Ok(None)
     }
 }
 
@@ -1653,17 +1517,17 @@ mod tests {
 
     #[test]
     fn match_at_and_unicode_case_ranges_work() {
-        let re = BacktrackRegex::compile("(?=[a-z])[a-z]+", true, false, false, true).ok();
+        let re = BacktrackRegex::compile("(?=[a-z])[a-z]+", "iu").ok();
         let m = re.as_ref().and_then(|r| r.match_at("123ABC", 0, false));
-        assert_eq!(m.map(|x| (x.byte_start, x.byte_end)), Some((3, 6)));
+        assert_eq!(m, Some(vec![Some((3, 6))]));
 
-        let gr = BacktrackRegex::compile("(?=[α-ω])[α-ω]", true, false, false, true).ok();
+        let gr = BacktrackRegex::compile("(?=[α-ω])[α-ω]", "iu").ok();
         assert!(gr
             .as_ref()
             .and_then(|r| r.match_at("Ω", 0, false))
             .is_some());
 
-        assert!(BacktrackRegex::compile("(?=a)a)", false, false, false, false).is_err());
-        assert!(BacktrackRegex::compile("(?=a)\\k<missing>", false, false, false, false).is_err());
+        assert!(BacktrackRegex::compile("(?=a)a)", "").is_err());
+        assert!(BacktrackRegex::compile("(?=a)\\k<missing>", "").is_err());
     }
 }

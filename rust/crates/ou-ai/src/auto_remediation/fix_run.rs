@@ -19,16 +19,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use ou_code_host::allowance::CodeRepositoryAllowance;
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::agentic::{
     ActionGate, ActionVerdict, AgenticStepRunRequest, AgenticStepRunResult, AgenticStepRunner,
-    ExternalMcpToolExecutor, ObservabilityToolExecutor,
+    ExternalMcpToolExecutor, ObservabilityToolExecutor, RunEnd,
 };
 use crate::ai_context::{AiContextActivity, AiContextRule};
 use crate::ask_ai::history::strip_fabricated_citation_markers;
-use crate::ask_ai::prompt::build_run_system_prompt;
+use crate::ask_ai::prompt::{build_run_system_prompt, RunActs};
 use crate::external_mcp::toolkit::{McpRunToolkit, CALL_MCP_TOOL, LIST_MCP_TOOLS};
 use crate::investigation::{Attempt, QueuedRunServices, RunTaken, ATTEMPT_SUPERSEDED};
 use crate::investigation_engine::{
@@ -39,6 +40,7 @@ use crate::investigation_report::build_branded_report;
 use crate::llm::{LLMMessage, LLMToolCall, LLMToolDefinition};
 use crate::project_llm_backend::{ProjectLlmBackend, ProjectLlmCallContext};
 use crate::prompt_text::omit_embedded_data;
+use crate::report_text::with_ai_context;
 use crate::toolbox::{PgClickHouseToolExecutor, ToolCallerContext};
 
 use super::suggestion::Subject;
@@ -75,6 +77,8 @@ pub(crate) struct FixRun {
     pub(crate) mcp_call_tool: Option<LLMToolDefinition>,
     /// The LLM provider its rule picked (`AIRun.llmProviderId`).
     pub(crate) preferred_provider: Option<Uuid>,
+    /// The code repositories its tools read: those its rule names.
+    pub(crate) code_repositories: CodeRepositoryAllowance,
 }
 
 /// How a fix's run ended.
@@ -122,6 +126,7 @@ async fn prepare_fix_step_request(
         mcp,
         mcp_call_tool,
         preferred_provider,
+        code_repositories,
     } = run;
 
     // The provider its rule picked, or what it falls back to: which, first in its activity.
@@ -187,37 +192,31 @@ async fn prepare_fix_step_request(
     }
     let mut system = format!(
         "{}\n\n{}",
-        build_run_system_prompt(Utc::now(), &prompt_offered),
+        build_run_system_prompt(Utc::now(), &prompt_offered, RunActs::WithItsOwnTools),
         persona
     );
     for instructions in &additional_instructions {
         system.push_str("\n\n");
         system.push_str(instructions);
     }
-    let system = match &ai_context {
-        Some(ai_context) => ai_context.with_prompt(&system),
-        None => system,
-    };
+    let system = with_ai_context(ai_context.as_ref(), system);
     let subject_id = match subject {
         Subject::Incident(id) | Subject::Alert(id) => id,
     };
+    let executor = PgClickHouseToolExecutor::new(
+        pool.clone(),
+        services.clickhouse.clone(),
+        ToolCallerContext {
+            project_id,
+            user_id: None,
+            ai_run_id: Some(run_id),
+            allow_mutations: false,
+            shared_report_of: Some(subject_id),
+        },
+    )
+    .with_code_repositories(code_repositories);
     let tools = Arc::new(
-        EngineTools::new(
-            Arc::clone(activity),
-            Arc::new(PgClickHouseToolExecutor::new(
-                pool.clone(),
-                services.clickhouse.clone(),
-                ToolCallerContext {
-                    project_id,
-                    user_id: None,
-                    ai_run_id: Some(run_id),
-                    allow_mutations: false,
-                    shared_report_of: Some(subject_id),
-                },
-            )),
-            mcp,
-        )
-        .with_run_tools(run_tools),
+        EngineTools::new(Arc::clone(activity), Arc::new(executor), mcp).with_run_tools(run_tools),
     );
 
     let mut context = ProjectLlmCallContext::new(project_id, feature);
@@ -256,6 +255,7 @@ async fn prepare_fix_step_request(
     step.redact_tool_outputs = true;
     step.redact_output_secrets = true;
     step.protect_request_parameters = true;
+    step.run_end = RunEnd::WithAnswer;
     step.is_cancelled = Some(Arc::new(RunTaken {
         pool: pool.clone(),
         attempt,
@@ -337,7 +337,7 @@ where
         .collect();
     let (answer, _) = take_impact_numbers(result.content.trim());
     let answer = strip_fabricated_citation_markers(answer.trim(), &minted);
-    let analysis = (!answer.trim().is_empty()).then(|| {
+    let analysis = (!answer.trim().is_empty() || result.stop_note.is_some()).then(|| {
         build_branded_report(
             answer.trim(),
             result.stop_note.as_deref(),
@@ -386,7 +386,8 @@ where
 }
 
 /// Runs `run`, claimed as `attempt`, and hands what it answered to `settle` once this attempt
-/// completed it (`postAnalysis`). A run that answered nothing settles nothing: the sweep over
+/// completed it (`postAnalysis`). One a limit stopped before it could write anything answers
+/// with the note of its limit; any other that answered nothing settles nothing: the sweep over
 /// stranded fixes does, a few minutes later. A settle that fails leaves the run completed, and
 /// its activity says the run failed.
 pub(crate) async fn run_fix<F, Fut>(
@@ -429,11 +430,11 @@ where
     .with_external_mcp(Arc::clone(&prepared.tools) as Arc<dyn ExternalMcpToolExecutor>)
     .run(&prepared.step)
     .await;
-    heartbeat.abort();
+    drop(heartbeat);
 
     let result = match answered {
         Ok(result) if result.cancelled => return FixRunEnd::Ended(ATTEMPT_SUPERSEDED.to_string()),
-        Ok(result) if result.success => result,
+        Ok(result) if result.has_ended() => result,
         Ok(result) => {
             let error = result
                 .error_message

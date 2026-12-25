@@ -1,11 +1,12 @@
 //! Wire scalar unwrapping, bytea codecs, boolean parsing, and typed SQL parameter binding.
 
 use super::*;
+use crate::id_values::{invalid_id_in_data, invalid_id_in_query};
 use crate::props::DbError;
 use crate::stored_boolean::{not_a_boolean, to_stored_boolean};
 use chrono::{DateTime, Utc};
 use ou_schema_ir::PgColumnDescriptor;
-use ou_wire::ObjectType;
+use ou_wire::{whole_number, ObjectType};
 use serde_json::{json, Value};
 
 /// Unwraps typed scalar OneUptime wire envelopes (`ObjectID`, `Name`, `Email`, `DateTime`, `Port`, etc.).
@@ -198,7 +199,7 @@ pub fn bind_column_value(
         }
         _ if val.is_null() => Ok(binder.push(SqlParam::Null)),
         "uuid" => {
-            let uuid = extract_uuid(&val)?;
+            let uuid = extract_uuid(&val).map_err(|_| invalid_id_in_data(col.name, raw))?;
             Ok(binder.push(SqlParam::Uuid(uuid)))
         }
         "boolean" => {
@@ -206,15 +207,7 @@ pub fn bind_column_value(
             Ok(binder.push(SqlParam::Bool(b)))
         }
         "integer" | "int4" | "smallint" | "bigint" => {
-            let n = match &val {
-                Value::Number(num) => num.as_i64(),
-                Value::String(s) => s.trim().parse::<i64>().ok(),
-                _ => None,
-            }
-            .ok_or_else(|| {
-                DbError::BadData(format!("Invalid integer value for column '{}'.", col.name))
-            })?;
-            Ok(binder.push(SqlParam::I64(n)))
+            Ok(binder.push(SqlParam::I64(whole_number_of(col.name, &val)?)))
         }
         "decimal" | "numeric" => {
             let n = match &val {
@@ -261,6 +254,36 @@ pub fn bind_column_value(
     }
 }
 
+/// Binds a value a filter compares `col` with.
+pub(super) fn bind_compared_value(
+    col: &PgColumnDescriptor,
+    raw: &Value,
+    binder: &mut ParamBinder,
+) -> Result<String, DbError> {
+    if col.sql_type == "uuid" && !raw.is_null() && extract_uuid(raw).is_err() {
+        return Err(invalid_id_in_query(col.name, raw));
+    }
+    bind_column_value(col, raw, binder)
+}
+
+/// The whole number a value sent for `column` is.
+fn whole_number_of(column: &str, value: &Value) -> Result<i64, DbError> {
+    let number = match value {
+        Value::Number(number) => whole_number(number),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    number.ok_or_else(|| {
+        let has_no_fraction = value.as_f64().is_some_and(|number| number.fract() == 0.0);
+        let refusal = if has_no_fraction {
+            "is too large a number"
+        } else {
+            "must be a whole number"
+        };
+        DbError::BadData(format!("{column} {refusal}."))
+    })
+}
+
 fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let trimmed = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
@@ -302,7 +325,7 @@ pub(super) fn bind_column_array(
     binder: &mut ParamBinder,
 ) -> Result<String, DbError> {
     if col.sql_type == "uuid" {
-        let uuids = parse_uuid_list(items)?;
+        let uuids = parse_uuid_list(col.name, items)?;
         let p = binder.push(SqlParam::UuidArray(uuids));
         return Ok(format!("{p}::uuid[]"));
     }

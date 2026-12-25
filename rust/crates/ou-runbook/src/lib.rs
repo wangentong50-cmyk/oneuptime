@@ -6,6 +6,7 @@
 mod agent_ai_settings;
 mod agent_posture;
 pub mod ai_output;
+mod cloud_account_agent;
 pub mod code_agent;
 pub mod code_agent_context;
 pub mod code_agent_retry;
@@ -30,6 +31,8 @@ mod mcp_http;
 mod mcp_proxy;
 mod mcp_stdio;
 pub mod pg_store;
+mod runner_choice;
+mod runner_git;
 pub mod runner_runtime;
 pub mod server_api;
 pub mod ssh_step;
@@ -94,17 +97,16 @@ pub use code_task_outcome::{
 pub use engine::{
     can_step_type_require_approval, clamp_claim_timeout_ms, get_approval_after_last_step_id,
     get_runbook_step_wait, has_approval_after_step, is_approval_needed_before_running,
-    is_step_a_stop_for_a_person, move_approvals_before_their_steps, read_runbook_steps,
-    step_requires_approval_before_running, truncate_step_output, AiStepExecutionContext,
-    AuthoredStepType, DefaultWorkerStepExecutor, EngineError, HttpStepExecutionContext,
-    InMemoryRunbookQueue, ManualStepAction, PgRunbookQueueDispatcher, QueuedRunbookJob,
-    ResolvedJobSecrets, Runbook, RunbookAuditEntry, RunbookExecution, RunbookExecutionEngine,
-    RunbookExecutionStatus, RunbookQueueDispatcher, RunbookStep, RunbookStepExecutionState,
-    RunbookStepExecutionStatus, RunbookStepWait, RunbookTriggerType, RunnerConnectionStatus,
-    StartRunbookRequest, SweeperSummary, WorkerStepExecutor, APPROVAL_AFTER_LAST_STEP_DESCRIPTION,
-    APPROVAL_AFTER_LAST_STEP_FALLBACK_ID, APPROVAL_AFTER_LAST_STEP_ID_SUFFIX,
-    APPROVAL_AFTER_LAST_STEP_TITLE, DEFAULT_CLAIM_TIMEOUT_MS, MAX_CLAIM_TIMEOUT_MS,
-    MIN_CLAIM_TIMEOUT_MS, RUNNER_ALIVE_WINDOW_MS,
+    move_approvals_before_their_steps, read_runbook_steps, step_requires_approval_before_running,
+    truncate_step_output, AiStepExecutionContext, AuthoredStepType, DefaultWorkerStepExecutor,
+    EngineError, HttpStepExecutionContext, InMemoryRunbookQueue, ManualStepAction,
+    PgRunbookQueueDispatcher, QueuedRunbookJob, ResolvedJobSecrets, Runbook, RunbookAuditEntry,
+    RunbookExecution, RunbookExecutionEngine, RunbookExecutionStatus, RunbookQueueDispatcher,
+    RunbookStep, RunbookStepExecutionState, RunbookStepExecutionStatus, RunbookStepWait,
+    RunbookTriggerType, RunnerConnectionStatus, StartRunbookRequest, SweeperSummary,
+    WorkerStepExecutor, APPROVAL_AFTER_LAST_STEP_DESCRIPTION, APPROVAL_AFTER_LAST_STEP_FALLBACK_ID,
+    APPROVAL_AFTER_LAST_STEP_ID_SUFFIX, APPROVAL_AFTER_LAST_STEP_TITLE, DEFAULT_CLAIM_TIMEOUT_MS,
+    MAX_CLAIM_TIMEOUT_MS, MIN_CLAIM_TIMEOUT_MS, RUNNER_ALIVE_WINDOW_MS,
 };
 pub use governance::{
     build_runbook_input_env, evaluate_kubectl_argv, generate_webhook_secret_key, glob_match,
@@ -128,6 +130,7 @@ pub use pg_store::{
     sha256_hex, AiAgentTable, PgRunbookServerState, PgRunbookStore, PgRunbookStoreError,
     PresentedIngestKey, StepRunnerResolution,
 };
+pub use runner_git::WorkingCopy;
 pub use runner_runtime::{
     build_metrics_router, compute_next_poll_delay_ms, is_retryable_ingest_status,
     poll_code_fix_work_once, resolve_effective_capabilities, result_submit_backoff,

@@ -159,8 +159,6 @@ impl WorkspaceMessaging for Channels {
 
     async fn refresh_announcement_card(&self, _record: &WorkspaceRecord) {}
 
-    fn refresh_on_call_policy_run_message(&self, _execution_log_id: &str) {}
-
     async fn post_playbook_approval(&self, _approval: &PlaybookApproval) -> usize {
         0
     }
@@ -612,7 +610,10 @@ impl World {
         assert!(registry.runs(spec), "{job} runs on the server");
         let entry = json!({ "jobName": job, "data": data });
         let ctx = WorkerJobContext::new(job, spec.queue, entry, JobDeadline::none());
-        Ok(registry.resolve(spec).execute(spec, &ctx).await?.summary)
+        let ended = registry.resolve(spec).execute(spec, &ctx).await?;
+        // What it tells people goes out behind it.
+        ou_workers::notices_on_their_way::finish().await;
+        Ok(ended.summary)
     }
 
     /// The notifications queued since the last look, each one's data; the queue is emptied.

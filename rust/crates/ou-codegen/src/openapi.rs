@@ -5,10 +5,13 @@
 use bytes::Bytes;
 use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
-use ou_db_pg::{effective_column_permissions, effective_relation_permissions, DatabaseRequestType};
+use ou_db_pg::{
+    effective_column_permissions, effective_relation_permissions, is_read_through_a_relation,
+    is_sorted_by_through_a_relation, DatabaseRequestType,
+};
 use ou_schema_ir::{
-    is_api_excluded_permissions, ChColumnDescriptor, PgColumnDescriptor, PgRelationDescriptor,
-    PgTableDescriptor,
+    api_singular_name, is_api_excluded_permissions, ChColumnDescriptor, PgColumnDescriptor,
+    PgRelationDescriptor, PgTableDescriptor, QueryOperatorFamily,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,10 +39,6 @@ pub const OPENAPI_SPEC_CACHE_MAX_ENTRIES: u64 = 64;
 
 /// Server URL placeholder substituted at request time by `GET /api/openapi/spec`.
 pub const SERVER_URL_PLACEHOLDER: &str = "__ONEUPTIME_SERVER_URL__";
-
-/// All 20 valid API resource categories + `"core"` accepted by `GET /api/openapi/spec?group=`,
-/// re-exported from the single source of truth in `ou-schema-ir`.
-pub use ou_schema_ir::OPENAPI_SPEC_GROUPS as API_RESOURCE_CATEGORIES;
 
 /// OpenAPI target specification version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,110 +80,6 @@ pub enum OpenApiError {
     /// Serialization or compression failure.
     #[error("OpenAPI encoding error: {0}")]
     Encoding(String),
-}
-
-// ============================================================================
-// Query Operator Matrix (Parity with ModelSchema.ts)
-// ============================================================================
-
-/// Query operator groups allowed per column logical type.
-///
-/// Column types are Common's `TableColumnType` values, as ou-schema-ir holds them (`"Object ID"`,
-/// `"Long Text"`, ...), not the enum's keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QueryOperatorFamily {
-    /// `IsNull`, `NotNull` (`Monitor Steps`, `File`, `Buffer`).
-    Presence,
-    /// `Presence` + `EqualTo`, `NotEqual`, `EqualToOrNull`.
-    Common,
-    /// `Common` + `Includes` (`Object ID`, `Email`, `Phone`, `Hashed String`, `Slug`).
-    Id,
-    /// `Id` + `Search` (`Text`, `Long Text`, `Very Long Text`, `Name`, `Description`, `Domain`,
-    /// `Markdown`).
-    Text,
-    /// `Common` + `GreaterThan`, `LessThan`, `GreaterThanOrEqual`, `LessThanOrEqual`, `InBetween`
-    /// (the numbers and `Date`).
-    Range,
-    /// `Text` + `Range` (`JSON`).
-    Json,
-    /// `EqualTo`, `IsNull`, `NotNull`, `Includes` (explicitly NO `NotEqual`!) (`Entity Array`).
-    EntityArray,
-}
-
-impl QueryOperatorFamily {
-    /// Classifies a `TableColumnType` value into its exact query operator family (a column
-    /// without one is text).
-    pub fn for_column_type(column_type: Option<&str>) -> Self {
-        match column_type.unwrap_or("Text") {
-            "Monitor Steps" | "File" | "Buffer" => Self::Presence,
-            "Object ID" | "Email" | "Phone" | "Hashed String" | "Slug" => Self::Id,
-            "Text" | "Long Text" | "Very Long Text" | "Name" | "Description" | "Domain"
-            | "Markdown" => Self::Text,
-            "Number"
-            | "Positive Number"
-            | "Big Positive Number"
-            | "Big Number"
-            | "Small Positive Number"
-            | "Small Number"
-            | "Date" => Self::Range,
-            "JSON" => Self::Json,
-            "Entity Array" => Self::EntityArray,
-            _ => Self::Common,
-        }
-    }
-
-    /// Returns the exact sorted list of supported query operators for this family.
-    pub fn operators(self) -> &'static [&'static str] {
-        match self {
-            Self::Presence => &["IsNull", "NotNull"],
-            Self::Common => &["EqualTo", "EqualToOrNull", "IsNull", "NotEqual", "NotNull"],
-            Self::Id => &[
-                "EqualTo",
-                "EqualToOrNull",
-                "Includes",
-                "IsNull",
-                "NotEqual",
-                "NotNull",
-            ],
-            Self::Text => &[
-                "EqualTo",
-                "EqualToOrNull",
-                "Includes",
-                "IsNull",
-                "NotEqual",
-                "NotNull",
-                "Search",
-            ],
-            Self::Range => &[
-                "EqualTo",
-                "EqualToOrNull",
-                "GreaterThan",
-                "GreaterThanOrEqual",
-                "InBetween",
-                "IsNull",
-                "LessThan",
-                "LessThanOrEqual",
-                "NotEqual",
-                "NotNull",
-            ],
-            Self::Json => &[
-                "EqualTo",
-                "EqualToOrNull",
-                "GreaterThan",
-                "GreaterThanOrEqual",
-                "InBetween",
-                "Includes",
-                "IsNull",
-                "LessThan",
-                "LessThanOrEqual",
-                "NotEqual",
-                "NotNull",
-                "Search",
-            ],
-            // EntityArray explicitly omits `NotEqual`!
-            Self::EntityArray => &["EqualTo", "Includes", "IsNull", "NotNull"],
-        }
-    }
 }
 
 // ============================================================================
@@ -230,167 +125,6 @@ fn gunzip(gzip: &[u8]) -> Result<Vec<u8>, OpenApiError> {
         .read_to_end(&mut raw)
         .map_err(encoding_error)?;
     Ok(raw)
-}
-
-/// Preserved `ModelApiName` singular names for models renamed on screen (`packages/Common/Utils/ModelApiName.ts`),
-/// keyed by exact PostgreSQL `table_name`.
-///
-/// The OpenAPI spec tags every model with its kept API singular name so Terraform resources,
-/// CLI commands, and relations remain stable when screen labels change (`#6817`, `#7474`).
-const API_SINGULAR_NAMES: &[(&str, &str)] = &[
-    ("DockerSwarmCluster", "DockerSwarm Cluster"),
-    (
-        "DockerSwarmClusterLabelRule",
-        "DockerSwarm Cluster Label Rule",
-    ),
-    (
-        "DockerSwarmClusterOwnerRule",
-        "DockerSwarm Cluster Owner Rule",
-    ),
-    (
-        "DockerSwarmClusterOwnerTeam",
-        "DockerSwarm Cluster Team Owner",
-    ),
-    (
-        "DockerSwarmClusterOwnerUser",
-        "DockerSwarm Cluster User Owner",
-    ),
-    (
-        "OnCallDutyPolicyEscalationRuleSchedule",
-        "Schedule's On-Call Duty Escalation Rule",
-    ),
-    (
-        "OnCallDutyPolicyEscalationRuleTeam",
-        "Team On-Call Duty Escalation Rule",
-    ),
-    (
-        "OnCallDutyPolicyEscalationRuleUser",
-        "User's On-Call Duty Escalation Rule",
-    ),
-    ("OnCallDutyPolicyExecutionLog", "On-Call Duty Execution Log"),
-    (
-        "OnCallDutyPolicyExecutionLogTimeline",
-        "On-Call Duty Execution Log Timeline",
-    ),
-    ("OnCallDutyPolicyFeed", "On Call Duty Policy Feed"),
-    ("OnCallDutyPolicyOwnerTeam", "OnCallDutyPolicy Team Owner"),
-    ("OnCallDutyPolicyOwnerUser", "OnCallDutyPolicy User Owner"),
-    ("OnCallDutyPolicySchedule", "On-Call Policy Schedule"),
-    ("OnCallDutyPolicyTimeLog", "On Call Time Log"),
-    ("ScheduledMaintenance", "Scheduled Maintenance Event"),
-    (
-        "ScheduledMaintenanceInternalNote",
-        "Scheduled Event Internal Note",
-    ),
-    (
-        "ScheduledMaintenancePublicNote",
-        "Scheduled Event Public Note",
-    ),
-    ("TelemetryIngestionKey", "Telemetry Ingestion Key"),
-    (
-        "TelemetryIngestionKeyRefusal",
-        "Telemetry Ingestion Key Refusal",
-    ),
-];
-
-/// Built-in enum values for `TableColumnType::CustomFieldType` (`ModelSchema.ts`).
-const CUSTOM_FIELD_TYPE_VALUES: &[&str] = &[
-    "Text",
-    "Number",
-    "Boolean",
-    "Dropdown",
-    "MultiSelectDropdown",
-    "Date",
-    "DateTime",
-    "LongText",
-    "Markdown",
-    "File",
-    "MultipleFiles",
-];
-
-/// Built-in enum values for `TableColumnType::MonitorType` (`ModelSchema.ts`).
-const MONITOR_TYPE_VALUES: &[&str] = &[
-    "Manual",
-    "Website",
-    "API",
-    "Ping",
-    "Kubernetes",
-    "Docker",
-    "Host",
-    "Podman",
-    "Docker Swarm",
-    "Proxmox",
-    "OpenStack",
-    "VMware",
-    "XCP-ng",
-    "Ceph",
-    "Storage Array",
-    "IoT Device",
-    "IP",
-    "Incoming Request",
-    "Incoming Email",
-    "Port",
-    "Server",
-    "SSL Certificate",
-    "SQL Query",
-    "Database",
-    "Synthetic Monitor",
-    "Custom JavaScript Code",
-    "Logs",
-    "Metrics",
-    "Traces",
-    "Exceptions",
-    "Profiles",
-    "Security Events",
-    "AI / LLM",
-    "Network Device",
-    "DNS",
-    "DNSSEC",
-    "NTP",
-    "Domain",
-    "External Status Page",
-    "Probe Status",
-];
-
-/// Built-in enum values for `TableColumnType::WorkflowStatus` (`ModelSchema.ts`).
-const WORKFLOW_STATUS_VALUES: &[&str] = &[
-    "Scheduled",
-    "Running",
-    "Waiting",
-    "Success",
-    "Error",
-    "Timeout",
-    "Workflow Count Exceeded",
-    "Not Scheduled",
-];
-
-/// Returns the kept API singular name for a PostgreSQL table, matching `ModelApiName.getApiSingularName`.
-pub fn api_singular_name(table_name: &'static str, singular_name: &'static str) -> &'static str {
-    if let Some((_, api_name)) = API_SINGULAR_NAMES.iter().find(|(t, _)| *t == table_name) {
-        return api_name;
-    }
-    if !singular_name.is_empty() {
-        singular_name
-    } else {
-        table_name
-    }
-}
-
-fn is_written_only_by_oneuptime(col: &PgColumnDescriptor) -> bool {
-    col.computed || col.server_owned == Some("always")
-}
-
-fn effective_allowed_values(col: &PgColumnDescriptor) -> &'static [&'static str] {
-    let declared = col.allowed_values();
-    if !declared.is_empty() {
-        return declared;
-    }
-    match col.column_type {
-        Some("Custom Field Type") => CUSTOM_FIELD_TYPE_VALUES,
-        Some("Monitor Type") => MONITOR_TYPE_VALUES,
-        Some("Workflow Status") => WORKFLOW_STATUS_VALUES,
-        _ => &[],
-    }
 }
 
 /// Normalizes a model's CRUD path so it starts with `/` without prepending `/api`
@@ -473,25 +207,6 @@ impl GeneratedOpenApiSpec {
     }
 }
 
-fn is_encrypted_secret_text_type(column_type: Option<&str>) -> bool {
-    matches!(column_type, Some("Text" | "Long Text" | "Very Long Text"))
-}
-
-/// Parity with `ModelSchema.isSecretColumn`: hashed/password columns, encrypted text columns,
-/// or columns explicitly flagged `secret`.
-fn is_secret_column(col: &PgColumnDescriptor) -> bool {
-    col.secret
-        || col.hashed
-        || matches!(col.column_type, Some("Hashed String" | "Password"))
-        || (col.encrypted && is_encrypted_secret_text_type(col.column_type))
-}
-
-fn is_password_format_column(col: &PgColumnDescriptor) -> bool {
-    !col.shown_once
-        && (matches!(col.column_type, Some("Hashed String" | "Password"))
-            || (col.encrypted && is_encrypted_secret_text_type(col.column_type)))
-}
-
 /// Whether somebody may read `col` of `table`.
 fn is_readable_column(table: &PgTableDescriptor, col: &PgColumnDescriptor) -> bool {
     !effective_column_permissions(table, col, DatabaseRequestType::Read).is_empty()
@@ -513,9 +228,7 @@ fn is_relation_open_to(
 }
 
 fn relation_tag_for_table(target_table: &'static str) -> &'static str {
-    ou_schema_ir::find_pg_table(target_table).map_or(target_table, |t| {
-        api_singular_name(t.table_name, t.singular_name)
-    })
+    ou_schema_ir::find_pg_table(target_table).map_or(target_table, api_singular_name)
 }
 
 fn schema_type(
@@ -674,42 +387,6 @@ pub fn count_by_group_columns(table: &PgTableDescriptor) -> Vec<&'static str> {
         .collect()
 }
 
-/// Whether a sort may name `col`: it holds one plain value that orders as people read it.
-fn is_sortable_pg_column(col: &PgColumnDescriptor) -> bool {
-    !is_secret_column(col)
-        && matches!(
-            col.column_type,
-            Some(
-                "Very Long Text"
-                    | "Slug"
-                    | "Text"
-                    | "Long Text"
-                    | "Name"
-                    | "Domain"
-                    | "Number"
-                    | "Small Number"
-                    | "Small Positive Number"
-                    | "Positive Number"
-                    | "Big Number"
-                    | "Big Positive Number"
-                    | "Date"
-                    | "Boolean"
-                    | "Description"
-                    | "Object ID"
-            )
-        )
-}
-
-/// Whether a read through a relation may name `col` of the related record.
-fn is_read_on_relation_query(table: &PgTableDescriptor, col: &PgColumnDescriptor) -> bool {
-    let is_id_or_time = matches!(
-        col.name,
-        "_id" | "createdAt" | "updatedAt" | "deletedAt" | "version"
-    );
-    !col.hide_column_in_documentation
-        && (col.can_read_on_relation_query || (is_id_or_time && is_readable_column(table, col)))
-}
-
 fn pg_query_filter_ref(col: &PgColumnDescriptor) -> &'static str {
     match col.column_type {
         Some("Boolean") => "#/components/schemas/QueryFilterBoolean",
@@ -839,7 +516,7 @@ fn ensure_relation_select_schema(
     let target = ou_schema_ir::find_pg_table(target_table)?;
     let mut props = serde_json::Map::new();
     for col in target.columns() {
-        if is_read_on_relation_query(target, col) {
+        if is_read_through_a_relation(target, col) {
             props.insert(
                 col.name.to_string(),
                 serde_json::json!({ "type": "boolean" }),
@@ -872,12 +549,7 @@ fn ensure_relation_sort_schema(
     let target = ou_schema_ir::find_pg_table(target_table)?;
     let mut props = serde_json::Map::new();
     for col in target.columns() {
-        if is_read_on_relation_query(target, col)
-            && is_sortable_pg_column(col)
-            && !col.hashed
-            && !col.encrypted
-            && col.relation_readers != Some("column-readers")
-        {
+        if is_sorted_by_through_a_relation(target, col) {
             props.insert(
                 col.name.to_string(),
                 serde_json::json!({ "$ref": "#/components/schemas/SortOrder" }),

@@ -3,11 +3,13 @@
 //! - Prototype-pollution & unsafe-key sanitization (`JSONFunctions.ts`)
 //! - HTTP error response envelopes, `ExceptionCode` status mappings, and 5xx references
 //! - Pagination envelopes (`ListData`) and wire header sanitizers
+//! - Whole numbers, however a body writes them ([`numbers`])
 //! - Stored JSON: made so that PostgreSQL takes it, and read back however deep it nests
 //!   ([`stored_json`])
 
 pub mod codec;
 pub mod error;
+pub mod numbers;
 pub mod object_type;
 pub mod pagination;
 pub mod sanitize;
@@ -17,13 +19,15 @@ pub use codec::{deserialize_value, parse_wire_json, serialize_value, WireError, 
 pub use error::{
     build_error_response, is_empty_error_phrase, is_valid_http_status, to_error_reference,
     with_server_error_reference, ErrorField, ExceptionCode, WireErrorResponse,
+    UNEXPLAINED_SERVER_ERROR,
 };
+pub use numbers::{read_whole_numbers, whole_number, whole_numbers_in_json};
 pub use object_type::ObjectType;
 pub use pagination::{
-    format_fields_left_out, is_valid_request_id, sanitize_write_warning, ListData, PaginationError,
-    PaginationQuery, DEFAULT_LIMIT, HEADER_API_KEY, HEADER_FIELDS_LEFT_OUT, HEADER_MULTI_TENANT,
-    HEADER_REQUEST_ID, HEADER_TENANT_ID, HEADER_WRITE_WARNING, LIMIT_INFINITY, LIMIT_MAX,
-    LIMIT_PER_PROJECT,
+    fields_left_out_note, format_fields_left_out, is_valid_request_id, sanitize_write_warning,
+    ListData, PaginationError, PaginationQuery, DEFAULT_LIMIT, HEADER_API_KEY,
+    HEADER_FIELDS_LEFT_OUT, HEADER_MULTI_TENANT, HEADER_REQUEST_ID, HEADER_TENANT_ID,
+    HEADER_WRITE_WARNING, LIMIT_INFINITY, LIMIT_MAX, LIMIT_PER_PROJECT,
 };
 pub use sanitize::{
     copy_safe_json_value, flatten_object, is_unsafe_path_segment, nest_json, UNSAFE_PATH_SEGMENTS,
@@ -301,16 +305,18 @@ mod tests {
         assert!(!no_ref_map.contains_key("reference"));
 
         // Unexplained error with and without reference
+        let kind = Map::from_iter([("failureKind".to_string(), json!("Transient"))]);
         let unexp_ref = build_error_response(
             ExceptionCode::ServerException,
             "Server Error",
             ErrorField::Error,
-            None,
+            Some(&kind),
             Some("ABCDEF12-9999"),
             None,
         );
         assert_eq!(unexp_ref.status, 500);
         assert_eq!(unexp_ref.body["reference"], json!("abcdef12"));
+        assert_eq!(unexp_ref.body["failureKind"], json!("Transient"));
         assert!(unexp_ref.body["error"]
             .as_str()
             .is_some_and(|s| s.contains("abcdef12")));
@@ -363,6 +369,15 @@ mod tests {
         // Only blank names: no header at all. (Same array type as above, so one
         // instantiation of the generic function covers both outcomes.)
         assert_eq!(format_fields_left_out(["  ", "", "\t", " "]), None);
+        assert_eq!(fields_left_out_note(" , "), None);
+        assert_eq!(
+            fields_left_out_note("slug").as_deref(),
+            Some("OneUptime left out slug: only OneUptime writes it, so the new record has OneUptime's value.")
+        );
+        assert_eq!(
+            fields_left_out_note("slug, lastRollupAt,slug, order").as_deref(),
+            Some("OneUptime left out slug, lastRollupAt and order: only OneUptime writes them, so the new record has OneUptime's values.")
+        );
 
         assert_eq!(
             sanitize_write_warning("  warn\t\ninvalid\x07chars  "),

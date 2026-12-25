@@ -11,7 +11,9 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
+flate2.workspace = true
 hex.workspace = true
 ou-admin = { version = "18.8.0", path = "../ou-admin" }
 ou-ai = { version = "18.8.0", path = "../ou-ai" }
@@ -25,7 +27,7 @@ ou-code-host.workspace = true
 ou-codegen.workspace = true
 ou-config.workspace = true
 ou-crypto.workspace = true
-ou-db-ch.workspace = true
+ou-db-ch = { workspace = true, features = ["openssl"] }
 ou-db-pg.workspace = true
 ou-domain-core = { version = "18.8.0", path = "../ou-domain-core" }
 ou-domain-incidents = { version = "18.8.0", path = "../ou-domain-incidents" }
@@ -33,10 +35,9 @@ ou-domain-platform = { version = "18.8.0", path = "../ou-domain-platform" }
 ou-domain-security = { version = "18.8.0", path = "../ou-domain-security" }
 ou-frontend-host = { version = "18.8.0", path = "../ou-frontend-host" }
 # The roots PostgreSQL's TLS trusts without DATABASE_SSL_CA: this process's.
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 ou-ingest = { version = "18.8.0", path = "../ou-ingest" }
 ou-jobs.workspace = true
-ou-markdown.workspace = true
 ou-mcp.workspace = true
 ou-model-hooks = { version = "18.8.0", path = "../ou-model-hooks" }
 ou-monitor.workspace = true
@@ -56,6 +57,7 @@ parking_lot.workspace = true
 percent-encoding.workspace = true
 # OneUptime's own metrics are sent over OTLP (`own_telemetry`).
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
@@ -74,15 +76,19 @@ ou-agent.workspace = true
 ou-base-api = { workspace = true, features = ["testkit"] }
 ou-db-ch = { workspace = true, features = ["testing"] }
 ou-db-pg = { workspace = true, features = ["testing"] }
+ou-delivery-ledger.workspace = true
 ou-frontend-host = { version = "18.8.0", path = "../ou-frontend-host", features = ["testing"] }
 ou-http-kit = { workspace = true, features = ["testing"] }
 ou-mcp = { workspace = true, features = ["testkit"] }
 ou-notifications = { version = "18.8.0", path = "../ou-notifications", features = ["testkit"] }
+# The probe's own client and reports, for what it sends to the server.
+ou-probe.workspace = true
 ou-testkit.workspace = true
 # The approval inbox tests build a workflow engine with in-memory parts.
 ou-workflow = { version = "18.8.0", path = "../ou-workflow", features = ["testing"] }
 reqwest.workspace = true
-serde.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
 url.workspace = true

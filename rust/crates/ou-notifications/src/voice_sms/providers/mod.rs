@@ -23,12 +23,12 @@ pub(crate) use asker::Asker;
 use asker::{Answer, Purpose, Question, Server};
 
 use super::alternative_providers::provider_message_id;
-use super::provider_tries::REQUEST_TIMEOUT;
 use super::provider_words::{provider_name, refusal, Refused};
 use super::{
     AlternativeCallGather, AlternativeProviderConfig, AlternativeTelephonyDispatcher,
     ProviderDispatchResult, TelephonyError, TelephonyProviderKind,
 };
+use crate::tries::REQUEST_TIMEOUT;
 
 /// The language of a call that says none.
 const DEFAULT_LANGUAGE: &str = "en-US";
@@ -136,6 +136,18 @@ impl AlternativeProviderConfig {
             .cloned()
     }
 
+    /// Whether calls through it are read out by a voice of `language`, one of OneUptime's. The
+    /// providers that are asked for no voice of their own know their languages by other names.
+    pub(super) fn has_voice_for(&self, language: &str) -> bool {
+        match self.kind {
+            // OneUptime's own gateway, which chooses the voice by the language.
+            TelephonyProviderKind::SipVoiceGateway => true,
+            TelephonyProviderKind::AwsEndUserMessaging => aws::has_voice_for(self, language),
+            TelephonyProviderKind::AzureAcs => azure::has_voice_for(self, language),
+            _ => false,
+        }
+    }
+
     /// The number `to` gets an SMS or a call from, as the message's log names it (Node's
     /// `fromNumber` of a provider's result). Nothing for a name, or for a pool of numbers the
     /// provider picks one of.
@@ -201,6 +213,12 @@ impl<'a> Message<'a> {
     /// Where the provider says what became of it.
     fn callback_url(&self) -> Option<&str> {
         filled(self.config.status_callback_url.as_deref())
+    }
+
+    /// Where the provider says whether voicemail answered the call, when it is asked to find out.
+    fn voicemail_callback_url(&self) -> Option<&str> {
+        let is_asked = self.config.detects_voicemail;
+        self.callback_url().filter(|_| is_asked)
     }
 
     fn language(&self) -> &str {
@@ -308,8 +326,8 @@ pub(super) async fn send(
         Kind::AzureAcs if !is_call => azure::not_sent(&answered, config),
         _ => None,
     };
-    if let Some(sentence) = why_not {
-        return Err(not_sent(config, answer.status, sentence));
+    if let Some((status, sentence)) = why_not {
+        return Err(not_sent(config, status.unwrap_or(answer.status), sentence));
     }
     let id = match config.kind {
         Kind::AmazonSns => aws::message_id(&answer.text),
@@ -348,7 +366,17 @@ fn refused(config: &AlternativeProviderConfig, is_call: bool, answer: &Answer) -
         secrets: config.secrets(),
     };
     let words = refusal(&refused, answer.status, &answer.text);
-    not_sent(config, answer.status, words)
+    // AWS says that it is busy with an error of its own, and "400 Bad Request".
+    let is_aws = matches!(
+        config.kind,
+        TelephonyProviderKind::AmazonSns | TelephonyProviderKind::AwsEndUserMessaging
+    );
+    let status = if is_aws && answer.text.contains("Throttl") {
+        StatusCode::TOO_MANY_REQUESTS
+    } else {
+        answer.status
+    };
+    not_sent(config, status, words)
 }
 
 /// The provider answered that it did not send the message, for the reason `sentence` gives.
@@ -374,5 +402,6 @@ fn taken(
         provider: config.kind,
         external_id: id.or_else(|| config.call_id.clone()),
         status_code: status.as_u16(),
+        call_end: None,
     }
 }

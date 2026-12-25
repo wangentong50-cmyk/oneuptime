@@ -16,12 +16,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ou_auth::account_links::hash_link_token;
 use ou_auth::crypto_tokens::PasswordHash;
+use ou_auth::joined_and_left::MEMBER_JOINED_JOB;
 use ou_auth::pg_store::PgIdentityStore;
 use ou_auth::router::{
-    EmailVerificationTokenRecord, IdentityStore, PrivateResourceConfig, PrivateResourceKind,
-    PrivateUserRecord, SessionRenewal, UserRecord,
+    EmailVerificationTokenRecord, IdentityStore, OidcProviderConfig, PrivateResourceConfig,
+    PrivateResourceKind, PrivateSsoBinding, PrivateSsoMethod, PrivateUserRecord,
+    SamlProviderConfig, SessionRenewal, UserRecord,
 };
-use ou_auth::{AuthConfig, HttpProtocol};
+use ou_auth::{AuthConfig, AuthError, HttpProtocol};
 use ou_db_pg::{AccessChange, AccessChangeAnnouncer};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
@@ -90,6 +92,115 @@ fn tokens_are_hashed_as_node_hashes_them() -> TestResult {
     Ok(())
 }
 
+/// A new password is kept only with the sessions of the old one ended, and the link that sets
+/// it is spent only then, once.
+#[tokio::test]
+async fn a_new_password_is_kept_only_with_the_sessions_ended() -> TestResult {
+    let Some((_database, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    node_writes_ada(&pool).await?;
+    let store = store(&pool);
+    store.create_session(ADA, true, None, None).await?;
+    store
+        .save_email_verification_token(EmailVerificationTokenRecord {
+            token: VERIFICATION_TOKEN.to_string(),
+            user_id: ADA.to_string(),
+            email: "ada@example.com".to_string(),
+            expires_at: Utc::now() + Duration::days(7),
+            created_at: Utc::now(),
+        })
+        .await?;
+    let ada = store.find_user_by_id(ADA).await?.ok_or("no account")?;
+    let with_password = |password_hash: &str| UserRecord {
+        password_hash: password_hash.to_string(),
+        ..ada.clone()
+    };
+    let kept = || async {
+        let account = store.find_user_by_id(ADA).await?.ok_or("no account")?;
+        let link = store
+            .find_email_verification_token(VERIFICATION_TOKEN)
+            .await?;
+        let sessions = store.list_user_sessions(ADA).await?.len();
+        Ok::<_, Box<dyn std::error::Error>>((account.password_hash, link.is_some(), sessions))
+    };
+    let link = Some(VERIFICATION_TOKEN);
+    let second = with_password("the-second");
+    let third = with_password("the-third");
+
+    let no_session_can_end = r#"
+        CREATE FUNCTION no_session_ends() RETURNS trigger LANGUAGE plpgsql
+            AS $$ BEGIN RAISE EXCEPTION 'No session can end.'; END $$;
+        CREATE TRIGGER no_session_ends BEFORE UPDATE ON "UserSession"
+            FOR EACH ROW EXECUTE FUNCTION no_session_ends();"#;
+    sqlx::raw_sql(no_session_can_end).execute(&pool).await?;
+    let failed = store.set_password_and_end_sessions(&ada, &second, link);
+    assert!(matches!(
+        failed.await,
+        Err(AuthError::ServiceUnavailable(_))
+    ));
+    assert_eq!(kept().await?, (ada.password_hash.clone(), true, 1));
+
+    sqlx::raw_sql(r#"DROP TRIGGER no_session_ends ON "UserSession""#)
+        .execute(&pool)
+        .await?;
+    let done = store.set_password_and_end_sessions(&ada, &second, link);
+    assert!(done.await?);
+    assert_eq!(kept().await?, ("the-second".to_string(), false, 0));
+    let again = store.set_password_and_end_sessions(&second, &third, link);
+    assert!(!again.await?);
+    assert_eq!(kept().await?, ("the-second".to_string(), false, 0));
+    Ok(())
+}
+
+/// Email that is set up but for a secret nobody can decrypt is not email that was never set up:
+/// whether an address can be proved by it is not known. What a provider that is not used any
+/// more left behind does not matter.
+#[tokio::test]
+async fn a_secret_nobody_can_decrypt_is_not_a_server_without_email() -> TestResult {
+    let Some((_database, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let store = store(&pool);
+    assert!(!store.can_send_email_publicly().await?);
+    let set_up = |provider: &'static str, key: String| {
+        sqlx::query(
+            r#"INSERT INTO "GlobalConfig" ("_id", "emailServerType", "sendgridApiKey",
+               "sendgridFromEmail", "sendgridFromName", "smtpHost", "smtpPort", "smtpFromEmail",
+               "smtpFromName", "version", "createdAt", "updatedAt")
+               VALUES ($1, $2, $3, 'noreply@example.com', 'OneUptime', 'smtp.example.com', 587,
+               'noreply@example.com', 'OneUptime', 1, now(), now())
+               ON CONFLICT ("_id") DO UPDATE SET "emailServerType" = EXCLUDED."emailServerType",
+               "sendgridApiKey" = EXCLUDED."sendgridApiKey",
+               "sendgridFromEmail" = EXCLUDED."sendgridFromEmail",
+               "sendgridFromName" = EXCLUDED."sendgridFromName",
+               "smtpHost" = EXCLUDED."smtpHost", "smtpPort" = EXCLUDED."smtpPort",
+               "smtpFromEmail" = EXCLUDED."smtpFromEmail",
+               "smtpFromName" = EXCLUDED."smtpFromName""#,
+        )
+        .bind(Uuid::nil())
+        .bind(provider)
+        .bind(key)
+        .execute(&pool)
+    };
+    let encrypted = |secret| ou_crypto::encrypt_with_salt("a-key", secret, b"12345678");
+    set_up("Sendgrid", encrypted(SECRET)).await?;
+    assert!(store.can_send_email_publicly().await?);
+
+    set_up("Sendgrid", encrypted("another-secret")).await?;
+    let answer = store.can_send_email_publicly().await;
+    assert!(
+        matches!(answer, Err(AuthError::ServiceUnavailable(_))),
+        "{answer:?}"
+    );
+    // No email can be sent, which a page that would send one still says.
+    assert!(store.is_email_known_not_set_up().await?);
+
+    set_up("Custom SMTP", encrypted("another-secret")).await?;
+    assert!(store.can_send_email_publicly().await?);
+    Ok(())
+}
+
 /// Once a new address is confirmed, nothing of its waiting is left on the account, and no link
 /// that was sent to the old address.
 #[tokio::test]
@@ -118,6 +229,50 @@ async fn a_confirmed_address_waits_no_more() -> TestResult {
     .await?;
     assert_eq!(left.try_get::<String, _>(0)?, "ada@new.example.com");
     assert_eq!(left.try_get::<i32, _>(1)?, 4);
+    Ok(())
+}
+
+/// A name longer than an account takes, such as one an identity provider
+/// gives, is refused with what to change, and not as a server that is down.
+#[tokio::test]
+async fn a_name_too_long_for_an_account_is_refused_as_such() -> TestResult {
+    let (_database, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let store = store(&pool);
+    node_writes_ada(&pool).await?;
+    let ada = store
+        .find_user_by_id(ADA)
+        .await?
+        .ok_or("Ada's account is not found")?;
+    let named = |name: String| UserRecord {
+        name,
+        ..ada.clone()
+    };
+    let new = |name: String| UserRecord {
+        id: Uuid::new_v4().to_string(),
+        email: "grace@example.com".to_string(),
+        ..named(name)
+    };
+    let too_long = "é".repeat(51);
+    let refusal = Some("name length cannot be more than 50 characters".to_string());
+    let said = |refused: Option<AuthError>| refused.map(|refused| refused.to_string());
+    let made = store.create_user_with_attribution(new(too_long.clone()), None);
+    assert_eq!(said(made.await.err()), refusal);
+    assert_eq!(
+        said(store.upsert_user(new(too_long.clone())).await.err()),
+        refusal
+    );
+    let changed = named(too_long);
+    assert_eq!(said(store.update_user(&ada, &changed).await.err()), refusal);
+
+    let fits = "é".repeat(50);
+    store.update_user(&ada, &named(fits.clone())).await?;
+    let made = store
+        .create_user_with_attribution(new(fits.clone()), None)
+        .await?;
+    for id in [ADA, &made.id] {
+        let name = store.find_user_by_id(id).await?.map(|user| user.name);
+        assert_eq!(name.as_ref(), Some(&fits));
+    }
     Ok(())
 }
 
@@ -272,6 +427,7 @@ async fn rows_rust_writes_are_read_by_node() -> TestResult {
             name: "Ada Lovelace".to_string(),
             timezone: Some("Europe/London".to_string()),
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: PasswordHash::hash(PASSWORD, SALT, SECRET)?,
             password_salt: Some(SALT.to_string()),
@@ -370,7 +526,12 @@ async fn rows_rust_writes_are_read_by_node() -> TestResult {
 
     // A reset password ends every session, kept with its reason.
     let other = store.create_session(ADA, true, None, None).await?;
-    assert_eq!(store.revoke_all_sessions(ADA).await?, 1);
+    let ada = store.find_user_by_id(ADA).await?.ok_or("no account")?;
+    assert!(
+        store
+            .set_password_and_end_sessions(&ada, &ada, None)
+            .await?
+    );
     let reason: String =
         sqlx::query_scalar(r#"SELECT "revokedReason" FROM "UserSession" WHERE "_id" = $1"#)
             .bind(Uuid::parse_str(&other.id)?)
@@ -474,9 +635,11 @@ async fn the_sessions_a_write_ends_are_announced_as_node_announces_them() -> Tes
     assert_eq!(store.revoke_other_sessions(ADA, newest).await?, 3);
     assert_eq!(announced.take(), [ended(&[fourth, second, third])]);
 
-    assert_eq!(store.revoke_all_sessions(ADA).await?, 1);
+    let ada = store.find_user_by_id(ADA).await?.ok_or("no account")?;
+    let reset = || store.set_password_and_end_sessions(&ada, &ada, None);
+    assert!(reset().await?);
     assert_eq!(announced.take(), [ended(&[newest])]);
-    assert_eq!(store.revoke_all_sessions(ADA).await?, 0);
+    assert!(reset().await?);
     assert_eq!(announced.take(), Vec::<AccessChange>::new());
 
     store
@@ -602,6 +765,60 @@ async fn private_password_row(
     ))
 }
 
+/// The three kinds of resources that have private users, and where those are.
+const PRIVATE_USERS: [(PrivateResourceKind, &str); 3] = [
+    (PrivateResourceKind::StatusPage, "StatusPagePrivateUser"),
+    (PrivateResourceKind::Dashboard, "DashboardPrivateUser"),
+    (PrivateResourceKind::Form, "FormPrivateUser"),
+];
+
+/// A private resource of `kind`, and its id.
+async fn private_resource(
+    store: &PgIdentityStore,
+    kind: PrivateResourceKind,
+) -> Result<String, AuthError> {
+    let resource = Uuid::new_v4().to_string();
+    store
+        .seed_private_resource(&PrivateResourceConfig {
+            kind,
+            resource_id: resource.clone(),
+            project_id: resource.clone(),
+            require_sign_in: true,
+            allow_password_sign_in: true,
+            public_url: String::new(),
+            name: "Private Page".to_string(),
+            allow_magic_link_sign_in: false,
+        })
+        .await?;
+    Ok(resource)
+}
+
+/// Somebody who may sign in to `resource`, with the password of [`NODE_BARE_HASH`].
+async fn private_user(
+    store: &PgIdentityStore,
+    kind: PrivateResourceKind,
+    resource: &str,
+    email: &str,
+) -> Result<Uuid, AuthError> {
+    let visitor = Uuid::new_v4();
+    store
+        .upsert_private_user(PrivateUserRecord {
+            id: visitor.to_string(),
+            kind,
+            resource_id: resource.to_string(),
+            project_id: resource.to_string(),
+            email: email.to_string(),
+            password_hash: NODE_BARE_HASH.to_string(),
+            password_salt: None,
+            reset_password_token: None,
+            reset_password_expires_at: None,
+            magic_link_token: None,
+            magic_link_expires_at: None,
+        })
+        .await?;
+    Ok(visitor)
+}
+
 /// A private user's password is stored again as Node's
 /// `verifyHashedColumnValue` stores the password of a status page's, a
 /// dashboard's or a form's private user (each `hashSaltColumn:
@@ -614,41 +831,9 @@ async fn a_private_users_password_is_stored_again_as_node_stores_it() -> TestRes
     };
     let store = store(&pool);
     let written_at = DateTime::parse_from_rfc3339("2026-01-02T03:04:05.678Z")?.with_timezone(&Utc);
-    let tables = [
-        (PrivateResourceKind::StatusPage, "StatusPagePrivateUser"),
-        (PrivateResourceKind::Dashboard, "DashboardPrivateUser"),
-        (PrivateResourceKind::Form, "FormPrivateUser"),
-    ];
-    for (kind, table) in tables {
-        let resource = Uuid::new_v4().to_string();
-        store
-            .seed_private_resource(&PrivateResourceConfig {
-                kind,
-                resource_id: resource.clone(),
-                project_id: resource.clone(),
-                require_sign_in: true,
-                allow_password_sign_in: true,
-                public_url: String::new(),
-                name: "Private Page".to_string(),
-                allow_magic_link_sign_in: false,
-            })
-            .await?;
-        let visitor = Uuid::new_v4();
-        store
-            .upsert_private_user(PrivateUserRecord {
-                id: visitor.to_string(),
-                kind,
-                resource_id: resource.clone(),
-                project_id: resource,
-                email: "ada@example.com".to_string(),
-                password_hash: NODE_BARE_HASH.to_string(),
-                password_salt: None,
-                reset_password_token: None,
-                reset_password_expires_at: None,
-                magic_link_token: None,
-                magic_link_expires_at: None,
-            })
-            .await?;
+    for (kind, table) in PRIVATE_USERS {
+        let resource = private_resource(&store, kind).await?;
+        let visitor = private_user(&store, kind, &resource, "ada@example.com").await?;
         let sql =
             format!(r#"UPDATE "{table}" SET "version" = 3, "updatedAt" = $2 WHERE "_id" = $1"#);
         sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
@@ -788,5 +973,118 @@ async fn whoever_waits_for_a_member_hears_of_those_single_sign_on_brings() -> Te
         .fetch_one(&pool)
         .await?;
     assert_eq!(told.created("TeamMember"), [joined.to_string()]);
+    // On-call policies page them from now on: they joined the project, then another team.
+    let told_of_policies: Vec<Option<String>> = sqlx::query_scalar(
+        r#"SELECT "payload"->'data'->>'membershipId' FROM "ou_jobs"
+           WHERE "payload"->>'jobName' = $1 AND "payload"->'data'->>'userId' = $2 ORDER BY "id""#,
+    )
+    .bind(MEMBER_JOINED_JOB)
+    .bind(ADA)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(told_of_policies, [None, Some(joined.to_string())]);
+    Ok(())
+}
+
+/// A provider that signs people in to `resource` by `method`.
+async fn provider_of(
+    store: &PgIdentityStore,
+    method: PrivateSsoMethod,
+    resource: &str,
+) -> Result<PrivateSsoBinding, AuthError> {
+    let id = Uuid::new_v4().to_string();
+    let owner_id = Some(resource.to_string());
+    match method {
+        PrivateSsoMethod::Saml => {
+            let provider = SamlProviderConfig {
+                id: id.clone(),
+                owner_id,
+                name: "Example SAML".to_string(),
+                description: "Signs people in".to_string(),
+                is_enabled: true,
+                sign_on_url: "https://idp.example.com/sso".to_string(),
+                sign_out_url: None,
+                sign_out_of_identity_provider: false,
+                issuer_url: "https://idp.example.com".to_string(),
+                public_certificate_pem: "certificate".to_string(),
+                default_team_ids: Vec::new(),
+                disable_sign_up_with_sso: false,
+                global_attachments: Vec::new(),
+            };
+            store.seed_saml_provider(&provider).await?;
+        }
+        PrivateSsoMethod::Oidc => {
+            let provider = OidcProviderConfig {
+                id: id.clone(),
+                owner_id,
+                name: "Example OIDC".to_string(),
+                description: "Signs people in".to_string(),
+                is_enabled: true,
+                discovery_url: "https://idp.example.com/.well-known/openid-configuration"
+                    .to_string(),
+                issuer_url: "https://idp.example.com".to_string(),
+                authorization_endpoint: "https://idp.example.com/authorize".to_string(),
+                client_id: "client".to_string(),
+                client_secret: "secret".to_string(),
+                scopes: "openid email".to_string(),
+                email_claim: "email".to_string(),
+                default_team_ids: Vec::new(),
+                disable_sign_up_with_sso: false,
+                global_attachments: Vec::new(),
+                sign_out_of_identity_provider: false,
+            };
+            store.seed_oidc_provider(&provider).await?;
+        }
+    }
+    Ok(PrivateSsoBinding {
+        method,
+        provider_id: id,
+    })
+}
+
+/// A private user's sign-in says when they were last there, whatever signed them in and whatever
+/// they signed in to: somebody without a password is "Signed up" by that date alone. The sign-in
+/// goes on when it cannot be written.
+#[tokio::test]
+async fn a_private_users_sign_in_says_when_they_were_last_there() -> TestResult {
+    let Some((_database, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let store = store(&pool);
+    for (kind, table) in PRIVATE_USERS {
+        let resource = private_resource(&store, kind).await?;
+        let visitor = private_user(&store, kind, &resource, "ada@example.com").await?;
+        // Somebody else who may sign in there, and never did.
+        private_user(&store, kind, &resource, "grace@example.com").await?;
+        let ways = [
+            // A password, or the link of an email.
+            None,
+            Some(provider_of(&store, PrivateSsoMethod::Saml, &resource).await?),
+            Some(provider_of(&store, PrivateSsoMethod::Oidc, &resource).await?),
+        ];
+        for way in ways {
+            let named = format!("{table}, {way:?}");
+            store
+                .create_private_session_with_sso(kind, &resource, &visitor.to_string(), way)
+                .await?;
+            let sql = format!(
+                r#"WITH "were" AS (SELECT "_id" FROM "{table}"
+                                   WHERE "lastActive" > now() - interval '1 minute')
+                   UPDATE "{table}" u SET "lastActive" = NULL FROM "were"
+                   WHERE u."_id" = "were"."_id" RETURNING u."_id""#
+            );
+            let were: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&pool)
+                .await?;
+            assert_eq!(were, [visitor], "{named}");
+        }
+        let refuse = format!(r#"ALTER TABLE "{table}" ADD CHECK ("lastActive" IS NULL)"#);
+        sqlx::query(sqlx::AssertSqlSafe(refuse))
+            .execute(&pool)
+            .await?;
+        store
+            .create_private_session(kind, &resource, &visitor.to_string())
+            .await?;
+    }
     Ok(())
 }

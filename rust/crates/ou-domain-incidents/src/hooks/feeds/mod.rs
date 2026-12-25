@@ -15,23 +15,25 @@
 //! - Releasing monitors paused by a deleted `ScheduledMaintenance` event (and recording
 //!   `ScheduledMaintenanceFeed` items via `register_additional`).
 
-use super::records::{add_owners, run_feed};
+use super::records::{add_owners, run_feed, topic_follows_edit};
 use super::state_on_update::SCHEDULED_MAINTENANCE_STATE;
 use super::{
-    columns, find_rows, id_of, invalidate_maintenance_suppression_projects, is_set, lifecycle,
-    moved_together, object, project_of, queue_follow_up_with_record, refuse,
-    request_network_site_rollups, IncidentsHookDeps, MeasuredRecordKind,
-    MeasurementAndAnalyticsSink,
+    columns, id_of, invalidate_maintenance_suppression_projects, is_set, lifecycle, moment_of,
+    moved_together, project_of, queue_follow_up_with_record, refuse, request_network_site_rollups,
+    IncidentsHookDeps, MeasuredRecordKind, MeasurementAndAnalyticsSink,
 };
+use crate::escalation::TriggeredRecordKind;
 use crate::grouping::{EpisodeTemplateVariables, EPISODE_MEMBERS_ADDED_TOGETHER};
 use crate::monitor_pause::{give_monitors_back, LetGo};
 use crate::policy_runs::run_starter::RunStarterRelay;
-use crate::record_on_call::alert_owners_changed;
-use crate::rules::{
-    apply_label_rules, apply_owner_rules, apply_runbook_rules, refresh_reminder_schedule,
-    ReminderRecordKind, RuleRecordKind,
+use crate::record_on_call::{
+    is_being_created, is_noted_in_create, queue_pages_of_new_texts, Changed, RecordChange,
 };
-use crate::state::EpisodeKind;
+use crate::rules::{
+    apply_label_rules, apply_owner_rules, apply_runbook_rules, follow_moved_start,
+    refresh_reminder_schedule, ReminderRecordKind, RuleRecordKind,
+};
+use crate::state::{DomainError, EpisodeKind};
 use async_trait::async_trait;
 use chrono::Utc;
 use ou_cache::CacheBackend;
@@ -50,10 +52,12 @@ use ou_markdown::MarkdownArg;
 use ou_model_hooks::alert_episode_feed::ALERT_EPISODE_FEED;
 use ou_model_hooks::alert_feed::ALERT_FEED;
 use ou_model_hooks::card_facts;
+use ou_model_hooks::column_value::to_stored_boolean;
+use ou_model_hooks::edit_entries::select_to_tell;
 use ou_model_hooks::entry_words::owner_changed;
 use ou_model_hooks::feed::{
-    create_feed_item, team_name, text_markdown, user_markdown, FeedItem, FeedTable, BLUE_500,
-    GRAY_500, RED_500, SCHEDULED_MAINTENANCE_FEED,
+    create_feed_item, team_name, text_markdown, user_markdown, FeedItem, FeedTable, GRAY_500,
+    RED_500, SCHEDULED_MAINTENANCE_FEED,
 };
 use ou_model_hooks::incident_episode_feed::INCIDENT_EPISODE_FEED;
 use ou_model_hooks::incident_feed::{FeedApiKeyActor, INCIDENT_FEED};
@@ -67,9 +71,9 @@ use ou_workers::consumers::record_created_follow_up::{
     EPISODE_MEMBERS_ADDED_POST_JOB, RECORD_STATE_CHANGE_FOLLOW_UP_JOB,
 };
 use ou_workers::queues::QueueName;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, warn};
@@ -151,7 +155,7 @@ pub(super) fn register(
 // ============================================================================
 
 /// A job of the follow-up queue that runs as soon as a worker is free.
-fn follow_up_job(job_name: &str, data: Value, idempotency_key: String) -> JobWithRecord {
+pub(crate) fn follow_up_job(job_name: &str, data: Value, idempotency_key: String) -> JobWithRecord {
     JobWithRecord {
         queue: QueueName::RecordCreatedFollowUp.as_str(),
         idempotency_key,
@@ -163,7 +167,7 @@ fn follow_up_job(job_name: &str, data: Value, idempotency_key: String) -> JobWit
     }
 }
 
-async fn enqueue_follow_up_job(pool: &PgPool, job: JobWithRecord) {
+pub(crate) async fn enqueue_follow_up_job(pool: &PgPool, job: JobWithRecord) {
     let queued = match pool.acquire().await {
         Ok(mut conn) => job.queue_on(&mut conn).await,
         Err(err) => Err(err),
@@ -348,42 +352,6 @@ pub(crate) async fn write_feed_entry(
     let _ = create_feed_item(service, kind.feed(), item).await;
 }
 
-/// Reads a user's display name (never an email address) for feed entries.
-pub(crate) async fn read_user_display_name(ctx: HookContext<'_>, user_id: &str) -> String {
-    if user_id.is_empty() {
-        return "Somebody".to_string();
-    }
-    let rows = find_rows(
-        ctx,
-        "User",
-        object([("_id", json!(user_id))]),
-        columns(&["name", "email"]),
-        None,
-        1,
-    )
-    .await
-    .unwrap_or_default();
-    let Some(row) = rows.first() else {
-        return "Somebody".to_string();
-    };
-    if let Some(name) = row
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('@'))
-    {
-        return name.to_string();
-    }
-    if let Some(email) = row.get("email").and_then(Value::as_str) {
-        if let Some((local, _)) = email.trim().split_once('@') {
-            if !local.is_empty() {
-                return local.to_string();
-            }
-        }
-    }
-    "User".to_string()
-}
-
 // ============================================================================
 // Internal / Private Note Hooks (`#14421` Findings 3 & 6)
 // ============================================================================
@@ -542,6 +510,8 @@ struct OwnerFeedHooks {
 #[derive(Debug)]
 struct DeletedOwnerRows {
     rows: Vec<PgRow>,
+    /// The changes these are to alerts, each with the job that was queued with the delete.
+    alerts: Vec<(RecordChange, JobWithRecord)>,
 }
 
 impl OwnerFeedHooks {
@@ -621,23 +591,40 @@ impl OwnerFeedHooks {
         .await;
     }
 
-    /// Runs the on-call rules of the alerts these owners are of that ask who owns them.
-    async fn run_on_call_rules(&self, ctx: HookContext<'_>, owners: &[PgRow]) {
-        let (Some(pool), WorkspaceEventType::Alert) = (&self.postgres, self.of.record_type) else {
-            return;
-        };
-        let mut seen: HashSet<Uuid> = HashSet::new();
+    /// The changes that a write of `owners` is to alerts, one for each: their on-call rules that
+    /// ask who owns them run again. `tenant_id` is the project of an owner that names none.
+    fn changes_of_alerts(&self, owners: &[PgRow], tenant_id: Option<&str>) -> Vec<RecordChange> {
+        let mut changes: Vec<RecordChange> = Vec::new();
+        if self.of.record_type != WorkspaceEventType::Alert {
+            return changes;
+        }
         for owner in owners {
-            let project_id = Uuid::parse_str(&id_of(owner, "projectId"));
+            let project_id = project_of(owner, tenant_id).unwrap_or_default();
             let alert_id = Uuid::parse_str(&id_of(owner, self.of.record_column));
-            let (Ok(project_id), Ok(alert_id)) = (project_id, alert_id) else {
+            let (Ok(project_id), Ok(record_id)) = (Uuid::parse_str(&project_id), alert_id) else {
                 continue;
             };
-            if seen.insert(alert_id) {
-                let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
-                let runs = alert_owners_changed(feed, project_id, alert_id).await;
-                self.run_starter.start_in_background(runs);
+            if changes.iter().all(|change| change.record_id != record_id) {
+                changes.push(RecordChange {
+                    kind: TriggeredRecordKind::Alert,
+                    project_id,
+                    record_id,
+                    changed: Changed::Owners,
+                });
             }
+        }
+        changes
+    }
+
+    /// Runs the on-call rules of an alert whose owners changed. While this server is still
+    /// creating the alert, that create does.
+    async fn page_for(&self, ctx: HookContext<'_>, change: &RecordChange, job: &JobWithRecord) {
+        let Some(pool) = &self.postgres else {
+            return;
+        };
+        if !is_noted_in_create(change.record_id) {
+            let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+            change.page_now(feed, &self.run_starter, job).await;
         }
     }
 
@@ -654,6 +641,29 @@ impl OwnerFeedHooks {
 
 #[async_trait]
 impl ModelHooks for OwnerFeedHooks {
+    /// A new owner of an alert brings the job that pages for it, should this server stop. A new
+    /// alert's own job does that for the owners its create adds.
+    async fn on_create_permitted(
+        &self,
+        _ctx: HookContext<'_>,
+        on_create: &mut OnCreate,
+    ) -> Result<(), DbError> {
+        let create_by = &on_create.create_by;
+        if names_creator_of_new_record(create_by) {
+            return Ok(());
+        }
+        let owner = &create_by.data;
+        let tenant_id = create_by.props.tenant_id.as_deref();
+        let changes = self.changes_of_alerts(std::slice::from_ref(owner), tenant_id);
+        let owner_id = Uuid::parse_str(&id_of(owner, "_id"));
+        if let (Some(change), Ok(owner_id)) = (changes.first(), owner_id) {
+            if !is_being_created(change.record_id) {
+                on_create.job = Some(change.job(owner_id));
+            }
+        }
+        Ok(())
+    }
+
     async fn on_create_success(
         &self,
         ctx: HookContext<'_>,
@@ -669,8 +679,10 @@ impl ModelHooks for OwnerFeedHooks {
         self.invite(&created).await;
         // A new record's creator counts as its owner from the start.
         if !names_creator_of_new_record(&on_create.create_by) {
-            self.run_on_call_rules(ctx, std::slice::from_ref(&created))
-                .await;
+            let owner_id = Uuid::parse_str(&id_of(&created, "_id")).unwrap_or_default();
+            for change in self.changes_of_alerts(std::slice::from_ref(&created), None) {
+                self.page_for(ctx, &change, &change.job(owner_id)).await;
+            }
         }
         Ok(created)
     }
@@ -690,9 +702,16 @@ impl ModelHooks for OwnerFeedHooks {
             .service
             .find_rows_and_hold_delete_to_them(ctx.table, &mut delete_by, &select)
             .await?;
+        let changes = self.changes_of_alerts(&rows, None).into_iter();
+        let alerts: Vec<_> = changes
+            .map(|change| (change, change.job(Uuid::new_v4())))
+            .collect();
+        delete_by
+            .jobs
+            .extend(alerts.iter().map(|(_, job)| job.clone()));
         Ok(OnDelete::with_carry_forward(
             delete_by,
-            CarryForward::new(DeletedOwnerRows { rows }),
+            CarryForward::new(DeletedOwnerRows { rows, alerts }),
         ))
     }
 
@@ -713,10 +732,15 @@ impl ModelHooks for OwnerFeedHooks {
                 .iter()
                 .any(|deleted| deleted.to_string().eq_ignore_ascii_case(&id))
         });
+        if removed.is_empty() {
+            return Ok(());
+        }
         for row in &removed {
             self.log_failure(self.tell(ctx.service, row, true, None, props).await);
         }
-        self.run_on_call_rules(ctx, &removed).await;
+        for (change, job) in &carried.alerts {
+            self.page_for(ctx, change, job).await;
+        }
         Ok(())
     }
 }

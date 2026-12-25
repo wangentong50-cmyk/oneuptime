@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## Een sonde bijwerken
 
 Een sonde draait de versie van de image waarmee ze is gestart. Om haar bij te werken, start u haar opnieuw met dezelfde sonde-ID en sleutel vanaf de image van de versie die OneUptime draait, `oneuptime/probe:{{PROBE_IMAGE_TAG}}`. De image `oneuptime/probe:release` is altijd de nieuwste versie, en die kan nieuwer zijn dan een zelf gehoste OneUptime.
@@ -636,7 +647,7 @@ Een sonde maakt alleen uitgaande verbindingen, tenzij u een listener inschakelt 
 
 In een container is een poort vanaf andere machines alleen bereikbaar met hostnetwerk of wanneer u hem publiceert.
 
-De syslog-ontvanger stuurt hoogstens `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` berichten per minuut door, standaard `600`. Daarboven stuurt hij nog steeds de berichten door die hij als netwerkgebeurtenis leest, tot nog eens zoveel, laat de rest vallen en logt hoeveel hij heeft laten vallen.
+De syslog-ontvanger stuurt hoogstens `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` berichten per minuut door, standaard `600`. Daarboven stuurt hij nog steeds de berichten door van een apparaat dat er minder dan een tiende van stuurde, tot nog eens zoveel, en de berichten die hij als netwerkgebeurtenis leest, tot nog eens zoveel. De rest laat hij vallen, en hij logt hoeveel hij heeft laten vallen en welk adres de meeste stuurde.
 
 Zolang OneUptime niet bereikbaar is, ook wanneer de sonde eerder start dan OneUptime, bewaart de sonde de SNMP-traps, syslog-berichten en flowrecords die binnenkomen, en stuurt ze door zodra OneUptime antwoordt, de oudste eerst. De sonde bewaart tot 2.000 traps, 5.000 berichten en 15.000 flowrecords, minder als ze groot zijn; daarboven laat ze de oudste vallen en logt ze hoeveel. Ze staan alleen in het geheugen van de sonde en gaan dus verloren wanneer de sonde opnieuw start.
 
@@ -653,11 +664,11 @@ Zodra de sonde OneUptime weer bereikt, kunt u hetzelfde op haar pagina lezen, zo
 :::steps
 #### Het omgevingsblok lezen dat bij het starten wordt afgedrukt
 
-Elke sonde drukt bij het opstarten één JSON-blok af met de OneUptime-URL die ze gebruikt, haar termijn voor verzoeken, haar proxy-instellingen, de DNS-resolvers die ze heeft overgenomen, de Node-/OS-versie en of TLS-verificatie is uitgeschakeld. Haar pagina toont het onder **Opstartinstellingen**. Voeg dit blok altijd toe wanneer u een probleem meldt.
+Elke sonde drukt bij het opstarten haar instellingen af, op een regel die begint met `Settings of this probe`: de OneUptime-URL die ze gebruikt, haar termijn voor verzoeken, haar proxy-instellingen, de DNS-resolvers die ze heeft overgenomen, haar versie en het besturingssysteem waarop ze draait. Haar pagina toont ze onder **Opstartinstellingen**. Voeg ze altijd toe wanneer u een probleem meldt.
 
 #### Het foutrapport vinden
 
-Elk mislukt verzoek aan OneUptime logt een blok met `stalledAt` en `whatThisMeans`. `stalledAt` is de fase waar het verzoek nooit voorbij kwam:
+Elk mislukt verzoek aan OneUptime logt een regel met `stalledAt` en wat dat betekent. `stalledAt` is de fase waar het verzoek nooit voorbij kwam:
 
 | `stalledAt` | Wat het betekent |
 | --- | --- |
@@ -668,8 +679,6 @@ Elk mislukt verzoek aan OneUptime logt een blok met `stalledAt` en `whatThisMean
 | `WaitingForServerResponse` | Het verzoek is afgeleverd en de server stuurde niets terug. **Het netwerk van de sonde is in orde**: controleer de OneUptime-server, zijn load balancer en zijn reverse proxy. |
 | `ResponseBody` | De server begon te antwoorden en bleef halverwege steken. |
 | `Unknown` | De sonde kon niet vaststellen waar het verzoek bleef steken. Lees daarna de connectiviteitszelftest hieronder. |
-
-Hetzelfde blok meldt ook `deadlineOverrunInMs`. Duurde een termijn van 45000ms veel langer dan 45000ms in werkelijke tijd, dan was het proces van de sonde zelf geblokkeerd: controleer `probeProcess.eventLoopMaxDriftInMs` in het blok voordat u het netwerk onderzoekt.
 
 #### De connectiviteitszelftest lezen
 

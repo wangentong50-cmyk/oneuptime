@@ -9,7 +9,7 @@
 //!   release ok & error, POST body release, internal release errors)
 //! - `router::user_routes::subscriber_preview` & `router::stores::pg_events`
 //!   (all validation errors, all `nothingSentReason` branches, `StatusPageResource` monitor lookup,
-//!   user contact / verification / mail service errors, keypad digit pass-on SQL & `OnCallAnswers`
+//!   user contact / verification / mail service errors, keypad digits with & without the `OnCallAnswers`
 //!   relay, Telegram verification invalid/already-claimed)
 //! - `router::sms_call_handlers`, `router::messaging_handlers`, `router::email_handlers`
 //!   (held SMS/Call, alt provider dispatch failure updating logs, GlobalConfig Twilio fallback,
@@ -35,6 +35,7 @@ use ou_db_pg::{
     UserPermission, UserTenantAccessPermission,
 };
 use ou_http_kit::{AllowlistEntry, SsrfPolicy};
+use ou_notifications::chat_members::{ChatMember, ChatRecordKind};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
 use ou_notifications::email_settings::{
@@ -1103,9 +1104,20 @@ impl OnCallKeypadAnswers for RecordingKeypadAnswers {
         self.acks.lock().push(id);
         Ok(true)
     }
+    async fn acknowledge_pressed_late(
+        &self,
+        _: &ChatMember,
+        _: ChatRecordKind,
+        _: Uuid,
+    ) -> Result<usize, DbError> {
+        Ok(0)
+    }
     async fn pass_on(&self, id: Uuid) -> Result<bool, DbError> {
         self.passes.lock().push(id);
         Ok(true)
+    }
+    async fn resolve(&self, _: Uuid) -> Result<Option<String>, DbError> {
+        Ok(None)
     }
     async fn press(&self, _: KeyPress<'_>) -> Result<Option<AfterKey>, DbError> {
         Ok(None)
@@ -1538,7 +1550,7 @@ async fn subscriber_preview_and_pg_events_full_sweep() -> TestResult {
         "The test email could not be sent: smtp refused"
     );
 
-    // 4. pg_events: apply_on_call_keypad_digit SQL pass-on ("2"/"3") AND relay ("1"/"2"/"9")
+    // 4. pg_events: apply_on_call_keypad_digit without the incidents domain AND through it ("1"/"2"/"3"/"9")
     let ocp_id = Uuid::new_v4();
     let exec_id = Uuid::new_v4();
     let exec_tl_id = Uuid::new_v4();
@@ -1609,33 +1621,31 @@ async fn subscriber_preview_and_pg_events_full_sweep() -> TestResult {
         .await?;
     }
 
-    // Invalid UUID and missing row return false
+    // An invalid UUID answers nothing
     assert!(!pg_store.apply_on_call_keypad_digit("not-uuid", "1").await?);
-    assert!(
-        !pg_store
-            .apply_on_call_keypad_digit(&Uuid::new_v4().to_string(), "1")
-            .await?
-    );
-    // Digit "9" returns false without changing status
-    assert!(
-        !pg_store
-            .apply_on_call_keypad_digit(&tl_pass_id.to_string(), "9")
-            .await?
-    );
-    // Digit "2" passes on in PG SQL path -> updates UserOnCallLog to 'Passed On'
-    assert!(
-        pg_store
-            .apply_on_call_keypad_digit(&tl_pass_id.to_string(), "2")
-            .await?
-    );
+    // Digits "3" and "9" return false without changing status
+    for digit in ["3", "9"] {
+        assert!(
+            !pg_store
+                .apply_on_call_keypad_digit(&tl_pass_id.to_string(), digit)
+                .await?
+        );
+    }
+    // Without the domain no key answers a page: the press fails, and nothing is written.
+    for digit in ["1", "2"] {
+        assert!(pg_store
+            .apply_on_call_keypad_digit(&tl_pass_id.to_string(), digit)
+            .await
+            .is_err());
+    }
     let ulog_status: String =
         sqlx::query_scalar(r#"SELECT "status" FROM "UserOnCallLog" WHERE "_id" = $1"#)
             .bind(user_log_id)
             .fetch_one(&pool)
             .await?;
-    assert_eq!(ulog_status, "Passed On");
+    assert_eq!(ulog_status, "Executing");
 
-    // With OnCallKeypadAnswersRelay wired -> delegates "1", "2"/"3", ignores "9"
+    // With OnCallKeypadAnswersRelay wired -> delegates "1" and "2", ignores "3" and "9"
     let recorder = Arc::new(RecordingKeypadAnswers {
         acks: Mutex::new(Vec::new()),
         passes: Mutex::new(Vec::new()),
@@ -1651,14 +1661,16 @@ async fn subscriber_preview_and_pg_events_full_sweep() -> TestResult {
     );
     assert!(
         relay_store
-            .apply_on_call_keypad_digit(&tl_relay_id.to_string(), "3")
+            .apply_on_call_keypad_digit(&tl_relay_id.to_string(), "2")
             .await?
     );
-    assert!(
-        !relay_store
-            .apply_on_call_keypad_digit(&tl_relay_id.to_string(), "9")
-            .await?
-    );
+    for digit in ["3", "9"] {
+        assert!(
+            !relay_store
+                .apply_on_call_keypad_digit(&tl_relay_id.to_string(), digit)
+                .await?
+        );
+    }
     assert_eq!(recorder.acks.lock().as_slice(), &[tl_relay_id]);
     assert_eq!(recorder.passes.lock().as_slice(), &[tl_relay_id]);
 
@@ -2062,7 +2074,7 @@ async fn sms_call_telegram_and_email_handlers_live_pg_sweep() -> TestResult {
             &app,
             "/telegram/connect",
             &ma_refs,
-            &json!({ "botToken": "123:bad" })
+            &json!({ "botToken": "123456:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789" })
         )
         .await?
         .status,
@@ -2113,7 +2125,7 @@ async fn sms_call_telegram_and_email_handlers_live_pg_sweep() -> TestResult {
             &app,
             "/telegram/connect",
             &ma_refs,
-            &json!({ "botToken": "123456:ABCDEF_valid" })
+            &json!({ "botToken": "123456:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789" })
         )
         .await?
         .status,
@@ -2148,7 +2160,7 @@ async fn sms_call_telegram_and_email_handlers_live_pg_sweep() -> TestResult {
         &app,
         "/telegram/connect",
         &ma_refs,
-        &json!({ "botToken": "123456:ABCDEF_valid" }),
+        &json!({ "botToken": "123456:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789" }),
     )
     .await?;
     assert_eq!(r_reconn.status, StatusCode::OK);
@@ -2176,7 +2188,7 @@ async fn sms_call_telegram_and_email_handlers_live_pg_sweep() -> TestResult {
         request_sessions: Some(
             Arc::clone(&sessions) as Arc<dyn ou_notifications::router::RequestSessions>
         ),
-        telegram_bot_token: Some("999999:FALLBACK_TOK".to_owned()),
+        telegram_bot_token: Some("999999:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789".to_owned()),
         telegram_client: Some(Arc::new(TelegramClient::new(tg_url))),
         data_store: Some(Arc::new(PgNotificationDataStore::new(
             pool.clone(),

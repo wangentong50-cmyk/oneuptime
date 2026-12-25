@@ -43,8 +43,10 @@ use uuid::Uuid;
 
 mod attribute_filters;
 mod count_baselines;
-mod exceptions;
+pub(crate) mod exceptions;
 mod extra_monitors;
+mod groups;
+mod log_groups;
 mod metric_arrivals;
 mod metric_baselines;
 mod metric_queries;
@@ -55,6 +57,7 @@ mod resource_heartbeat;
 mod security_events;
 mod silent_servers;
 mod span_groups;
+mod telemetry_query;
 mod workflow_email;
 
 pub use extra_monitors::*;
@@ -63,6 +66,8 @@ pub use silent_servers::{
     CheckServerOnlineStatusExecutor,
 };
 use span_groups::KeptGroups;
+pub use telemetry_query::repair_former_telemetry_queries;
+pub(crate) use telemetry_query::telemetry_query;
 pub use workflow_email::build_workflow_trigger_email;
 
 /// Queue used for scheduled telemetry & infrastructure monitor evaluations.
@@ -100,12 +105,6 @@ const SENT_AFTER: ChronoDuration = ChronoDuration::seconds(10);
 /// was sent by [`SENT_AFTER`] is stored by then, or the check looks again [`STORING_WAIT`] later.
 const LATE_DATA_WAIT: ChronoDuration = ChronoDuration::seconds(20);
 const STORING_WAIT: Duration = Duration::from_secs(5);
-/// Maximum distinct groups returned for grouped Logs / Traces monitors.
-pub(super) const MAX_TELEMETRY_GROUPS: usize = 100;
-/// How many log groups that recovered one evaluation reads
-/// (`MaxResolvedLogGroupsPerEvaluation`). Each closes a record at most and opens none, and a
-/// switch that comes back brings every one of its ports up in the same minute.
-pub(super) const MAX_RECOVERED_LOG_GROUPS: usize = 5_000;
 /// Maximum `groupByAttributes` keys honored on Logs / Traces monitors.
 pub(super) const MAX_GROUP_BY_ATTRS: usize = 10;
 
@@ -500,7 +499,7 @@ impl TelemetryMonitorEvaluator {
         let (evaluator, step_id) = (&self.evaluator, step_id.as_deref());
         let ids = (project_id, monitor_id);
         let read = self
-            .query_clickhouse_for_step(ids, mtype, step, evaluate_until)
+            .query_clickhouse_for_step(ids, mtype, &monitor.steps, step, evaluate_until)
             .await;
         let judged = match read {
             Ok(check) => {
@@ -750,23 +749,6 @@ pub(super) fn is_unknown_column_error(err: &EvaluationError) -> bool {
     msg.contains("UNKNOWN_IDENTIFIER")
         || msg.contains("Unknown expression")
         || msg.contains("Missing columns")
-}
-
-pub(super) fn extract_group_row_labels(
-    row: &Value,
-    group_by_attrs: &[String],
-) -> Map<String, Value> {
-    let mut labels = Map::new();
-    for (i, attr) in group_by_attrs.iter().enumerate() {
-        let alias = format!("__group_{i}");
-        let val = row
-            .get(&alias)
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        labels.insert(attr.clone(), Value::String(val));
-    }
-    labels
 }
 
 pub(super) fn retain_latest_per_series(points: Vec<MetricPoint>) -> Vec<MetricPoint> {

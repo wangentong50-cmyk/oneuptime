@@ -17,6 +17,8 @@ pub use series_words::SeriesWords;
 pub use storage_map::*;
 
 use crate::json::{js_number_text, parse_int};
+use ou_config::js::is_line_terminator;
+use ou_config::placeholders::{closing_braces, placeholders, Placeholder};
 use ou_config::{each_key_once, TextRoom, MAX_FILLED_MB};
 use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, Serializer};
@@ -71,12 +73,16 @@ pub(super) fn is_index_key(key: &str) -> bool {
 /// An object's entries in JavaScript's order; a key written twice keeps its
 /// first place and its last value, as `JSON.parse` keeps it.
 pub(super) fn object(entries: Vec<(String, Json)>) -> Json {
-    let (mut indexes, rest): (Vec<_>, Vec<_>) = each_key_once(entries)
-        .into_iter()
-        .partition(|(key, _)| is_index_key(key));
-    indexes.sort_by_key(|(key, _)| key.parse::<u64>().unwrap_or(u64::MAX));
-    indexes.extend(rest);
-    Json::Object(indexes)
+    let mut entries = each_key_once(entries);
+    if entries.iter().any(|(key, _)| is_index_key(key)) {
+        let (mut indexes, rest): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|(key, _)| is_index_key(key));
+        indexes.sort_by_key(|(key, _)| key.parse::<u64>().unwrap_or(u64::MAX));
+        indexes.extend(rest);
+        entries = indexes;
+    }
+    entries.shrink_to_fit();
+    Json::Object(entries)
 }
 
 impl From<&Value> for Json {
@@ -135,6 +141,8 @@ impl<'de> Visitor<'de> for JsonVisitor {
         while let Some(item) = seq.next_element::<Json>()? {
             items.push(item);
         }
+        // It keeps no room for more of them.
+        items.shrink_to_fit();
         Ok(Json::Array(items))
     }
 
@@ -168,11 +176,23 @@ impl Serialize for Json {
     }
 }
 
+/// The longest body that is read as JSON: what a probe reads of an answer. A longer one stays the
+/// text it is.
+pub const MAX_JSON_BODY_BYTES: usize = 5 * 1024 * 1024;
+
 impl Json {
     /// `JSON.parse(text)`, keeping an object's keys in JavaScript's order;
     /// `None` where `JSON.parse` throws.
     pub fn parse(text: &str) -> Option<Json> {
         serde_json::from_str(text).ok()
+    }
+
+    /// The JSON in the body of an answer; the body as it is where there is none.
+    pub fn of_body(body: &str) -> Json {
+        Some(body)
+            .filter(|body| body.len() <= MAX_JSON_BODY_BYTES)
+            .and_then(Json::parse)
+            .unwrap_or_else(|| Json::String(body.to_string()))
     }
 
     /// Whether there is room for it as [`write_text`] writes it, which then is taken.
@@ -292,60 +312,6 @@ pub fn write_text(value: &Json) -> String {
 /// `text.trim()`, with JavaScript's idea of white space.
 pub fn js_trim(text: &str) -> &str {
     ou_config::js::trim(text)
-}
-
-pub(super) fn is_line_terminator(character: char) -> bool {
-    matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-/// A `{{...}}` in a template: where it is, and what it names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Placeholder<'a> {
-    pub(super) start: usize,
-    pub(super) end: usize,
-    pub(super) text: &'a str,
-    pub(super) inner: &'a str,
-}
-
-/// Where the next `}}` from `from` on is, or else where its line ends. It reads no further than
-/// that, so a line of many placeholders is read once and not once for each.
-fn closing_on_line(text: &str, from: usize) -> Result<usize, usize> {
-    let mut before = ' ';
-    for (offset, character) in text[from..].char_indices() {
-        if is_line_terminator(character) {
-            return Err(from + offset);
-        }
-        if character == '}' && before == '}' {
-            return Ok(from + offset - 1);
-        }
-        before = character;
-    }
-    Err(text.len())
-}
-
-/// `findTemplatePlaceholders`: each `{{...}}` closed on its own line, in
-/// order; a `{{` with no `}}` after it on its line is text to its end.
-pub(super) fn placeholders(text: &str) -> Vec<Placeholder<'_>> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = text[from..].find("{{") {
-        let start = from + offset;
-        let after = start + 2;
-        match closing_on_line(text, after) {
-            Ok(close) => {
-                let end = close + 2;
-                found.push(Placeholder {
-                    start,
-                    end,
-                    text: &text[start..end],
-                    inner: &text[after..close],
-                });
-                from = end;
-            }
-            Err(line_end) => from = line_end,
-        }
-    }
-    found
 }
 
 /// `VMUtil.findDottedKey`: an object's key holding dots that spells the
@@ -559,7 +525,7 @@ pub(super) fn find_each_opening(text: &str, from: usize) -> Option<Placeholder<'
             continue;
         }
         let path_start = after_kw + ws_len;
-        match closing_on_line(text, path_start) {
+        match closing_braces(text, path_start) {
             Ok(close) => {
                 let end = close + 2;
                 return Some(Placeholder {
@@ -586,13 +552,9 @@ pub(super) fn replace_placeholders_in_text<'a>(
     if !text.contains("{{") {
         return text.to_string();
     }
-    let all = placeholders(text);
-    if all.is_empty() {
-        return text.to_string();
-    }
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
-    for ph in all {
+    for ph in placeholders(text) {
         if skip_loop_tags && is_loop_control_tag(ph.inner) {
             continue;
         }
@@ -734,8 +696,8 @@ pub(super) fn replace_in_place<'a>(template: &str, map: &'a Json, room: &TextRoo
     if !(template.contains("{{") && template.contains("}}")) {
         return Replaced::Text(template.to_string());
     }
-    let all = placeholders(template);
-    if let Some(first) = all.first().filter(|first| first.text == js_trim(template)) {
+    let first = placeholders(template).next();
+    if let Some(first) = first.filter(|first| first.text == js_trim(template)) {
         let value = value_named(map, js_trim(first.inner));
         if let Some(value) = value.filter(|value| value.fits(room)) {
             return Replaced::Whole(value);
@@ -824,12 +786,14 @@ pub(super) fn neutralize_json_value(value: &Json) -> Json {
         Json::Array(items) => Json::Array(items.iter().map(neutralize_json_value).collect()),
         Json::Object(entries) => {
             let mut names = HashSet::with_capacity(entries.len());
-            let kept = entries.iter().filter_map(|(key, value)| {
+            let mut kept = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
                 let name = neutralize_reported_value(key);
-                let is_new = names.insert(name.clone());
-                is_new.then(|| (name, neutralize_json_value(value)))
-            });
-            Json::Object(kept.collect())
+                if names.insert(name.clone()) {
+                    kept.push((name, neutralize_json_value(value)));
+                }
+            }
+            Json::Object(kept)
         }
         other => other.clone(),
     }
@@ -838,13 +802,14 @@ pub(super) fn neutralize_json_value(value: &Json) -> Json {
 /// Builds the Markdown-neutralized storage map (`MonitorTemplateUtil.buildMarkdownStorageMap`):
 /// trusted Markdown keys (`seriesResourceBlock`, `seriesDebugCommands`, `monitorDescription`)
 /// are preserved as-is, and all other reported values are recursively neutralized with
-/// [`neutralize_reported_value`].
-pub fn markdown_storage_map(map: &Json) -> Json {
+/// [`neutralize_reported_value`]. It has only what `template` names, so that no value is copied
+/// for nothing.
+pub fn markdown_storage_map(map: &Json, template: &str) -> Json {
     let Json::Object(entries) = map else {
         return neutralize_json_value(map);
     };
     let mut out = Vec::with_capacity(entries.len());
-    for (key, value) in entries {
+    for (key, value) in entries.iter().filter(|(key, _)| template.contains(key)) {
         if MARKDOWN_KEYS.contains(&key.as_str()) {
             out.push((key.clone(), value.clone()));
         } else {
@@ -869,7 +834,7 @@ pub fn render_markdown(template: Option<&str>, map: &Json) -> Rendered {
             as_written: false,
         };
     }
-    let md_map = markdown_storage_map(map);
+    let md_map = markdown_storage_map(map, template);
     Rendered {
         text: process(Some(template), &md_map),
         as_written: false,

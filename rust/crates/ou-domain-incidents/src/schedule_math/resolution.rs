@@ -560,7 +560,7 @@ pub struct ScheduleRosterSnapshot {
     /// The roster stores the turn it is in through the hours between a turn's windows
     /// ([`roster_turn_key`]), which a refresh works out from this and the turn it stored.
     pub roster_turn_key: Option<String>,
-    /// When `covers_only_active_hours` is true and nobody is on call now, when active hours next resume.
+    /// Nobody is on call now, and nobody is meant to be until then ([`off_hours_until`]).
     pub roster_off_hours_until: Option<DateTime<Utc>>,
     /// The rotation turn of the next shift, if there is one.
     pub next_turn_key: Option<String>,
@@ -719,30 +719,17 @@ pub enum NextInRotation {
 #[derive(Debug, Clone, Copy)]
 pub struct ScheduleResolution;
 
-impl ScheduleResolution {
-    /// Resolves the single user currently on call in `layers` at `now` (honoring `overrides`).
-    pub fn resolve_current_user(
-        layers: &[LayerInput],
-        overrides: &[UserOverrideRecord],
-        policy_id: Option<&str>,
-        now: DateTime<Utc>,
-        caps: SimulationCaps,
-    ) -> Option<String> {
-        let resolved = Self::resolve(
-            layers,
-            overrides,
-            policy_id,
-            now,
-            now + Duration::minutes(1),
-            caps,
-        );
-        resolved
-            .events
-            .into_iter()
-            .find(|ev| ev.starts_at <= now && now < ev.ends_at)
-            .map(|ev| ev.user_id)
-    }
+/// Of the turns in the second from `at` on, the one a page at `at` goes to: the one `at` falls
+/// in, else the first to begin, as Node takes it (`getCurrentOnCallInSchedule`). The merge ends a
+/// turn a second before a higher layer takes over, and somebody is on call in that second too.
+fn turn_at(turns: Vec<ScheduleEvent>, at: DateTime<Utc>) -> Option<ScheduleEvent> {
+    turns
+        .into_iter()
+        .filter(|turn| turn.ends_at > at)
+        .min_by_key(|turn| turn.starts_at.max(at))
+}
 
+impl ScheduleResolution {
     /// Computes the full roster snapshot (current user, next user, start/handoff timestamps,
     /// turn key, and off-hours resume time) over a lookahead window from `now` (`#14417`).
     pub fn roster_snapshot(
@@ -770,19 +757,8 @@ impl ScheduleResolution {
         let roster = roster_state(&shifts, now, Some(window_end));
         let current_shift = roster.current.as_ref();
         let next_shift = roster.next.as_ref();
-        let roster_off_hours_until = if current_shift.is_none() && covers_only_active_hours {
-            next_shift
-                .map(|s| s.start)
-                .or_else(|| {
-                    Self::next_active_start_after(
-                        layers,
-                        overrides,
-                        policy_id,
-                        now,
-                        Duration::days(90),
-                    )
-                })
-                .filter(|t| *t > now)
+        let roster_off_hours_until = if current_shift.is_none() {
+            off_hours_until(covers_only_active_hours, layers, now)
         } else {
             None
         };
@@ -867,9 +843,7 @@ impl ScheduleResolution {
             at + Duration::seconds(1),
             SimulationCaps::default(),
         );
-        res.events
-            .into_iter()
-            .find(|ev| ev.starts_at <= at && at < ev.ends_at)
+        turn_at(res.events, at)
     }
 
     /// Resolves the "next in rotation" backup user at timestamp `at` for a schedule
@@ -899,19 +873,12 @@ impl ScheduleResolution {
         policy_id: Option<&str>,
         at: DateTime<Utc>,
     ) -> NextInRotation {
-        let moment = (at, at + Duration::seconds(1));
-        let res = Self::resolve(
-            layers,
-            overrides,
-            policy_id,
-            moment.0,
-            moment.1,
-            SimulationCaps::default(),
-        );
-        let covers_at = |ev: &ScheduleEvent| ev.starts_at <= at && at < ev.ends_at;
-        let Some(on_call) = res.events.into_iter().find(covers_at) else {
+        let Some(on_call) = Self::current_on_call(layers, overrides, policy_id, at) else {
             return NextInRotation::NobodyOnCall;
         };
+        // Of a turn that begins in a moment, whoever comes next as it begins.
+        let at = on_call.starts_at.max(at);
+        let moment = (at, at + Duration::seconds(1));
         layers
             .iter()
             .find(|layer| layer.layer_id == on_call.layer_id)
@@ -923,7 +890,7 @@ impl ScheduleResolution {
                     moment.1,
                     SimulationCaps::default(),
                 );
-                let turn = turns.into_iter().find(covers_at)?;
+                let turn = turn_at(turns, at)?;
                 let applicable = UserOverrideUtil::applicable_overrides(overrides, policy_id);
                 UserOverrideUtil::next_available(
                     &layer.users,
@@ -934,74 +901,6 @@ impl ScheduleResolution {
                 )
             })
             .map_or(NextInRotation::Nobody, NextInRotation::Person)
-    }
-
-    /// Computes the next active start timestamp after `at` (used for off-hours hold).
-    pub fn next_active_start_after(
-        layers: &[LayerInput],
-        overrides: &[UserOverrideRecord],
-        policy_id: Option<&str>,
-        at: DateTime<Utc>,
-        lookahead: Duration,
-    ) -> Option<DateTime<Utc>> {
-        let res = Self::resolve(
-            layers,
-            overrides,
-            policy_id,
-            at,
-            at + lookahead,
-            SimulationCaps::calendar_feed(),
-        );
-        res.events
-            .into_iter()
-            .filter(|ev| ev.ends_at > at)
-            .map(|ev| ev.starts_at.max(at))
-            .min()
-    }
-
-    /// Aggregates total on-call minutes per user across `stints` clipped to `[starts_at, ends_at]`.
-    ///
-    /// Whole minutes as Node's `getMinutesOnCallInRange` (OnCallTimeInRange.ts) counts
-    /// them: each stint cut to the range - one still going on counted up to `now`, one that
-    /// ended counted to its end - a person's stretches merged where they overlap or touch,
-    /// each rounded down to the minute, then added up. Times are read to the millisecond, as
-    /// the JavaScript dates Node reads them into hold them.
-    ///
-    /// The stints counted are the logs Node's `OnCallTimeByUserQuery` reads: started before
-    /// the range ends, and ended after it starts or still going on. Everyone with one is in
-    /// the answer, with no whole minute or none yet too; a stint with no person counts for
-    /// nothing (`OnCallTimeByUserTally.add`).
-    ///
-    /// A person is keyed by their id lower-cased, where Node keys by the id as read: Postgres
-    /// writes uuids lower-cased, so the two agree on every id Node can read, and a Rust store
-    /// that keeps the case a caller sent still counts one person's stints together.
-    pub fn minutes_by_user(
-        stints: &[TimeLogStint],
-        starts_at: DateTime<Utc>,
-        ends_at: DateTime<Utc>,
-        now: DateTime<Utc>,
-    ) -> HashMap<String, i64> {
-        let mut totals: HashMap<String, i64> = HashMap::new();
-        let mut by_user: HashMap<String, Vec<UtcInterval>> = HashMap::new();
-        for (uid, s, e) in stints {
-            if uid.is_empty() || *s >= ends_at || e.is_some_and(|e| e <= starts_at) {
-                continue;
-            }
-            let stretches = by_user.entry(uid.to_lowercase()).or_default();
-            let eff_e = e.unwrap_or(now).min(ends_at).trunc_subsecs(3);
-            let eff_s = (*s).max(starts_at).trunc_subsecs(3);
-            if eff_e > eff_s {
-                stretches.push((eff_s, eff_e));
-            }
-        }
-        for (uid, ivals) in by_user {
-            let minutes: i64 = merge_intervals(ivals)
-                .into_iter()
-                .map(|(s, e)| (e - s).num_milliseconds() / 60_000)
-                .sum();
-            totals.insert(uid, minutes);
-        }
-        totals
     }
 
     /// Collects distinct active user IDs across `[window_start, window_end)`.
@@ -1099,24 +998,31 @@ pub(super) fn timeline_shift_group_key(event: &ScheduleEvent) -> String {
 }
 
 /// Normalizes 1-second engine seams on a list of [`TimelineShift`]s (`ShiftSeamUtil.normalizeSeams`):
-/// 1. Starts on second `:01` snap down to `:00`; ends on second `:59` snap up to the next minute.
-/// 2. Shifts are sorted by `(start, end)`.
+/// 1. Shifts are sorted by `(start, end)`.
+/// 2. Starts on second `:01` snap down to `:00`; ends on second `:59` snap up to the next minute.
+///    Neither goes past the shift next to it: somebody may hand off on any second, and the roster
+///    changes hands when the pages do.
 /// 3. Adjacent shifts within `0..=1000ms` are made to touch (`shift.end = next.start`).
 pub fn normalize_shift_seams(shifts: Vec<TimelineShift>) -> Vec<TimelineShift> {
-    let mut normalized: Vec<TimelineShift> = shifts
-        .into_iter()
-        .map(|mut shift| {
-            let snapped_start = snap_shift_start(shift.start);
-            let snapped_end = snap_shift_end(shift.end);
-            if shift.end > shift.start && snapped_end > snapped_start {
-                shift.start = snapped_start;
-                shift.end = snapped_end;
-            }
-            shift
-        })
-        .collect();
-
+    let mut normalized = shifts;
     normalized.sort_by(|a, b| a.start.cmp(&b.start).then(a.end.cmp(&b.end)));
+
+    let mut ended_before: Option<DateTime<Utc>> = None;
+    for idx in 0..normalized.len() {
+        let starts_after = normalized.get(idx + 1).map(|next| next.start);
+        let shift = &mut normalized[idx];
+        let ended = ended_before.filter(|ended| *ended <= shift.start);
+        let starts = starts_after.filter(|starts| *starts >= shift.end);
+        ended_before = Some(shift.end);
+        let snapped_start = snap_shift_start(shift.start);
+        let snapped_start = ended.map_or(snapped_start, |ended| snapped_start.max(ended));
+        let snapped_end = snap_shift_end(shift.end);
+        let snapped_end = starts.map_or(snapped_end, |starts| snapped_end.min(starts));
+        if shift.end > shift.start && snapped_end > snapped_start {
+            shift.start = snapped_start;
+            shift.end = snapped_end;
+        }
+    }
 
     for idx in 0..normalized.len().saturating_sub(1) {
         let next_start = normalized[idx + 1].start;
@@ -1245,4 +1151,47 @@ pub fn schedule_on_call_hours(
         all.extend(layer_active_windows(layer, from, until));
     }
     join_intervals_across(all, ON_CALL_HOURS_SETTLE_SECONDS)
+}
+
+/// The on-call hours that decide whether a schedule is in its off hours at `at`
+/// ([`off_hours_among`]): from a minute before, so that hours that began seconds ago are seen to
+/// begin, and as far ahead as they are looked for.
+pub(crate) fn on_call_hours_around(layers: &[LayerInput], at: DateTime<Utc>) -> Vec<UtcInterval> {
+    let from = at
+        .checked_sub_signed(Duration::seconds(60))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC);
+    let until = at
+        .checked_add_signed(Duration::days(ON_CALL_HOURS_LOOKAHEAD_DAYS))
+        .unwrap_or(DateTime::<Utc>::MAX_UTC);
+    schedule_on_call_hours(layers, from, until)
+}
+
+/// When the off hours of a schedule nobody is on call in at `at` end, by its on-call `hours`
+/// ([`on_call_hours_around`]). `None` inside them, whoever is in the layers: nobody on call then
+/// is a gap. Their first seconds count as off hours until they settle: the engine puts the first
+/// person of a turn on call a second after the hours begin.
+pub(crate) fn off_hours_among(hours: &[UtcInterval], at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let inside = hours.iter().find(|(start, end)| *start <= at && at < *end);
+    if let Some((start, end)) = inside {
+        let settled_at = *start + Duration::seconds(ON_CALL_HOURS_SETTLE_SECONDS);
+        return (at < settled_at && settled_at < *end).then_some(settled_at);
+    }
+    let starts = hours.iter().map(|(start, _)| *start);
+    starts.filter(|start| at < *start).min()
+}
+
+/// When the off hours of a schedule nobody is on call in at `at` end
+/// (`ScheduleOnCallHours.getOffHoursAt`): it covers only its layers' active hours, `at` is outside
+/// them, and they begin then. `None` when nobody on call is a gap: a schedule that covers around
+/// the clock, one inside its hours, and one whose hours do not come. What its roster, a page, the
+/// preview of who is paged and Setup health go by.
+pub fn off_hours_until(
+    covers_only_active_hours: bool,
+    layers: &[LayerInput],
+    at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if !covers_only_active_hours {
+        return None;
+    }
+    off_hours_among(&on_call_hours_around(layers, at), at)
 }

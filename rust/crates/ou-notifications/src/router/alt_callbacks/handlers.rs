@@ -14,7 +14,7 @@ use crate::smpp_session::{SmppDeliveryReceipt, SmppReceipts};
 use crate::voice_sms::{
     build_plivo_voice_xml, build_plivo_voice_xml_with_steps, plivo_answer_of_log,
     rewrite_twilio_public_path, verify_plivo_v3_signature, verify_sip_voice_gateway_signature,
-    AlternativeCallGather, TelephonyProviderKind, TwimlStep,
+    words_of_an_unknown_call, AlternativeCallGather, TelephonyProviderKind, TwimlStep,
 };
 use axum::body::Bytes;
 use axum::extract::{OriginalUri, Path, RawQuery, State};
@@ -305,28 +305,20 @@ pub async fn apply_smpp_delivery_receipt(
         return Ok(false);
     };
     let error_code = receipt.err.as_deref().filter(|err| *err != "000");
-    let status_message = format!(
-        "SMPP delivery receipt: {}{}. Message ID: {}",
+    let code = error_code.map(|err| format!(" (err: {err})"));
+    let said = format!(
+        "SMPP delivery receipt: {}{}",
         receipt.stat,
-        error_code
-            .map(|err| format!(" (err: {err})"))
-            .unwrap_or_default(),
-        receipt.message_id
+        code.unwrap_or_default()
     );
+    let status_message = format!("{said}. Message ID: {}", receipt.message_id);
     let report = ProviderReport {
         message: Some(&status_message),
+        why: Some(&said),
         error_code,
         ..ProviderReport::new(receipt.status, DeliveryProvider::Smpp, config)
     };
     take_sms_report(store, &log, &report).await?;
-    // Delivered: the page's notification says the SMSC delivered it (`recordProviderReport`).
-    if receipt.status == "Delivered" {
-        if let Some(timeline_id) = log.user_on_call_log_timeline_id.as_deref() {
-            store
-                .record_on_call_timeline_provider_report(timeline_id, "Sent", &status_message)
-                .await?;
-        }
-    }
     Ok(true)
 }
 
@@ -722,8 +714,9 @@ pub async fn handle_plivo_answer_webhook(
 
 /// What a call says whose answer is no longer kept, from its words.
 fn plivo_xml_of(words: Option<Value>) -> String {
+    let nothing_known = || build_plivo_voice_xml(&words_of_an_unknown_call(), None, None);
     let Some(call_data) = words else {
-        return FALLBACK_PLIVO_XML.to_owned();
+        return nothing_known();
     };
     let voice = call_data.get("voice").and_then(Value::as_str);
     let language = call_data.get("language").and_then(Value::as_str);
@@ -737,7 +730,7 @@ fn plivo_xml_of(words: Option<Value>) -> String {
     } else if let Some(words) = words {
         build_plivo_voice_xml(&words, voice, language)
     } else {
-        FALLBACK_PLIVO_XML.to_owned()
+        nothing_known()
     }
 }
 
@@ -976,7 +969,7 @@ pub async fn handle_sinch_voice_callback(
 
     // ACE / ICE: return SVAML `runMenu` DTMF instruction when the call carries a Gather step,
     // otherwise speak the alert message and hang up (`A4-T3-16`).
-    let mut spoken = "OneUptime alert notification.".to_owned();
+    let mut spoken = words_of_an_unknown_call();
     let mut dtmf_svaml: Option<Value> = None;
     if let Some(store) = &state.data_store {
         // The call is on the line, and is told this much rather than nothing.
@@ -1073,26 +1066,29 @@ pub async fn handle_sip_voice_gateway_status_callback(
         .and_then(|v| v.get("dtmfDigit").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let composed_message = Some(sip_voice_gateway_status_message(
+    let mut message = sip_voice_gateway_status_message(
         parsed.as_ref(),
         raw_status,
         sip_code.as_deref(),
         dtmf_digit,
-    ));
-
-    if let (Some(digit), Some(tid)) = (dtmf_digit, log.user_on_call_log_timeline_id.as_deref()) {
-        if matches!(digit, "1" | "2" | "3") {
-            store
-                .apply_on_call_keypad_digit(tid, digit)
-                .await
-                .map_err(|error| not_taken(&headers, &error))?;
+    );
+    if let (Some(digit), Some(page)) = (dtmf_digit, log.user_on_call_log_timeline_id.as_deref()) {
+        let failed = |error: DbError| not_taken(&headers, &error);
+        if digit == "3" {
+            let refused = store.resolve_record_of_page(page).await.map_err(failed)?;
+            if let Some(why) = refused {
+                message.push_str(&format!(" Not resolved: {why}"));
+            }
+        } else {
+            let answered = store.apply_on_call_keypad_digit(page, digit).await;
+            answered.map_err(failed)?;
         }
     }
 
     if let Some(status) = map_sip_voice_gateway_outcome(raw_status) {
         let config = provider_config_of_query(query.as_deref());
         let report = ProviderReport {
-            message: composed_message.as_deref(),
+            message: Some(&message),
             error_code: sip_code.as_deref(),
             ..ProviderReport::new(status, DeliveryProvider::SipVoiceGateway, config)
         };

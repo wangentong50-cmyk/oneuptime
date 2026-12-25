@@ -1,6 +1,6 @@
 use super::*;
+use crate::no_answer::WhyNoAnswer;
 use ou_runtime::job_places::WaitsOutside;
-use rustls::CertificateError as Problem;
 
 // ============================================================================
 // 6. UnifiedPush RFC 8291 + RFC 8188 (`aes128gcm`) using `aws-lc-rs`
@@ -333,33 +333,20 @@ pub async fn send_unified_push(
     let builder = trusting_process_roots(Client::builder())
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(15));
+    let who = "The UnifiedPush server";
     let client = pinned_client(builder, &validated, resolved_ips)
         .build()
-        .map_err(transport_error)?;
-    let resp = client
-        .post(validated)
-        .header(http::header::CONTENT_ENCODING, "aes128gcm")
-        .header(http::header::CONTENT_TYPE, "application/octet-stream")
-        .header("ttl", "86400")
-        .header("urgency", urgency)
-        .body(ciphertext)
-        .send()
-        .outside()
-        .await
-        .map_err(transport_error)?;
-    let code = resp.status().as_u16();
-    if (200..300).contains(&code) {
-        Ok(PushEndpointOutcome::Delivered)
-    } else if code == 404 || code == 410 {
-        Ok(PushEndpointOutcome::UnverifySubscription(code))
-    } else {
-        let body = read_bounded_body(resp, WEBHOOK_MAX_RESPONSE_BYTES).await;
-        Err(MessagingError::Provider {
-            provider: "UnifiedPush".to_owned(),
-            status_code: code,
-            message: body,
-        })
-    }
+        .map_err(|error| not_answered(who, error))?;
+    let request = || {
+        client
+            .post(validated.clone())
+            .header(http::header::CONTENT_ENCODING, "aes128gcm")
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .header("ttl", "86400")
+            .header("urgency", urgency)
+            .body(ciphertext.clone())
+    };
+    push_to_endpoint("UnifiedPush", who, request).await
 }
 
 // ============================================================================
@@ -385,14 +372,24 @@ pub struct SignedWebhookDelivery {
 
 /// User-Agent of every outgoing webhook (Node `WebhookService.ts`).
 pub const WEBHOOK_USER_AGENT: &str = "OneUptime-Webhook/1.0";
+/// What a message calls the server a webhook goes to.
+const WEBHOOK_ENDPOINT: &str = "Webhook endpoint";
 /// Longest webhook body sent, in characters (UTF-16 code units, as Node's `.length`).
 pub const MAX_WEBHOOK_BODY_LENGTH: usize = 200_000;
 /// Most of a webhook answer's body read, in bytes (`WEBHOOK_MAX_RESPONSE_BYTES`, 1 MiB).
 pub const WEBHOOK_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// How long one webhook attempt waits for its answer (`WEBHOOK_REQUEST_TIMEOUT_MS`).
 pub(super) const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the webhook of a person or a project waits before it is sent a second time, and a
+/// third (Node's `WebhookRetryPolicy`): a restart, or a load balancer that has nobody to ask for
+/// a moment, is over by then.
+pub const WEBHOOK_RETRY_DELAYS: [Duration; 2] = WayOut::Webhook.tries().waits();
+/// The same of a service the installation runs itself, a custom channel or its gateway for calls
+/// and SMS, which is often how a page reaches a phone at all (`SIGNED_WEBHOOK_RETRY_DELAYS_MS`).
+pub const OWN_SERVICE_RETRY_DELAYS: [Duration; 2] = WayOut::OwnService.tries().waits();
 /// Longest wait a receiver's `Retry-After` may ask for (`WEBHOOK_MAX_RETRY_AFTER_MS`).
-pub(super) const WEBHOOK_MAX_RETRY_AFTER_MS: i64 = 5_000;
+pub(super) const WEBHOOK_MAX_RETRY_AFTER_MS: i64 =
+    WayOut::Webhook.tries().longest_wait.as_millis() as i64;
 
 /// Whether an answer is worth sending the webhook again for: `429` or `500..=599`
 /// (`isRetryableWebhookStatusCode`).
@@ -594,10 +591,10 @@ pub(super) fn read_retry_after(headers: &HeaderMap) -> Option<Duration> {
 /// validated and DNS-pinned via `ou-http-kit` (`SsrfPolicy` + `pinned_client`).
 ///
 /// Up to 3 attempts. An answer of `429` or `5xx` is tried again after the wait its
-/// `Retry-After` asks for (at most 5s) or else `retry_delays` (`[1s, 2s]`). A request
-/// that never reached the receiver (its connection was refused) is tried again after
-/// `retry_delays`; a timeout, a reset or a hang-up may come after the receiver took the
-/// event, and is never tried again (#12947).
+/// `Retry-After` asks for (at most 5s) or else `retry_delays` ([`WEBHOOK_RETRY_DELAYS`]
+/// outside of tests). A request that never reached the receiver (its connection was refused)
+/// is tried again after `retry_delays`; a timeout, a reset or a hang-up may come after the
+/// receiver took the event, and is never tried again (#12947).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_signed_webhook(
     policy: &SsrfPolicy,
@@ -620,6 +617,33 @@ pub async fn send_signed_webhook(
     )
     .await
     .map(|checked| checked.delivery)
+}
+
+/// [`send_signed_webhook`] to a custom channel, as Node's `SignedWebhookPost` sends to one: it
+/// is the installation's own service, and a page twice is better than none. So whatever kept it
+/// from answering, and an answer of `408`, is tried again too, and never sooner than
+/// `retry_delays` ([`OWN_SERVICE_RETRY_DELAYS`] outside of tests).
+pub(crate) async fn send_to_custom_channel(
+    policy: &SsrfPolicy,
+    raw_url: &str,
+    resolved_ips: Vec<IpAddr>,
+    secret: Option<&str>,
+    event_type: &str,
+    payload: &Value,
+    retry_delays: [Duration; 2],
+) -> Result<CheckedWebhookDelivery, MessagingError> {
+    send_signed_post(SignedPost {
+        policy,
+        raw_url,
+        resolved_ips,
+        secret,
+        event_type: Some(event_type),
+        payload,
+        retry_delays,
+        check: &WebhookCertificateCheck::AsEveryRequest,
+        to: Receiver::CustomChannel,
+    })
+    .await
 }
 
 /// How a webhook's receiver's certificate is checked, for one request (a playbook's Send Webhook
@@ -653,51 +677,46 @@ pub enum CertificateRefusal {
 }
 
 /// A webhook sent with its receiver's certificate checked as asked: what became of it, and why
-/// the certificate was refused, when it was.
+/// the receiver gave no answer, when it gave none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedWebhookDelivery {
     /// What became of it.
     pub delivery: SignedWebhookDelivery,
-    /// Why the receiver's certificate was refused, when that is why it was not sent.
-    pub certificate_refusal: Option<CertificateRefusal>,
+    /// Why the receiver did not answer the last time it was asked.
+    pub no_answer: Option<WhyNoAnswer>,
 }
 
-/// Why `error` refused the receiver's certificate, when it did: the TLS error somewhere in its
-/// chain of causes. An I/O error's cause is the error it carries - its `source` is that error's
-/// own cause, which would skip it - so the chain is followed into it.
+impl CheckedWebhookDelivery {
+    /// Why the receiver's certificate was refused, when that is why it was not sent.
+    pub fn certificate_refusal(&self) -> Option<&CertificateRefusal> {
+        match &self.no_answer {
+            Some(WhyNoAnswer::Certificate(refusal)) => Some(refusal),
+            _ => None,
+        }
+    }
+}
+
+/// Why `error` refused the receiver's certificate, when it did.
 pub(crate) fn certificate_refusal_of(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<CertificateRefusal> {
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(current) = cause {
-        if let Some(rustls::Error::InvalidCertificate(problem)) =
-            current.downcast_ref::<rustls::Error>()
-        {
-            return Some(match problem {
-                Problem::UnknownIssuer => CertificateRefusal::Untrusted,
-                Problem::Expired | Problem::ExpiredContext { .. } => CertificateRefusal::Expired,
-                Problem::NotValidYet | Problem::NotValidYetContext { .. } => {
-                    CertificateRefusal::NotYetValid
-                }
-                Problem::NotValidForName | Problem::NotValidForNameContext { .. } => {
-                    CertificateRefusal::ForAnotherHost
-                }
-                Problem::Revoked => CertificateRefusal::NotVerified("CERT_REVOKED"),
-                Problem::BadSignature => CertificateRefusal::NotVerified("CERT_SIGNATURE_FAILURE"),
-                Problem::InvalidPurpose | Problem::InvalidPurposeContext { .. } => {
-                    CertificateRefusal::NotVerified("INVALID_PURPOSE")
-                }
-                _ => CertificateRefusal::NotVerified("CERT_REJECTED"),
-            });
-        }
-        cause = match current.downcast_ref::<std::io::Error>() {
-            Some(io) => io
-                .get_ref()
-                .map(|carried| carried as &(dyn std::error::Error + 'static)),
-            None => current.source(),
-        };
+    if certificate_name_mismatch(error).is_some() {
+        return Some(CertificateRefusal::ForAnotherHost);
     }
-    None
+    Some(match certificate_problem(error)? {
+        CertificateProblem::SelfSigned
+        | CertificateProblem::FirstUnverified
+        | CertificateProblem::SelfSignedInChain
+        | CertificateProblem::IssuerUnknown => CertificateRefusal::Untrusted,
+        CertificateProblem::Expired => CertificateRefusal::Expired,
+        CertificateProblem::NotYetValid => CertificateRefusal::NotYetValid,
+        CertificateProblem::Other { code, words } => match code {
+            "UNABLE_TO_GET_ISSUER_CERT" | "CERT_UNTRUSTED" => CertificateRefusal::Untrusted,
+            // Node's code for what it had none for.
+            "UNSPECIFIED" => CertificateRefusal::NotVerified(words),
+            _ => CertificateRefusal::NotVerified(code),
+        },
+    })
 }
 
 /// Reads at most `limit` bytes of `resp`'s body, decoded lossily as UTF-8, stopping once `limit`
@@ -729,6 +748,75 @@ pub async fn send_signed_webhook_checked(
     retry_delays: [Duration; 2],
     check: &WebhookCertificateCheck,
 ) -> Result<CheckedWebhookDelivery, MessagingError> {
+    send_signed_post(SignedPost {
+        policy,
+        raw_url,
+        resolved_ips,
+        secret,
+        event_type,
+        payload,
+        retry_delays,
+        check,
+        to: Receiver::Webhook,
+    })
+    .await
+}
+
+/// Who a signed post goes to, which decides what is sent again, and when.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Receiver {
+    /// The webhook of a person or a project.
+    Webhook,
+    /// A custom channel of the installation.
+    CustomChannel,
+}
+
+impl Receiver {
+    /// Whether one that answered `code` is asked again.
+    const fn may_take_it_after(self, code: u16) -> bool {
+        is_retryable_webhook_status(code) || (matches!(self, Self::CustomChannel) && code == 408)
+    }
+
+    /// Whether one that did not answer, for `error`, is asked again.
+    fn may_take_it_after_no_answer(self, error: &reqwest::Error) -> bool {
+        self == Self::CustomChannel || error.is_connect()
+    }
+
+    /// How long it is left alone when `delay` is due and its `Retry-After` asked for `asked`.
+    fn wait(self, delay: Duration, asked: Option<Duration>) -> Duration {
+        match (asked, self) {
+            (None, _) => delay,
+            (Some(asked), Self::Webhook) => asked,
+            (Some(asked), Self::CustomChannel) => asked.max(delay),
+        }
+    }
+}
+
+/// A signed post, and how it is made.
+struct SignedPost<'a> {
+    policy: &'a SsrfPolicy,
+    raw_url: &'a str,
+    resolved_ips: Vec<IpAddr>,
+    secret: Option<&'a str>,
+    event_type: Option<&'a str>,
+    payload: &'a Value,
+    retry_delays: [Duration; 2],
+    check: &'a WebhookCertificateCheck,
+    to: Receiver,
+}
+
+async fn send_signed_post(post: SignedPost<'_>) -> Result<CheckedWebhookDelivery, MessagingError> {
+    let SignedPost {
+        policy,
+        raw_url,
+        resolved_ips,
+        secret,
+        event_type,
+        payload,
+        retry_delays,
+        check,
+        to,
+    } = post;
     let validated = policy
         .validate_url_and_ips(raw_url, &resolved_ips)
         .map_err(|e| MessagingError::SsrfBlocked(e.to_string()))?;
@@ -785,7 +873,7 @@ pub async fn send_signed_webhook_checked(
     // Never a client that is not pinned: a build failure fails the send.
     let client = pinned_client(builder, &validated, resolved_ips)
         .build()
-        .map_err(transport_error)?;
+        .map_err(|error| not_answered(WEBHOOK_ENDPOINT, error))?;
 
     let mut delivery = SignedWebhookDelivery {
         delivered: false,
@@ -794,7 +882,7 @@ pub async fn send_signed_webhook_checked(
         error: None,
         response_body: None,
     };
-    let mut certificate_refusal = None;
+    let mut unanswered;
     loop {
         delivery.attempts += 1;
         let retry_after = match client
@@ -817,11 +905,12 @@ pub async fn send_signed_webhook_checked(
                     delivery.error = None;
                     return Ok(CheckedWebhookDelivery {
                         delivery,
-                        certificate_refusal: None,
+                        no_answer: None,
                     });
                 }
+                unanswered = None;
                 delivery.error = Some(format!("HTTP {code}"));
-                if !is_retryable_webhook_status(code) {
+                if !to.may_take_it_after(code) {
                     break;
                 }
                 retry_after
@@ -829,21 +918,29 @@ pub async fn send_signed_webhook_checked(
             Err(err) => {
                 delivery.status_code = None;
                 delivery.response_body = None;
-                delivery.error = Some(err.to_string());
-                certificate_refusal = certificate_refusal_of(&err);
-                if !err.is_connect() || certificate_refusal.is_some() {
+                let is_asked_again =
+                    certificate_refusal_of(&err).is_none() && to.may_take_it_after_no_answer(&err);
+                unanswered = Some(err);
+                if !is_asked_again {
                     break;
                 }
                 None
             }
         };
-        let Some(&backoff) = retry_delays.get(delivery.attempts as usize - 1) else {
+        let Some(&delay) = retry_delays.get(delivery.attempts as usize - 1) else {
             break;
         };
-        tokio::time::sleep(retry_after.unwrap_or(backoff)).await;
+        tokio::time::sleep(to.wait(delay, retry_after))
+            .outside()
+            .await;
+    }
+    let no_answer = unanswered.as_ref().map(WhyNoAnswer::of);
+    if let Some(error) = unanswered {
+        let why = not_reached(WEBHOOK_ENDPOINT, error);
+        delivery.error = Some(tried(&why, delivery.attempts));
     }
     Ok(CheckedWebhookDelivery {
         delivery,
-        certificate_refusal,
+        no_answer,
     })
 }

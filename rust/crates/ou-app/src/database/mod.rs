@@ -28,6 +28,7 @@ mod metrics_behind;
 
 pub use hooks::*;
 pub use metrics_behind::MetricsBehind;
+pub(crate) use metrics_behind::Work;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -496,6 +497,8 @@ pub(super) struct HookRelays {
     pub(super) keypad_answers: ou_notifications::on_call_answers::OnCallKeypadAnswersRelay,
     /// What works out who is on call for the notification routes (the incidents domain fills it).
     pub(super) on_call_duty: ou_notifications::on_call_duty::OnCallDutyRelay,
+    /// What pages people for somebody who asks for it in a chat (the incidents domain fills it).
+    pub(super) on_call_pages: ou_notifications::on_call_pages::OnCallPagesRelay,
     /// What tells a record's feed when an on-call run starts, leaves waiting, or ends from a
     /// crate outside `ou-domain-incidents` (`ou-notifications`, `ou-monitor`, `ou-ai`).
     pub(super) on_call_run_feed: OnCallRunFeedRelay,
@@ -589,7 +592,7 @@ fn postmortem_note_written_elsewhere(
     Arc::new(
         move |project_id: String, incident_id: String, note: String| {
             let (pool, bus) = (pool.clone(), bus.clone());
-            tokio::spawn(async move {
+            ou_runtime::requests::spawn(async move {
                 let store = PgPostmortemDocumentStore::new(pool);
                 if let Err(error) = publish_external_postmortem_change(
                     &store,
@@ -683,7 +686,8 @@ pub(super) fn register_model_hooks_inner(
     ou_domain_platform::public_form::register_form_template_hooks(registry)?;
     // `ou_model_hooks` owns the primary `"Monitor"` hook slot; attach
     // `MonitorLifecycleHooks` via `register_additional` so both run in order.
-    registry.register_additional("Monitor", Arc::new(MonitorLifecycleHooks))?;
+    let lifecycle = MonitorLifecycleHooks::new(deps.dashboard_url.clone());
+    registry.register_additional("Monitor", Arc::new(lifecycle))?;
     let status_locks: Arc<dyn DistributedLock> = match &relays.status_locks {
         Some(locks) => Arc::clone(locks) as Arc<dyn DistributedLock>,
         None => Arc::new(LocalCacheBackend::new(1_000)),
@@ -1018,23 +1022,24 @@ fn announced_status_page_writes(
     Ok(generations)
 }
 
-/// Has the rows ClickHouse stores for this server read for the milestones of their projects, and
-/// for which projects the security pipelines have something to do. Returns what notes the
-/// latter; none without a Valkey.
+/// Has the telemetry somebody sends read for the milestones of its projects, and all rows
+/// ClickHouse stores for this server for which projects the security pipelines have something to
+/// do. Returns what notes the latter; none without a Valkey.
 fn observe_stored_rows(
     datastores: &Datastores,
     milestones: &Arc<ProjectMilestones>,
 ) -> Option<SecurityDataArrivals> {
+    let clickhouse = &datastores.clickhouse;
+    let milestones = Arc::clone(milestones);
+    clickhouse.set_received_telemetry_observer(Arc::new(move |table: &str, rows: &[u8]| {
+        milestones.note_clickhouse_insert(table, rows);
+    }));
     let arrivals = datastores.cache.clone().map(SecurityDataArrivals::new);
-    let (milestones, noted) = (Arc::clone(milestones), arrivals.clone());
-    datastores
-        .clickhouse
-        .set_insert_observer(Arc::new(move |table: &str, rows: &[u8]| {
-            milestones.note_clickhouse_insert(table, rows);
-            if let Some(noted) = &noted {
-                noted.note(table, rows);
-            }
+    if let Some(noted) = arrivals.clone() {
+        clickhouse.set_insert_observer(Arc::new(move |table: &str, rows: &[u8]| {
+            noted.note(table, rows);
         }));
+    }
     arrivals
 }
 
@@ -1558,6 +1563,12 @@ impl AppDatabase {
         self.relays.on_call_duty.clone()
     }
 
+    /// What pages people for somebody who asks for it in a chat. The incidents domain fills it
+    /// once it is built.
+    pub fn on_call_pages(&self) -> ou_notifications::on_call_pages::OnCallPagesRelay {
+        self.relays.on_call_pages.clone()
+    }
+
     /// What tells a record's feed about an on-call run from crates outside `ou-domain-incidents`
     /// (`ou-notifications`, `ou-monitor`, `ou-ai`, and worker follow-ups), and starts a run they
     /// wrote or let go of: filled with the incidents domain's
@@ -1576,6 +1587,12 @@ impl AppDatabase {
     /// the runs a record's changes write.
     pub fn set_run_starter(&self, starter: Arc<RunStarter>) {
         self.relays.run_starter.fill(starter);
+    }
+
+    /// What pages an on-call run's first level, for the job that starts what a record's change
+    /// did not: filled as the model hooks' is.
+    pub(crate) fn run_starter(&self) -> RunStarterRelay {
+        self.relays.run_starter.clone()
     }
 
     /// Hands the work on incidents' call transcripts to the model hooks: an incident's call that
@@ -1650,6 +1667,10 @@ impl AppDatabase {
             (
                 "knows_who_is_on_call",
                 self.relays.on_call_duty.get().is_some(),
+            ),
+            (
+                "pages_from_chats",
+                self.relays.on_call_pages.get().is_some(),
             ),
             (
                 "takes_back_call_transcripts",

@@ -8,6 +8,14 @@
 mod calendar;
 mod delivery;
 mod loading;
+mod on_its_way;
+mod page_call;
+mod page_facts;
+mod test_page_facts;
+mod undelivered;
+mod waiting;
+mod webhook_page;
+mod without_rule;
 
 pub use calendar::{
     normalize_external_calendar_link, parse_calendar_read_error, parse_ics_holidays,
@@ -16,13 +24,18 @@ pub use calendar::{
     MAX_EXTERNAL_CALENDAR_LINK_LENGTH, MAX_HOLIDAY_CALENDAR_BYTES, MAX_HOLIDAY_CALENDAR_REDIRECTS,
 };
 pub(crate) use delivery::LaterRule;
+pub(crate) use on_its_way::sent_right_now;
+pub(crate) use waiting::{waits_for_its_next_try, DueAgain, NOT_KNOWN_YET, NOT_SENT_YET};
 
+use crate::escalation::ON_CALL_PAGE_SENT_STATUS_MESSAGE;
 use crate::page_links::short_link_url;
+use crate::paging_feed::text::STEP_NOTIFICATION_SENT;
 use crate::paging_feed::PagingFeed;
 use crate::pg::pg_err;
+use crate::readiness::{PersonReadiness, SetupReminder};
 use crate::schedule_math::HolidayDates;
 use crate::state::{
-    DispatchPageOutcome, DomainError, HolidayCalendarRecord, NotificationDispatcher, WhyNotSent,
+    DispatchPageOutcome, DomainError, HolidayCalendarRecord, NotificationDispatcher,
     SETUP_REMINDER_NOT_SENT_MESSAGE,
 };
 use crate::twilio::TwilioAccountSource;
@@ -66,7 +79,7 @@ use ou_notifications::slack::SlackClient;
 use ou_notifications::teams::{MicrosoftTeamsClient, MicrosoftTeamsCloud};
 use ou_notifications::voice_sms::AlternativeTelephonyDispatcher;
 use ou_runtime::app_metrics::notification::TriggerType;
-use ou_workers::user_notifications::{ChannelDispatcher, NotificationAbout, SendResultObserver};
+use ou_workers::user_notifications::{ChannelDispatcher, NotificationAbout};
 use rand::Rng;
 use serde_json::{json, Map};
 use sqlx::postgres::PgRow;
@@ -75,6 +88,12 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use uuid::Uuid;
+use waiting::FeedOfSendResults;
+use without_rule::Fallback;
+
+/// The kinds of rule that are for a page, whether its severity is an incident's or an alert's,
+/// and the severity.
+type RuleScope = (Vec<&'static str>, bool, Option<Uuid>);
 
 type UserPushRow = (
     Uuid,
@@ -98,9 +117,6 @@ struct PushLogEntry<'a> {
     about: &'a NotificationAbout,
 }
 
-/// Subject used when sending an on-call setup reminder email.
-pub const SETUP_REMINDER_SUBJECT: &str = "Finish setting up your on-call notifications";
-
 /// Default Slack Web API base URL.
 const DEFAULT_SLACK_API_BASE_URL: &str = "https://slack.com/api";
 
@@ -114,6 +130,9 @@ const PAGE_RULE_TYPES: [&str; 4] = [
 
 /// GlobalConfig singleton row ID (`ObjectID.getZeroObjectID()`).
 const GLOBAL_CONFIG_ID: Uuid = Uuid::nil();
+
+/// What the run's line says of a page that went out.
+const SENT_LINE: (&str, &str) = (STEP_NOTIFICATION_SENT, ON_CALL_PAGE_SENT_STATUS_MESSAGE);
 
 /// What a page says whose person's first rule comes later.
 pub(crate) const WAITING_FOR_LATER_RULES_MESSAGE: &str =
@@ -154,19 +173,6 @@ pub struct LiveNotificationDispatcher {
     milestones: Option<Arc<ProjectMilestones>>,
 }
 
-/// Tells the feed of a run's pages of each send result a [`ChannelDispatcher`] writes.
-#[derive(Debug)]
-struct FeedOfSendResults(PagingFeed);
-
-#[async_trait]
-impl SendResultObserver for FeedOfSendResults {
-    async fn send_result_written(&self, timeline_id: Uuid, status: &str, status_before: &str) {
-        self.0
-            .notification_status_written(timeline_id, status, Some(status_before))
-            .await;
-    }
-}
-
 impl fmt::Debug for LiveNotificationDispatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveNotificationDispatcher")
@@ -180,13 +186,19 @@ impl fmt::Debug for LiveNotificationDispatcher {
 
 /// What a page sends its person, and when.
 enum PagePlan<'a> {
-    /// Nothing, now or later.
-    Nothing(WhyNotSent),
     /// What is `due` as the page starts, and later what the rules left say.
-    Send {
+    Rules {
         due: Vec<DueRule<'a>>,
         has_rules_left: bool,
     },
+    /// None of their rules is for it: it goes to the methods they verified.
+    Fallback(DueRule<'a>),
+    /// None of their rules is for it, and the project does not fall back on people's methods.
+    FallbackOff,
+    /// None of their rules is for it, and they verified no method.
+    NoMethod,
+    /// They chose not to be paged for records like this one.
+    OptedOut,
 }
 
 /// A rule of the person that is due as their page starts, or their fallback, and the methods it
@@ -356,8 +368,10 @@ impl LiveNotificationDispatcher {
             dispatcher = dispatcher.with_twilio_base_url(base.clone());
         }
         if let Some(feed) = &self.paging_feed {
-            dispatcher =
-                dispatcher.with_send_result_observer(Arc::new(FeedOfSendResults(feed.clone())));
+            dispatcher = dispatcher.with_send_result_observer(Arc::new(FeedOfSendResults {
+                feed: feed.clone(),
+                told_before: HashSet::new(),
+            }));
         }
         dispatcher
     }
@@ -540,11 +554,11 @@ impl LiveNotificationDispatcher {
     async fn plan_page_rule_deliveries<'a>(
         &self,
         page: &LoadedPageRow,
+        (rule_types, is_incident_sev, severity_id): &RuleScope,
         available_methods: &'a [DispatchTargetMethod],
         eval_policy: UserRuleEvaluationPolicy,
         disable_fallback: bool,
     ) -> Result<PagePlan<'a>, sqlx::Error> {
-        let (rule_types, is_incident_sev, severity_id) = self.resolve_rule_scope(page).await?;
         let method_lookup: HashMap<(DispatchChannel, Uuid), &DispatchTargetMethod> =
             available_methods
                 .iter()
@@ -571,11 +585,12 @@ impl LiveNotificationDispatcher {
         )
         .bind(page.project_id)
         .bind(page.user_id)
-        .bind(&rule_types)
+        .bind(rule_types)
         .fetch_all(&self.pool)
         .await?;
 
         let mut matched_any_live_rule = false;
+        let mut has_opted_out = false;
         let mut has_delayed_or_repeating_rules = false;
         let mut due: Vec<DueRule<'a>> = Vec::new();
         let mut seen: HashSet<(DispatchChannel, Uuid)> = HashSet::new();
@@ -588,12 +603,13 @@ impl LiveNotificationDispatcher {
             let push_level: Option<String> = rule.try_get("pushNotificationLevel").ok().flatten();
             let inc_sev: Option<Uuid> = rule.try_get("incidentSeverityId").ok().flatten();
             let alert_sev: Option<Uuid> = rule.try_get("alertSeverityId").ok().flatten();
-            let rule_sev = if is_incident_sev { inc_sev } else { alert_sev };
-            if !is_rule_for_severity(severity_id, rule_sev) {
+            let rule_sev = if *is_incident_sev { inc_sev } else { alert_sev };
+            if !is_rule_for_severity(*severity_id, rule_sev) {
                 continue;
             }
             if is_opted_out(Some(opt_out)) {
-                return Ok(PagePlan::Nothing(WhyNotSent::OptedOut));
+                has_opted_out = true;
+                continue;
             }
             let candidates = [
                 (
@@ -673,10 +689,14 @@ impl LiveNotificationDispatcher {
 
         // Zero-rule fallback via Node's `choose_fallback_methods` (#14110).
         // Respects `Project.disableOnCallNotificationFallback` for both live and test pages
-        // (`UserOnCallLogService.handleNoMatchingNotificationRule`).
+        // (`UserOnCallLogService.handleNoMatchingNotificationRule`). A rule of theirs counts for
+        // more than an opt-out beside it.
         if !matched_any_live_rule {
+            if has_opted_out {
+                return Ok(PagePlan::OptedOut);
+            }
             if disable_fallback {
-                return Ok(PagePlan::Nothing(WhyNotSent::NoRule));
+                return Ok(PagePlan::FallbackOff);
             }
             let fallback_targets = self
                 .select_zero_rule_fallback(
@@ -687,17 +707,17 @@ impl LiveNotificationDispatcher {
                 )
                 .await?;
             if fallback_targets.is_empty() {
-                return Ok(PagePlan::Nothing(WhyNotSent::NoMethod));
+                return Ok(PagePlan::NoMethod);
             }
-            due.push(DueRule {
+            return Ok(PagePlan::Fallback(DueRule {
                 claim: FALLBACK_CLAIM_KEY.to_string(),
                 rule_id: None,
                 push_level: None,
                 methods: fallback_targets,
-            });
+            }));
         }
 
-        Ok(PagePlan::Send {
+        Ok(PagePlan::Rules {
             due,
             has_rules_left: has_delayed_or_repeating_rules,
         })
@@ -715,7 +735,7 @@ impl LiveNotificationDispatcher {
             .load_page_row(project_id, execution_log_id, user_id)
             .await?
         else {
-            return Ok(DispatchPageOutcome::NotSent(WhyNotSent::NotDelivered));
+            return Ok(DispatchPageOutcome::NotSent);
         };
         // A page that starts now (`startUserNotificationRulesExecution`), not one promoted
         // from another policy's page, whose person was added as that one paged them.
@@ -746,21 +766,46 @@ impl LiveNotificationDispatcher {
         let available_methods = self
             .load_user_methods(page.project_id, page.user_id, eval_policy)
             .await?;
-        let (due, mut has_rules_left) = match self
-            .plan_page_rule_deliveries(page, &available_methods, eval_policy, disable_fallback)
-            .await?
-        {
-            PagePlan::Nothing(why) => return Ok(DispatchPageOutcome::NotSent(why)),
-            PagePlan::Send {
+        let scope = self.resolve_rule_scope(page).await?;
+        let plan = self
+            .plan_page_rule_deliveries(
+                page,
+                &scope,
+                &available_methods,
+                eval_policy,
+                disable_fallback,
+            )
+            .await?;
+        let (due, mut has_rules_left, fallback) = match plan {
+            PagePlan::Rules {
                 due,
                 has_rules_left,
-            } => (due, has_rules_left),
+            } => (due, has_rules_left, None),
+            PagePlan::Fallback(rule) => {
+                let mut channels: Vec<_> = rule.methods.iter().map(|m| m.channel.name()).collect();
+                channels.dedup();
+                (vec![rule], false, Some(Fallback::To(channels)))
+            }
+            PagePlan::FallbackOff => {
+                self.note_fallback(page, &scope, Fallback::SwitchedOff)
+                    .await?;
+                return Ok(DispatchPageOutcome::NotSent);
+            }
+            PagePlan::NoMethod => {
+                self.note_fallback(page, &scope, Fallback::NoMethod).await?;
+                return Ok(DispatchPageOutcome::NotSent);
+            }
+            PagePlan::OptedOut => {
+                self.note_opt_out(page, &scope).await?;
+                return Ok(DispatchPageOutcome::NotSent);
+            }
         };
         if due.is_empty() {
             self.note_page(
                 page,
                 UserOnCallPageStatus::Executing,
                 WAITING_FOR_LATER_RULES_MESSAGE,
+                SENT_LINE,
             )
             .await?;
             return Ok(DispatchPageOutcome::WaitingForDelayedRules);
@@ -804,19 +849,24 @@ impl LiveNotificationDispatcher {
         }
         self.send_behind(to_send, notifications).await;
 
-        let (status, message) = if has_rules_left {
-            (
-                UserOnCallPageStatus::Executing,
-                "Immediate notification rules executed; delayed rules pending.",
-            )
+        let noted = if let Some(fallback) = fallback {
+            self.note_fallback(page, &scope, fallback).await
         } else {
-            (
-                UserOnCallPageStatus::Completed,
-                "All notification rules executed.",
-            )
+            let (status, message) = if has_rules_left {
+                (
+                    UserOnCallPageStatus::Executing,
+                    "Immediate notification rules executed; delayed rules pending.",
+                )
+            } else {
+                (
+                    UserOnCallPageStatus::Completed,
+                    "All notification rules executed.",
+                )
+            };
+            self.note_page(page, status, message, SENT_LINE).await
         };
         // The page went out: a note of it that cannot be written does not send it again.
-        if let Err(error) = self.note_page(page, status, message).await {
+        if let Err(error) = noted {
             tracing::error!(
                 user_on_call_log_id = %page.user_on_call_log_id,
                 %error,
@@ -878,7 +928,7 @@ impl NotificationDispatcher for LiveNotificationDispatcher {
             Uuid::parse_str(execution_log_id.trim()),
             Uuid::parse_str(user_id.trim()),
         ) else {
-            return Ok(DispatchPageOutcome::NotSent(WhyNotSent::NotDelivered));
+            return Ok(DispatchPageOutcome::NotSent);
         };
         match self
             .start_page_of(project_id, execution_log_id, user_id, message)
@@ -903,7 +953,7 @@ impl NotificationDispatcher for LiveNotificationDispatcher {
     async fn dispatch_setup_reminder(
         &self,
         project_id: &str,
-        user_id: &str,
+        person: &PersonReadiness,
     ) -> Result<(), DomainError> {
         let Some(mail) = &self.mail_service else {
             return Err(DomainError::ServiceUnavailable(
@@ -912,60 +962,28 @@ impl NotificationDispatcher for LiveNotificationDispatcher {
         };
         let project_uuid = Uuid::parse_str(project_id.trim())
             .map_err(|_| DomainError::BadData("Invalid project ID.".to_string()))?;
-        let user_uuid = Uuid::parse_str(user_id.trim())
-            .map_err(|_| DomainError::BadData("Invalid user ID.".to_string()))?;
-
-        let user_row: Option<(Option<String>, String)> = sqlx::query_as(
-            r#"SELECT "name", "email" FROM "User"
-               WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(user_uuid)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(pg_err("live_notifications"))?;
-        let Some((user_name, user_email)) = user_row else {
-            return Err(DomainError::NotFound("User not found.".to_string()));
-        };
-        let user_email = user_email.trim().to_string();
-        if user_email.is_empty() {
-            return Err(DomainError::BadData(
-                "This responder has no usable account email address.".to_string(),
-            ));
-        }
-
-        let project_name: String = sqlx::query_scalar(
+        let project_name: Option<String> = sqlx::query_scalar(
             r#"SELECT "name" FROM "Project"
                WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
         )
         .bind(project_uuid)
         .fetch_optional(&self.pool)
         .await
-        .map_err(pg_err("live_notifications"))?
-        .unwrap_or_else(|| "your project".to_string());
-
-        let greeting = user_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("there");
-        let mut vars = Map::new();
-        vars.insert("subject".to_string(), json!(SETUP_REMINDER_SUBJECT));
-        vars.insert(
-            "message".to_string(),
-            json!(format!(
-                "<p>Hi {},</p><p>Please finish setting up your on-call notification methods and rules in {} so on-call pages can reach you.</p>",
-                escape_html(greeting),
-                escape_html(&project_name),
-            )),
-        );
+        .map_err(pg_err("live_notifications"))?;
+        let project = (project_id, project_name.as_deref().unwrap_or_default());
+        let dashboard = format!("{}/dashboard", self.public_base_url);
+        let SetupReminder { subject, message } = SetupReminder::to(person, project, &dashboard);
 
         let email = OutgoingEmail {
-            to_email: user_email,
+            to_email: person.user_email.trim().to_string(),
             envelope: EmailEnvelope {
-                subject: SETUP_REMINDER_SUBJECT.to_string(),
+                subject: subject.clone(),
                 is_subject_literal: true,
                 template_type: Some("SimpleMessage.hbs".to_string()),
-                vars,
+                vars: Map::from_iter([
+                    ("subject".to_string(), json!(subject)),
+                    ("message".to_string(), json!(message)),
+                ]),
                 ..EmailEnvelope::default()
             },
             ..OutgoingEmail::default()
@@ -973,16 +991,16 @@ impl NotificationDispatcher for LiveNotificationDispatcher {
         let options = EmailSendOptions {
             project_id: Some(project_uuid.to_string()),
             about: EmailAbout {
-                user_id: Some(user_uuid.to_string()),
+                user_id: Some(person.user_id.clone()),
                 ..EmailAbout::default()
             },
             ..EmailSendOptions::default()
         };
 
         mail.send(&email, &options).await.map_err(|err| match err {
-            EmailSendError::BadData(m) => DomainError::BadData(m),
+            EmailSendError::BadData(m) | EmailSendError::NotNow(m) => DomainError::BadData(m),
             EmailSendError::ProjectBlocked(m) => DomainError::Forbidden(m),
-            _ => DomainError::ServiceUnavailable(SETUP_REMINDER_NOT_SENT_MESSAGE.to_string()),
+            other => DomainError::ServiceUnavailable(other.to_string()),
         })
     }
 
@@ -1448,11 +1466,13 @@ impl LoadedPageRow {
     }
 }
 
+#[derive(Debug, Clone, Default)]
 struct PageContent {
     project_name: String,
-    user_language: String,
-    call_voice: Option<String>,
     record_number: String,
+    /// The record's number on its own, and with the project's prefix.
+    number: Option<i32>,
+    number_with_prefix: Option<String>,
     record_title: String,
     record_description: String,
     root_cause: String,
@@ -1460,7 +1480,6 @@ struct PageContent {
     severity_color: String,
     state_name: String,
     state_color: String,
-    resources_affected: String,
     page_again_number: Option<i32>,
     page_message: Option<String>,
     is_observer_page: bool,

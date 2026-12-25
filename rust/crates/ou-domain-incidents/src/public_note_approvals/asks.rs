@@ -2,8 +2,8 @@
 //! `PublicNoteApprovalNotifications.askApprovers` and `WorkspacePublicNoteApproval.getAskMessage`).
 //!
 //! Each of them is told as their notification settings say: by email and push unless they chose
-//! otherwise. In Slack and Microsoft Teams they get the note itself with Approve and Reject on
-//! it; in Mattermost, whose messages carry no buttons here, the note and a link to it.
+//! otherwise. In Slack, Microsoft Teams and Mattermost they get the note itself with Approve and
+//! Reject on it; without a key to sign those with, the note and a link to it.
 
 use super::requests::{AskedBy, RequestKey};
 use super::waiting::{Note, Record};
@@ -36,7 +36,7 @@ const EVENT_REQUESTED: &str = "Send notification when a public note is waiting f
 
 /// `NotificationSettingEventType.SEND_PUBLIC_NOTE_APPROVAL_DECIDED_NOTIFICATION`: that of whoever
 /// sent the note.
-const EVENT_DECIDED: &str =
+pub(super) const EVENT_DECIDED: &str =
     "Send notification when a public note I sent for approval is approved or rejected";
 
 /// What an approval message's link to the note says.
@@ -63,7 +63,7 @@ struct Ask<'a> {
     step_label: String,
 }
 
-/// The message in Slack and Microsoft Teams, and what its buttons carry.
+/// The message in a chat, and what its buttons carry.
 struct ChatAsk {
     value: PublicNoteApprovalValue,
     blocks: Vec<PostBlock>,
@@ -126,20 +126,38 @@ impl Ask<'_> {
         ] {
             vars.insert(name.to_string(), Value::String(value));
         }
+        let subject = format!("Approval needed: public note on {label} - {title}");
         let push_title = format!("Approval needed: {label}");
         let push_body = format!("{what} on {label} ({title}) is waiting for your approval.");
+        // Where a message has no buttons, the note is a link away.
+        let mut without_buttons = match chat {
+            Some(chat) => chat.blocks.clone(),
+            None => vec![PostBlock::Markdown(
+                FeedMarkdown::builder()
+                    .lit("🔔 **")
+                    .text(&subject)
+                    .lit("**\n\n")
+                    .text(&push_body)
+                    .build()
+                    .into_string(),
+            )],
+        };
+        without_buttons.push(PostBlock::LinkButton {
+            title: VIEW_IN_ONEUPTIME.to_string(),
+            action_id: OPEN_IN_ONEUPTIME.to_string(),
+            url: notes_url.clone(),
+        });
         OwnerPush::generic(&push_title, &push_body, Some(notes_url))
             .with_tag("public-note-approval-requested")
             .with_require_interaction(true)
             .carry_data_in(&mut vars);
-        let about_record = |kind: PublicNoteKind| (note.kind == kind).then_some(note.record_id);
         SendUserNotificationRequest {
             project_id: note.project_id,
             user_id,
             event_type: EVENT_REQUESTED.to_string(),
             channels,
             email_envelope: EmailEnvelope {
-                subject: format!("Approval needed: public note on {label} - {title}"),
+                subject,
                 // A title is a person's text: never read as template syntax.
                 is_subject_literal: true,
                 template_type: Some("PublicNoteApprovalRequested.hbs".to_string()),
@@ -157,23 +175,8 @@ impl Ask<'_> {
             push_url: Some(notes_url.clone()),
             whatsapp: None,
             telegram_html: None,
-            workspace_markdown: chat.map(|chat| {
-                let mut blocks = chat.blocks.clone();
-                blocks.push(PostBlock::LinkButton {
-                    title: VIEW_IN_ONEUPTIME.to_string(),
-                    action_id: OPEN_IN_ONEUPTIME.to_string(),
-                    url: notes_url.clone(),
-                });
-                markdown_of(&blocks)
-            }),
-            about: NotificationAbout {
-                project_id: Some(note.project_id),
-                user_id: Some(user_id),
-                incident_id: about_record(PublicNoteKind::Incident),
-                incident_episode_id: about_record(PublicNoteKind::IncidentEpisode),
-                scheduled_maintenance_id: about_record(PublicNoteKind::ScheduledMaintenance),
-                ..NotificationAbout::default()
-            },
+            workspace_markdown: Some(markdown_of(&without_buttons)),
+            about: note.about(user_id),
         }
     }
 
@@ -272,6 +275,21 @@ impl Ask<'_> {
             value,
             blocks,
             text,
+        }
+    }
+}
+
+impl Note {
+    /// What a message about it to `user_id` is kept as being about.
+    pub(super) fn about(&self, user_id: Uuid) -> NotificationAbout {
+        let record = |kind: PublicNoteKind| (self.kind == kind).then_some(self.record_id);
+        NotificationAbout {
+            project_id: Some(self.project_id),
+            user_id: Some(user_id),
+            incident_id: record(PublicNoteKind::Incident),
+            incident_episode_id: record(PublicNoteKind::IncidentEpisode),
+            scheduled_maintenance_id: record(PublicNoteKind::ScheduledMaintenance),
+            ..NotificationAbout::default()
         }
     }
 }
@@ -425,13 +443,7 @@ impl PublicNoteAsks {
         let message_key = format!("PublicNoteApproval:{}", Uuid::new_v4());
         let request = ask.request(user_id, is_named, channels, chat);
         let options = UserNotificationDeliveryOptions {
-            workspace_dm_blocks: chat.map(|chat| WorkspaceDirectMessageBlocks {
-                slack_blocks: slack_blocks_of(&chat.blocks),
-                teams_card: teams_card_of(&chat.blocks),
-                notification_text: chat.text.clone(),
-                live_message_key: Some(message_key.clone()),
-                content_hash: Some(chat.value.text_digest.clone()),
-            }),
+            workspace_dm_blocks: chat.map(|chat| self.as_sent(chat, &message_key)),
             ..UserNotificationDeliveryOptions::default()
         };
         if let Err(error) = self.send(&request, &options).await {
@@ -448,7 +460,7 @@ impl PublicNoteAsks {
     /// Sends `request`, to somebody who has their settings for these events first: a member who
     /// joined before the events existed has none yet
     /// (`UserNotificationSettingService.addPublicNoteApprovalNotificationSettings`).
-    async fn send(
+    pub(super) async fn send(
         &self,
         request: &SendUserNotificationRequest,
         options: &UserNotificationDeliveryOptions,
@@ -478,7 +490,7 @@ impl PublicNoteAsks {
 
     /// A member of the project who can read the note: a notification is the note in another
     /// place.
-    async fn may_be_told(&self, note: &Note, user_id: Uuid) -> Result<bool, AskError> {
+    pub(super) async fn may_be_told(&self, note: &Note, user_id: Uuid) -> Result<bool, AskError> {
         let (user, project) = (user_id.to_string(), note.project_id.to_string());
         let mut props = props_of_person_in_project(&self.0.pool, &user, &project).await?;
         if !is_project_member(&props, &project) {
@@ -512,6 +524,24 @@ impl PublicNoteAsks {
         }
     }
 
+    /// `chat` as each workspace takes it, kept where it lands under `message_key`.
+    fn as_sent(&self, chat: &ChatAsk, message_key: &str) -> WorkspaceDirectMessageBlocks {
+        let key = self.0.token_signing_key.read();
+        WorkspaceDirectMessageBlocks {
+            slack_blocks: slack_blocks_of(&chat.blocks),
+            teams_card: teams_card_of(&chat.blocks),
+            mattermost: key.as_deref().map(|key| {
+                let blocks = chat.blocks.clone();
+                self.0
+                    .posts
+                    .mattermost_direct_message(blocks, &chat.text, key)
+            }),
+            notification_text: chat.text.clone(),
+            live_message_key: Some(message_key.to_string()),
+            content_hash: Some(chat.value.text_digest.clone()),
+        }
+    }
+
     /// `value`, and what a button carries for it; none without a key to sign it with.
     fn signed(&self, value: PublicNoteApprovalValue) -> Option<(PublicNoteApprovalValue, String)> {
         let signed = {
@@ -521,7 +551,7 @@ impl PublicNoteAsks {
         Some((value, signed))
     }
 
-    async fn project_name(&self, project_id: Uuid) -> String {
+    pub(super) async fn project_name(&self, project_id: Uuid) -> String {
         sqlx::query_scalar::<_, Option<String>>(r#"SELECT "name" FROM "Project" WHERE "_id" = $1"#)
             .bind(project_id)
             .fetch_optional(&self.0.pool)
@@ -535,13 +565,13 @@ impl PublicNoteAsks {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::waiting::{ApprovalColumns, NoteState};
     use super::*;
 
     const ALEX: Uuid = Uuid::from_u128(9);
 
-    fn note(is_edit: bool) -> Note {
+    pub(in super::super) fn note(is_edit: bool) -> Note {
         Note {
             kind: PublicNoteKind::Incident,
             id: Uuid::from_u128(1),
@@ -554,13 +584,16 @@ mod tests {
             },
             is_edit,
             text: "Checkout is **slow**.".to_string(),
+            pending: None,
+            version: None,
+            created_by_user_id: None,
             round: None,
             waiting: None,
             columns: ApprovalColumns::default(),
         }
     }
 
-    fn record() -> Record {
+    pub(in super::super) fn record() -> Record {
         Record {
             label: "Incident INC-42".to_string(),
             title: "Check*out is down".to_string(),
@@ -634,7 +667,10 @@ mod tests {
         );
         assert_eq!(request.about.incident_id, Some(Uuid::from_u128(3)));
         assert_eq!(request.about.scheduled_maintenance_id, None);
-        assert_eq!(request.workspace_markdown, None);
+        assert_eq!(
+            request.workspace_markdown.as_deref(),
+            Some("🔔 **Approval needed: public note on Incident INC-42 - Check\\*out is down**\n\nA public note on Incident INC-42 (Check\\*out is down) is waiting for your approval.\n\n[View in OneUptime](https://app.example.com/i/3/public-notes)")
+        );
 
         // Of an edit nobody sent, to somebody on a team the step names.
         let edit = note(true);

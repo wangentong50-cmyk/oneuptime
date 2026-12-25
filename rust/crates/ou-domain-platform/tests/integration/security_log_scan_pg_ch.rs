@@ -2,9 +2,11 @@
 //! stored as ingest stores them (arrived at `createdAt`), a "Your logs" source turned on as the
 //! Dashboard turns it on, and the effects of a scan read back - the security events stored for
 //! the lines that hold a security record and none for the rest, every line of a window read past
-//! a page, the source's cursor and result, a backlog skipped and said, and a security product's
-//! threat opening a case. Node's `SecurityLogScanner` is the reference.
+//! a page, the source's cursor and result, a backlog skipped and said, a security product's
+//! threat opening a case, those that wait for theirs, and what each threat adds to the risk of who
+//! it names. Node's `SecurityLogScanner` is the reference.
 
+use crate::common::stored_jobs::StoredJobs;
 // A security event row has more columns than `json!` expands by default.
 use chrono::{DateTime, Duration, Utc};
 use ou_cache::{LocalCacheBackend, ValkeyCacheBackend};
@@ -20,6 +22,7 @@ use ou_domain_core::cloud_reads::oneuptime_aws_sessions::{
 use ou_domain_core::cloud_savings::aws::role_session_name;
 use ou_domain_platform::security_data_hooks::{register_model_hooks, SecurityDataHookDeps};
 use ou_domain_platform::security_log_scan::scan_logs_for_security_events;
+use ou_domain_platform::security_threats_waiting::{CASES_PER_RUN, OPEN_WAITING_CASES_JOB};
 use ou_domain_platform::security_trusted_proxies::clear_cache as clear_trusted_proxies_cache;
 use ou_domain_platform::security_user_erasure::erased_tokens::clear_cache as clear_erased_tokens_cache;
 use ou_domain_platform::security_vault_lookups::clear_scrub_rule_cache;
@@ -931,5 +934,307 @@ async fn a_line_that_arrives_while_its_project_has_a_turn_is_found_in_the_next()
         "{summary:?}"
     );
     assert_eq!(events_of(&ch, late).await?.len(), 1);
+    Ok(())
+}
+
+/// A threat as a FortiGate writes it.
+fn fortigate(at: DateTime<Utc>, threat: &str) -> String {
+    let (day, time) = (at.format("%Y-%m-%d"), at.format("%H:%M:%S"));
+    format!(
+        r#"date={day} time={time} devname="FGT60F" devid="FGT60FTK2209A0B1" tz="+0000" logid="0419016384" type="utm" {threat}"#
+    )
+}
+
+/// Each entity of `project` with risk: its kind, its name, its score, and each source that adds to
+/// it with its points and how often it fired.
+async fn risks_of(pool: &PgPool, project: Uuid) -> TestResult<Value> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT COALESCE(jsonb_agg(jsonb_build_array(r."entityType", r."entityValue", r."riskScore",
+                  (SELECT jsonb_agg(jsonb_build_array(s->'sourceName', s->'points', s->'hits')
+                                    ORDER BY (s->>'points')::int DESC)
+                   FROM jsonb_array_elements(r."contributions") s)) ORDER BY r."entityValue"), '[]')
+           FROM "SecurityEntityRisk" r WHERE r."projectId" = $1"#,
+    )
+    .bind(project)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Each case of `project`: its detections, by their source, with how often each fired.
+async fn cases_of(pool: &PgPool, project: Uuid) -> TestResult<Vec<Value>> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT jsonb_agg(jsonb_build_array("source", "fireCount") ORDER BY "source")
+           FROM "SecurityDetection" WHERE "projectId" = $1 GROUP BY "securityCaseId""#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// What a firewall or an intrusion detection system writes adds to the risk of who it names (#18119).
+#[tokio::test]
+async fn a_threat_in_the_logs_adds_to_the_risk_of_who_it_names_whether_it_opens_a_case_or_not(
+) -> TestResult {
+    let (_pg, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (_chdb, ch) = ou_testkit::or_skip!(fresh_clickhouse().await?);
+    let now = Utc::now();
+    let cursor = now - Duration::minutes(10);
+    let arrived = now - Duration::minutes(8);
+    let mail = r#"subtype="virus" eventtype="infected" level="warning" srcip=192.0.2.15 dstip=203.0.113.80 user="alice" action="blocked" virus="W32/Agent.ABC!tr""#;
+    let lines = [
+        // Snort's threat is Critical, and opens a case. FortiGate's about the same address is
+        // Medium, and opens none.
+        "CEF:0|Snort|IDS|2.9|1000001|SQL injection attempt|9|src=198.51.100.23 dst=10.0.0.5 dpt=443 msg=union select".to_owned(),
+        fortigate(arrived, r#"subtype="ips" eventtype="signature" level="alert" severity="medium" srcip=198.51.100.23 dstip=10.0.0.5 srcport=52314 dstport=443 action="detected" attack="Port.Scan""#),
+        // One rule that fires twice about the same person counts once.
+        fortigate(arrived, mail),
+        fortigate(arrived + Duration::seconds(5), mail),
+    ];
+    // The logs of the second project open no cases, and neither does risk there.
+    let [opens_cases, opens_none] = [seed_project(&pool).await?, seed_project(&pool).await?];
+    for project in [opens_cases, opens_none] {
+        add_source(&pool, project, cursor).await?;
+        let rows: Vec<Value> = lines
+            .iter()
+            .map(|line| log_row(project, line, arrived, arrived))
+            .collect();
+        store(&ch, "LogItemV3", &rows).await?;
+    }
+    sqlx::query(r#"UPDATE "Project" SET "enableSecurityRiskCases" = true WHERE "_id" = $1"#)
+        .bind(opens_cases)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        r#"UPDATE "SecurityLogSource" SET "caseMinimumSeverity" = NULL WHERE "projectId" = $1"#,
+    )
+    .bind(opens_none)
+    .execute(&pool)
+    .await?;
+    let deps = ExecutorDeps::new(
+        pool.clone(),
+        hooked_service(&pool)?,
+        Arc::new(LocalCacheBackend::new(1024)),
+    )
+    .with_clickhouse(ch);
+
+    // The second time every line is read again, as after a scan that failed before it could say
+    // where it got to: it adds nothing.
+    for time in ["first", "second"] {
+        let summary = scan_logs_for_security_events(&deps, StdDuration::from_secs(300)).await?;
+        assert_eq!(
+            (summary.sources_failed, summary.logs_read),
+            (0, 8),
+            "{summary:?}"
+        );
+        for project in [opens_cases, opens_none] {
+            assert_eq!(
+                risks_of(&pool, project).await?,
+                json!([
+                    [
+                        "IP Address",
+                        "198.51.100.23",
+                        100,
+                        [
+                            ["SQL injection attempt (Snort IDS)", 75, 1],
+                            ["Port.Scan (Fortinet FortiGate)", 25, 1],
+                        ]
+                    ],
+                    [
+                        "User",
+                        "alice",
+                        25,
+                        [["W32/Agent.ABC!tr (Fortinet FortiGate)", 25, 2]]
+                    ],
+                ]),
+                "the {time} time"
+            );
+        }
+        // The two together reach the threshold of 100, and that joins the case of the address.
+        assert_eq!(
+            cases_of(&pool, opens_cases).await?,
+            [json!([["Connected Product", 1], ["Entity Risk", 1]])],
+            "the {time} time"
+        );
+        assert!(cases_of(&pool, opens_none).await?.is_empty());
+        sqlx::query(r#"UPDATE "SecurityLogSource" SET "cursor" = $1, "lastScanResult" = NULL"#)
+            .bind(cursor.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .execute(&pool)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_most_severe_threats_of_a_read_add_risk_first_and_so_do_those_past_a_scans_cases(
+) -> TestResult {
+    let (_pg, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (_chdb, ch) = ou_testkit::or_skip!(fresh_clickhouse().await?);
+    let project = seed_project(&pool).await?;
+    let now = Utc::now();
+    add_source(&pool, project, now - Duration::minutes(10)).await?;
+    // A read takes 1,000 lines: the worst threat of the first comes last in it, and one more is
+    // left for the second.
+    let at = |seconds| now - Duration::minutes(8) + Duration::seconds(seconds);
+    let mut rows: Vec<Value> = (0..999)
+        .map(|_| {
+            let scan = "CEF:0|Snort|IDS|2.9|1|Port scan|7|src=203.0.113.50 dst=10.0.0.5";
+            log_row(project, scan, at(0), at(0))
+        })
+        .collect();
+    for (seconds, threat) in [
+        (1, "2|SQL injection attempt|9|src=203.0.113.51"),
+        (2, "3|Worm|7|src=203.0.113.52"),
+    ] {
+        let line = format!("CEF:0|Snort|IDS|2.9|{threat} dst=10.0.0.5");
+        rows.push(log_row(project, &line, at(seconds), at(seconds)));
+    }
+    store(&ch, "LogItemV3", &rows).await?;
+    let deps = ExecutorDeps::new(
+        pool.clone(),
+        hooked_service(&pool)?,
+        Arc::new(LocalCacheBackend::new(1024)),
+    )
+    .with_clickhouse(ch);
+    let summary = scan_logs_for_security_events(&deps, StdDuration::from_secs(300)).await?;
+    assert_eq!(
+        (summary.sources_failed, summary.logs_read),
+        (0, 1001),
+        "{summary:?}"
+    );
+
+    // One scan opens the cases of 200 threats: the worst, though it came late, and the first of the
+    // others.
+    assert_eq!(
+        detections_of(&pool, project).await?,
+        [
+            ("203.0.113.50".to_owned(), 199),
+            ("203.0.113.51".to_owned(), 1)
+        ]
+    );
+    assert_eq!(
+        risks_of(&pool, project).await?,
+        json!([
+            [
+                "IP Address",
+                "203.0.113.50",
+                50,
+                [["Port scan (Snort IDS)", 50, 199]]
+            ],
+            [
+                "IP Address",
+                "203.0.113.51",
+                75,
+                [["SQL injection attempt (Snort IDS)", 75, 1]]
+            ],
+            [
+                "IP Address",
+                "203.0.113.52",
+                50,
+                [["Worm (Snort IDS)", 50, 1]]
+            ],
+        ])
+    );
+    Ok(())
+}
+
+/// How many detections of `project` are about each address.
+async fn detections_of(pool: &PgPool, project: Uuid) -> TestResult<Vec<(String, i64)>> {
+    Ok(sqlx::query_as(
+        r#"SELECT "groupValue", COUNT(*) FROM "SecurityDetection"
+           WHERE "projectId" = $1 AND "securityCaseId" IS NOT NULL GROUP BY 1 ORDER BY 1"#,
+    )
+    .bind(project)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A critical threat does not wait behind hundreds that came before it, and those that a scan did
+/// not come to open their cases a minute later (#17771).
+#[tokio::test]
+async fn the_most_severe_threat_of_a_scan_opens_its_case_first_and_the_others_a_minute_later(
+) -> TestResult {
+    let (_pg, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (_chdb, ch) = ou_testkit::or_skip!(fresh_clickhouse().await?);
+    let project = seed_project(&pool).await?;
+    let now = Utc::now();
+    let source = add_source(&pool, project, now - Duration::minutes(10)).await?;
+    sqlx::query(r#"UPDATE "SecurityLogSource" SET "caseMinimumSeverity" = 'Medium'"#)
+        .execute(&pool)
+        .await?;
+    let line = |second: i64, threat: &str| {
+        let at = now - Duration::minutes(8) + Duration::seconds(second);
+        let line = format!("CEF:0|Snort|IDS|2.9|{threat} dst=10.0.0.5");
+        log_row(project, &line, at, at)
+    };
+    let mut rows: Vec<Value> = (0..CASES_PER_RUN + 9)
+        .map(|_| line(0, "1|Port scan|5|src=203.0.113.50"))
+        .collect();
+    rows.push(line(1, "2|Worm|5|src=203.0.113.52"));
+    rows.push(line(2, "3|SQL injection attempt|9|src=203.0.113.51"));
+    store(&ch, "LogItemV3", &rows).await?;
+    let deps = ExecutorDeps::new(
+        pool.clone(),
+        hooked_service(&pool)?,
+        Arc::new(LocalCacheBackend::new(1024)),
+    )
+    .with_clickhouse(ch);
+    let detections = |[scans, attempts, worms]: [i64; 3]| {
+        let about = |address: &str, count| (count > 0).then(|| (address.to_owned(), count));
+        [
+            about("203.0.113.50", scans),
+            about("203.0.113.51", attempts),
+            about("203.0.113.52", worms),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<(String, i64)>>()
+    };
+    let result = || async {
+        sqlx::query_scalar::<_, Value>(
+            r#"SELECT "lastScanResult" FROM "SecurityLogSource" WHERE "_id" = $1"#,
+        )
+        .bind(source)
+        .fetch_one(&pool)
+        .await
+    };
+
+    let summary = scan_logs_for_security_events(&deps, StdDuration::from_secs(300)).await?;
+    assert_eq!((summary.sources_failed, summary.cases_opened), (0, 2));
+    assert_eq!(
+        detections_of(&pool, project).await?,
+        detections([199, 1, 0])
+    );
+    // What the page says: 11 wait, and since when.
+    let page = result().await?;
+    assert_eq!(page["casesOpened"], json!(2), "{page}");
+    let waiting = &page["waitingForCase"];
+    assert_eq!(
+        (&waiting["count"], &waiting["leftOut"]),
+        (&json!(11), &json!(0)),
+        "{page}"
+    );
+    let since = waiting["since"].as_str().ok_or("since when")?;
+    assert!(DateTime::parse_from_rfc3339(since)? >= now, "{page}");
+
+    // The next scan finds nothing new, and does not forget them.
+    scan_logs_for_security_events(&deps, StdDuration::from_secs(300)).await?;
+    assert_eq!(&result().await?["waitingForCase"], waiting);
+
+    let worker = StoredJobs::new(&deps).await?;
+    let scheduled =
+        json!({ "jobName": OPEN_WAITING_CASES_JOB, "isScheduledRun": true, "data": {} });
+    assert_eq!(
+        worker.run_alone(&scheduled).await?,
+        [Ok(
+            "Opened 1 cases of threats that waited, from 1 sources".to_owned()
+        )]
+    );
+    assert_eq!(
+        detections_of(&pool, project).await?,
+        detections([209, 1, 1])
+    );
+    let page = result().await?;
+    assert_eq!(page.get("waitingForCase"), None, "{page}");
+    assert!(page.get("logsRead").is_some(), "{page}");
     Ok(())
 }

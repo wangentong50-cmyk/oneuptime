@@ -10,6 +10,7 @@ use crate::topology::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ou_db_ch::ClickHouseClient;
+use ou_db_pg::hooks::create_limit::CreateLimit;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fmt;
@@ -220,10 +221,14 @@ pub trait PlatformStore: Send + Sync + fmt::Debug {
             .map(StatusPageSubscriberFull::from_record))
     }
 
-    /// Lists all non-deleted full subscribers on a status page.
-    async fn list_subscribers_full(
+    /// The subscriptions of a status page that can be `contact`'s, the oldest first: those whose
+    /// `column` holds it, however it is written, and of a webhook, which is kept encrypted, all
+    /// that have one. The caller compares them.
+    async fn list_subscribers_with(
         &self,
         status_page_id: &str,
+        _column: &str,
+        _contact: &str,
     ) -> StoreResult<Vec<StatusPageSubscriberFull>> {
         Ok(self
             .list_subscribers(status_page_id)
@@ -266,6 +271,17 @@ pub trait PlatformStore: Send + Sync + fmt::Debug {
             self.upsert_subscriber_full(sub).await?;
         }
         Ok(())
+    }
+
+    /// Saves the subscriber of a visitor who signs up, unless one of `limits` has no room for it:
+    /// they are asked with its `INSERT`. A store without transactions leaves them at what the
+    /// sign-up counted before.
+    async fn add_subscriber(
+        &self,
+        subscriber: StatusPageSubscriberFull,
+        _limits: Vec<Arc<dyn CreateLimit>>,
+    ) -> StoreResult<()> {
+        self.upsert_subscriber_full(subscriber).await
     }
 
     /// Soft-deletes a replaced subscriber row (`deletedAt = now()`).

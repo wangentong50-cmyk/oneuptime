@@ -13,13 +13,17 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use ou_db_pg::{find_table, DbError, InteractionProps, PgService};
 use ou_http_kit::SsrfPolicy;
+use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use url::Url;
 use uuid::Uuid;
 
+use crate::another_try::AnotherTry;
 use crate::email_log::clip_text;
+use crate::installation_brand::installation_brand;
 use crate::messaging_push::{
     is_expo_push_token, parse_unified_push_subscription, scrub_expo_push_tokens, send_unified_push,
     send_web_push, ExpoPlatform, ExpoPushClient, ExpoPushTarget, MessagingError, PushDeliveryLevel,
@@ -29,6 +33,7 @@ use crate::sending_health::{
     ServerSendingChannel, ServerSendingFailureScope, ServerSendingOutcome,
 };
 use crate::smtp_egress::SystemResolver;
+use crate::webhook_address::{mask_webhook_address_in, WEBHOOK_ADDRESS_MASK};
 use crate::webhook_target::allowed_webhook_target;
 
 /// Default OneUptime push relay send URL used by self-hosted servers when
@@ -46,6 +51,10 @@ pub const EXPO_DIRECT_RECEIPTS_URL: &str = "https://exp.host/--/api/v2/push/getR
 /// ([`push_receipts`](crate::push_receipts)). The key and what is in it are the Node release's, so
 /// that what is open at an update is still read.
 pub const EXPO_PUSH_PENDING_KEY: &str = "expo-push-receipts:pending";
+
+/// What a page's notification says once a push service took it (`OnCallSentLine.ts`): the
+/// Dashboard reads the line back to say it in the reader's language.
+const PUSH_NOTIFICATION_SENT_MESSAGE: &str = "Push notification sent successfully";
 
 /// Default VAPID contact subject when `VAPID_SUBJECT` is not configured.
 pub const DEFAULT_VAPID_SUBJECT: &str = "mailto:notifications@oneuptime.com";
@@ -303,7 +312,7 @@ async fn read_stored_vapid_keys_via_service(
     let row = service
         .find_one_by_id(table, Uuid::nil(), None, &InteractionProps::root())
         .await
-        .map_err(|e: DbError| MessagingError::Transport(e.to_string()))?;
+        .map_err(|e: DbError| MessagingError::NotReached(e.to_string()))?;
     let Some(row) = row else {
         return Ok(None);
     };
@@ -366,7 +375,7 @@ where
     .bind(&encrypted_priv)
     .execute(pool)
     .await
-    .map_err(|e| MessagingError::Transport(e.to_string()))?;
+    .map_err(|e| MessagingError::NotReached(e.to_string()))?;
 
     match read_stored_vapid_keys_with_pool(pool, &decrypt_private_key).await? {
         Some(pair) => Ok(Some(pair)),
@@ -391,7 +400,7 @@ where
     .bind(Uuid::nil())
     .fetch_optional(pool)
     .await
-    .map_err(|e| MessagingError::Transport(e.to_string()))?;
+    .map_err(|e| MessagingError::NotReached(e.to_string()))?;
 
     let Some((pub_key, raw_priv)) = row else {
         return Ok(None);
@@ -471,9 +480,58 @@ pub struct SinglePushDispatchResult {
     /// failed for its device's or its message's sake (Node `PushFailureOwner`).
     pub server_failure: Option<ServerSendingFailureScope>,
     pub error_code: Option<String>,
+    /// Whether a push that did not go is worth another try.
+    pub another_try: AnotherTry,
 }
 
 impl SinglePushDispatchResult {
+    /// The push went out through `provider_label`.
+    fn taken(provider_label: &'static str, status_message: &str) -> Self {
+        Self {
+            accepted: true,
+            ..Self::refused(provider_label, status_message.to_owned())
+        }
+    }
+
+    /// The push did not go, for its device's or its message's sake.
+    fn refused(provider_label: &'static str, status_message: String) -> Self {
+        Self {
+            accepted: false,
+            provider_label,
+            status_message,
+            ticket_id: None,
+            device_gone: false,
+            via_relay: false,
+            server_failure: None,
+            error_code: None,
+            another_try: AnotherTry::Never,
+        }
+    }
+
+    /// The push did not go: the server cannot send it, or was not answered.
+    fn failed(provider_label: &'static str, why: &str, another_try: AnotherTry) -> Self {
+        Self {
+            server_failure: Some(ServerSendingFailureScope::Server),
+            another_try,
+            ..Self::refused(provider_label, why.to_owned())
+        }
+    }
+
+    /// The push did not go to a browser: the server's keys for it could not be read.
+    pub fn without_browser_keys(error: &MessagingError) -> Self {
+        let why = format!("Could not read this server's keys for browser push: {error}");
+        Self::failed("Web Push", &clip_text(&why, 500), error.another_try())
+    }
+
+    /// The device takes no more pushes at this address.
+    fn device_is_gone(provider_label: &'static str, status_message: String) -> Self {
+        Self {
+            device_gone: true,
+            error_code: Some(EXPO_DEVICE_NOT_REGISTERED.to_owned()),
+            ..Self::refused(provider_label, status_message)
+        }
+    }
+
     /// What this push says of the server's own pushes, for `GlobalConfig.serverSendingHealth`
     /// (Node `PushNotificationService.recordServerOutcome`): nothing when only the device or the
     /// message was at fault.
@@ -553,9 +611,35 @@ pub struct DevicePushMessage<'a> {
     pub require_interaction: bool,
 }
 
-/// Sends a push notification to one registered device, selecting Browser Web Push
-/// (RFC 8291 + VAPID), UnifiedPush (RFC 8291), or Expo Push (direct or OneUptime Relay)
-/// according to `UserPush.deviceType` (`#14453` Findings 1, 2, 3).
+/// The shortest part of a device's address that is taken for the secret in it.
+const SHORTEST_ADDRESS_SECRET: usize = 12;
+
+/// `text` without the address that pushes to the browser or the UnifiedPush phone with this
+/// `device_token` go to, which is its owner's secret: an error can quote the whole of it, and a
+/// push service the long part that stands for the device.
+fn without_device_address(text: &str, device_token: &str) -> String {
+    let subscription: Value = serde_json::from_str(device_token.trim()).unwrap_or(Value::Null);
+    let address = subscription.get("endpoint").and_then(Value::as_str);
+    let address = address.unwrap_or_default();
+    let mut said = mask_webhook_address_in(text, address);
+    let Ok(url) = Url::parse(address.trim()) else {
+        return said;
+    };
+    let in_query = url.query().unwrap_or_default().split(['&', '=']);
+    for part in url.path().split('/').chain(in_query) {
+        let is_a_word = part.bytes().all(|byte| byte.is_ascii_lowercase());
+        if part.len() >= SHORTEST_ADDRESS_SECRET && !is_a_word {
+            let decoded = percent_decode_str(part).decode_utf8_lossy();
+            said = said
+                .replace(part, WEBHOOK_ADDRESS_MASK)
+                .replace(decoded.as_ref(), WEBHOOK_ADDRESS_MASK);
+        }
+    }
+    said
+}
+
+/// Sends a push notification to one registered device, and says what became of it. The message
+/// never has the address of the device: it is kept in logs that a whole project reads.
 pub async fn send_push_to_device(
     msg: &DevicePushMessage<'_>,
     expo_client: &ExpoPushClient,
@@ -564,35 +648,54 @@ pub async fn send_push_to_device(
     enforce_web_push_allowlist: bool,
     unified_push_ssrf_policy: &SsrfPolicy,
 ) -> SinglePushDispatchResult {
+    let mut result = send_through_its_service(
+        msg,
+        expo_client,
+        vapid_keys,
+        vapid_subject,
+        enforce_web_push_allowlist,
+        unified_push_ssrf_policy,
+    )
+    .await;
+    let said = without_device_address(&result.status_message, msg.device_token);
+    result.status_message = clip_text(&said, 500);
+    result
+}
+
+/// Sends a push through what its device receives them by: Browser Web Push (RFC 8291 + VAPID),
+/// UnifiedPush (RFC 8291), or Expo Push (direct or OneUptime Relay), according to
+/// `UserPush.deviceType` (`#14453` Findings 1, 2, 3).
+async fn send_through_its_service(
+    msg: &DevicePushMessage<'_>,
+    expo_client: &ExpoPushClient,
+    vapid_keys: Option<&VapidKeyPair>,
+    vapid_subject: &str,
+    enforce_web_push_allowlist: bool,
+    unified_push_ssrf_policy: &SsrfPolicy,
+) -> SinglePushDispatchResult {
+    let brand = installation_brand();
+    let msg = &DevicePushMessage {
+        title: &brand.text(msg.title),
+        body: &brand.text(msg.body),
+        icon: brand.push_icon(msg.icon),
+        ..msg.clone()
+    };
     match classify_push_device_type(msg.device_type, msg.device_token) {
         PushTransportKind::WebPush => {
             let Some(vapid) = vapid_keys else {
-                return SinglePushDispatchResult {
-                    accepted: false,
-                    provider_label: "Web Push",
-                    status_message:
-                        "Browser push notifications are not configured (missing VAPID keys)."
-                            .to_owned(),
-                    ticket_id: None,
-                    device_gone: false,
-                    via_relay: false,
-                    server_failure: Some(ServerSendingFailureScope::Server),
-                    error_code: None,
-                };
+                return SinglePushDispatchResult::failed(
+                    "Web Push",
+                    "Browser push notifications are not configured (missing VAPID keys).",
+                    AnotherTry::Never,
+                );
             };
             let sub: BrowserPushSubscription = match serde_json::from_str(msg.device_token.trim()) {
                 Ok(s) => s,
-                Err(err) => {
-                    return SinglePushDispatchResult {
-                        accepted: false,
-                        provider_label: "Web Push",
-                        status_message: format!("Invalid browser push subscription: {err}"),
-                        ticket_id: None,
-                        device_gone: false,
-                        via_relay: false,
-                        server_failure: None,
-                        error_code: None,
-                    };
+                Err(_) => {
+                    return SinglePushDispatchResult::refused(
+                        "Web Push",
+                        "This browser's push subscription cannot be read. Register the browser again to receive notifications.".to_owned(),
+                    );
                 }
             };
             let icon = msg
@@ -640,36 +743,14 @@ pub async fn send_push_to_device(
             )
             .await
             {
-                Ok(PushEndpointOutcome::Delivered) => SinglePushDispatchResult {
-                    accepted: true,
-                    provider_label: "Web Push",
-                    status_message: "Browser push notification sent.".to_owned(),
-                    ticket_id: None,
-                    device_gone: false,
-                    via_relay: false,
-                    server_failure: None,
-                    error_code: None,
-                },
-                Ok(PushEndpointOutcome::UnverifySubscription(status)) => SinglePushDispatchResult {
-                    accepted: false,
-                    provider_label: "Web Push",
-                    status_message: format!("The push service no longer accepts this browser's subscription (HTTP {status}): it expired or was revoked. The device is marked as not receiving notifications; register the browser again to receive them."),
-                    ticket_id: None,
-                    device_gone: true,
-                    via_relay: false,
-                    server_failure: None,
-                    error_code: Some("DeviceNotRegistered".to_owned()),
-                },
-                Err(err) => SinglePushDispatchResult {
-                    accepted: false,
-                    provider_label: "Web Push",
-                    status_message: clip_text(&err.to_string(), 500),
-                    ticket_id: None,
-                    device_gone: false,
-                    via_relay: false,
-                    server_failure: Some(ServerSendingFailureScope::Server),
-                    error_code: None,
-                },
+                Ok(PushEndpointOutcome::Delivered) => {
+                    SinglePushDispatchResult::taken("Web Push", PUSH_NOTIFICATION_SENT_MESSAGE)
+                }
+                Ok(PushEndpointOutcome::UnverifySubscription(status)) => SinglePushDispatchResult::device_is_gone(
+                    "Web Push",
+                    format!("The push service no longer accepts this browser's subscription (HTTP {status}): it expired or was revoked. The device is marked as not receiving notifications; register the browser again to receive them."),
+                ),
+                Err(err) => SinglePushDispatchResult::failed("Web Push", &err.to_string(), err.another_try()),
             }
         }
         PushTransportKind::UnifiedPush => {
@@ -707,19 +788,14 @@ async fn send_expo_push_to_device(
     expo_client: &ExpoPushClient,
 ) -> SinglePushDispatchResult {
     let via_relay = expo_client.is_relay();
+    let label = if via_relay {
+        "OneUptime Push Relay"
+    } else {
+        "Expo"
+    };
     let mut result = SinglePushDispatchResult {
-        accepted: false,
-        provider_label: if via_relay {
-            "OneUptime Push Relay"
-        } else {
-            "Expo"
-        },
-        status_message: String::new(),
-        ticket_id: None,
-        device_gone: false,
         via_relay,
-        server_failure: None,
-        error_code: None,
+        ..SinglePushDispatchResult::refused(label, String::new())
     };
     if !is_expo_push_token(&target.to) {
         result.status_message =
@@ -733,15 +809,30 @@ async fn send_expo_push_to_device(
         Ok(None) => {
             result.status_message = "Push service returned no delivery ticket.".to_owned();
             result.server_failure = Some(ServerSendingFailureScope::Server);
+            result.another_try = AnotherTry::Seldom;
             return result;
         }
         Err(error) => {
-            result.status_message = clip_text(&scrub_expo_push_tokens(&error.to_string()), 500);
-            result.server_failure = Some(match error {
+            result.another_try = error.another_try();
+            let is_busy = matches!(
+                error,
                 MessagingError::Provider {
-                    status_code: 429, ..
-                } => ServerSendingFailureScope::Throttled,
-                _ => ServerSendingFailureScope::Server,
+                    status_code: 429,
+                    ..
+                }
+            );
+            let mut said = scrub_expo_push_tokens(&error.to_string());
+            if is_busy {
+                said = format!(
+                    "{} was too busy to take the push: {said}",
+                    result.provider_label
+                );
+            }
+            result.status_message = clip_text(&said, 500);
+            result.server_failure = Some(if is_busy {
+                ServerSendingFailureScope::Throttled
+            } else {
+                ServerSendingFailureScope::Server
             });
             return result;
         }
@@ -749,7 +840,7 @@ async fn send_expo_push_to_device(
     result.ticket_id = ticket.id;
     if ticket.status.eq_ignore_ascii_case("ok") {
         result.accepted = true;
-        result.status_message = "Push notification sent.".to_owned();
+        result.status_message = PUSH_NOTIFICATION_SENT_MESSAGE.to_owned();
         return result;
     }
     let code = ticket.error_code.filter(|code| !code.is_empty());
@@ -766,6 +857,8 @@ async fn send_expo_push_to_device(
         Some(EXPO_DEVICE_NOT_REGISTERED | "MessageRateExceeded" | "MessageTooBig") => None,
         _ => Some(ServerSendingFailureScope::Server),
     };
+    // Too many pushes to this one phone in a short time.
+    result.another_try = AnotherTry::soon_if(code.as_deref() == Some("MessageRateExceeded"));
     result.error_code = code;
     result
 }
@@ -777,16 +870,10 @@ async fn send_unified_push_to_device(
     let sub = match parse_unified_push_subscription(msg.device_token.trim()) {
         Ok(s) => s,
         Err(err) => {
-            return SinglePushDispatchResult {
-                accepted: false,
-                provider_label: "UnifiedPush",
-                status_message: format!("Invalid UnifiedPush subscription: {err}"),
-                ticket_id: None,
-                device_gone: false,
-                via_relay: false,
-                server_failure: None,
-                error_code: None,
-            };
+            return SinglePushDispatchResult::refused(
+                "UnifiedPush",
+                format!("Invalid UnifiedPush subscription: {err}"),
+            );
         }
     };
     let icon = msg
@@ -823,16 +910,11 @@ async fn send_unified_push_to_device(
     let resolved_ips = match checked.await {
         Ok((_, addresses)) => addresses,
         Err(refusal) => {
-            return SinglePushDispatchResult {
-                accepted: false,
-                provider_label: "UnifiedPush",
-                status_message: clip_text(&refusal, 500),
-                ticket_id: None,
-                device_gone: false,
-                via_relay: false,
-                server_failure: Some(ServerSendingFailureScope::Server),
-                error_code: None,
-            };
+            return SinglePushDispatchResult::failed(
+                "UnifiedPush",
+                &refusal.words,
+                refusal.another_try(),
+            );
         }
     };
     let urgency = match msg.level {
@@ -848,36 +930,16 @@ async fn send_unified_push_to_device(
     )
     .await
     {
-        Ok(PushEndpointOutcome::Delivered) => SinglePushDispatchResult {
-            accepted: true,
-            provider_label: "UnifiedPush",
-            status_message: "UnifiedPush notification sent.".to_owned(),
-            ticket_id: None,
-            device_gone: false,
-            via_relay: false,
-            server_failure: None,
-            error_code: None,
-        },
-        Ok(PushEndpointOutcome::UnverifySubscription(status)) => SinglePushDispatchResult {
-            accepted: false,
-            provider_label: "UnifiedPush",
-            status_message: format!("The UnifiedPush distributor no longer accepts this device's endpoint (HTTP {status}). The device is marked as not receiving notifications; open the mobile app on it to register it again."),
-            ticket_id: None,
-            device_gone: true,
-            via_relay: false,
-            server_failure: None,
-            error_code: Some("DeviceNotRegistered".to_owned()),
-        },
-        Err(err) => SinglePushDispatchResult {
-            accepted: false,
-            provider_label: "UnifiedPush",
-            status_message: clip_text(&err.to_string(), 500),
-            ticket_id: None,
-            device_gone: false,
-            via_relay: false,
-            server_failure: Some(ServerSendingFailureScope::Server),
-            error_code: None,
-        },
+        Ok(PushEndpointOutcome::Delivered) => {
+            SinglePushDispatchResult::taken("UnifiedPush", PUSH_NOTIFICATION_SENT_MESSAGE)
+        }
+        Ok(PushEndpointOutcome::UnverifySubscription(status)) => SinglePushDispatchResult::device_is_gone(
+            "UnifiedPush",
+            format!("The UnifiedPush distributor no longer accepts this device's endpoint (HTTP {status}). The device is marked as not receiving notifications; open the mobile app on it to register it again."),
+        ),
+        Err(err) => {
+            SinglePushDispatchResult::failed("UnifiedPush", &err.to_string(), err.another_try())
+        }
     }
 }
 

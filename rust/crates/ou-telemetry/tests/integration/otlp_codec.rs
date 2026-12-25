@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use chrono::Utc;
 use ou_telemetry::otlp_codec::{
@@ -16,7 +16,7 @@ use ou_telemetry::otlp_codec::{
     ProfileMapping, ProfileStack, ProfileValueType, ProfilesDictionary, ProtoReader, ProtoWriter,
     QuantileValue, ResourceLogs, ResourceMetrics, ResourceProfiles, ResourceSpans,
     RowMaterializeContext, ScalarEntityKeys, ScopeLogs, ScopeMetrics, ScopeProfiles, ScopeSpans,
-    SummaryDataPoint, FLAG_NO_RECORDED_VALUE,
+    SentAs, SummaryDataPoint, FLAG_NO_RECORDED_VALUE,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -41,6 +41,32 @@ fn sample_ctx() -> RowMaterializeContext {
         retention_days: 30,
         now: Utc::now(),
     }
+}
+
+#[test]
+fn a_stale_summary_of_many_quantiles_is_stored_in_a_time_in_line_with_their_number() {
+    let quantiles: Vec<f64> = (0..500_000).map(f64::from).collect();
+    let of_a_quantile = |quantile: &f64| QuantileValue {
+        quantile: *quantile,
+        value: f64::NAN,
+    };
+    let point = SummaryDataPoint {
+        attributes: vec![],
+        start_time_unix_nano: 10,
+        time_unix_nano: 20,
+        count: 1,
+        sum: 1.0,
+        quantile_values: quantiles.iter().map(of_a_quantile).collect(),
+        flags: FLAG_NO_RECORDED_VALUE,
+    };
+    let metric = OtlpMetric {
+        name: "latency".to_string(),
+        description: String::new(),
+        unit: String::new(),
+        data: OtlpMetricData::Summary(vec![point]),
+    };
+    let rows = metric_to_rows(&metric, None, None, &sample_ctx());
+    assert!(rows[0].summary_quantiles == quantiles);
 }
 
 /// Half of an emoji, which is what a text cut in the middle of one ends with, is JSON to
@@ -2311,6 +2337,22 @@ fn json_decoders_skip_what_they_cannot_read_and_fill_defaults() -> TestResult {
 }
 
 #[test]
+fn a_profile_that_names_no_type_is_no_cpu_time() {
+    let dict = ProfilesDictionary {
+        string_table: vec![String::new()],
+        ..Default::default()
+    };
+    for sample_type in [None, Some(ProfileValueType::default())] {
+        let profile = OtlpProfile {
+            sample_type,
+            ..Default::default()
+        };
+        let (row, _, _) = profile_to_rows(&profile, &dict, None, None, &sample_ctx());
+        assert_eq!([row.profile_type, row.unit], ["unknown", "unknown"]);
+    }
+}
+
+#[test]
 fn profile_rows_skip_indexes_past_the_dictionary() {
     let dict = ProfilesDictionary {
         string_table: vec![String::new(), "key".to_string()],
@@ -2889,25 +2931,50 @@ fn a4_t4_15_otlp_json_parses_all_25_severity_number_enum_names(
     Ok(())
 }
 
-/// A row keeps every attribute as a text, and knows which of them were sent as lists: a scrub rule
-/// hides in a list's texts and leaves its keys, and reads a text that says the same whole (#17165).
+/// A row keeps every attribute as a text, and knows what it was sent as: a scrub rule hides in a
+/// list's texts and leaves its keys, and reads a text that says the same whole (#17165), and one
+/// that reads keys leaves a number, true and false (#18159).
 #[test]
-fn a_row_knows_which_of_its_attributes_were_sent_as_lists() {
+fn a_row_knows_what_its_attributes_were_sent_as() {
     let list = AnyValue::Array(vec![AnyValue::KvList(vec![KeyValue {
         key: "city".to_string(),
         value: AnyValue::String("Oslo".to_string()),
     }])]);
     let text = r#"[{"city":"Oslo"}]"#;
-    let attributes = vec![
-        KeyValue {
-            key: "a list".to_string(),
-            value: list,
-        },
-        KeyValue {
-            key: "a text".to_string(),
-            value: AnyValue::String(text.to_string()),
-        },
+    let nested = |digits_are_numbers| Some(SentAs::Nested { digits_are_numbers });
+    let sent = [
+        ("a list", list, text, nested(false)),
+        ("a text", AnyValue::String(text.to_string()), text, None),
+        (
+            "a list of numbers",
+            AnyValue::Array(vec![AnyValue::Int(7), AnyValue::String("x".to_string())]),
+            r#"["7","x"]"#,
+            nested(true),
+        ),
+        (
+            "a list of numbers and digits",
+            AnyValue::Array(vec![AnyValue::Int(7), AnyValue::String("8".to_string())]),
+            r#"["7","8"]"#,
+            nested(false),
+        ),
+        ("a number", AnyValue::Int(7), "7", Some(SentAs::Number)),
+        (
+            "a decimal",
+            AnyValue::Double(0.5),
+            "0.5",
+            Some(SentAs::Number),
+        ),
+        ("a flag", AnyValue::Bool(true), "true", Some(SentAs::Flag)),
+        ("digits", AnyValue::String("7".to_string()), "7", None),
+        ("bytes", AnyValue::Bytes(vec![1]), "AQ==", None),
     ];
+    let attributes: Vec<KeyValue> = sent
+        .iter()
+        .map(|(key, value, ..)| KeyValue {
+            key: (*key).to_string(),
+            value: value.clone(),
+        })
+        .collect();
     let log = OtlpLogRecord {
         attributes: attributes.clone(),
         ..OtlpLogRecord::default()
@@ -2918,13 +2985,14 @@ fn a_row_knows_which_of_its_attributes_were_sent_as_lists() {
     };
     let log = log_record_to_row(&log, None, None, &sample_ctx());
     let span = span_to_row(&span, None, None, &sample_ctx());
-    for (stored, lists) in [
-        (log.attributes, log.nested_attributes),
-        (span.attributes, span.nested_attributes),
+    for (stored, sent_as) in [
+        (log.attributes, log.sent.own),
+        (span.attributes, span.sent.own),
     ] {
-        assert_eq!(stored["a list"], text);
-        assert_eq!(stored["a text"], text);
-        assert_eq!(lists, BTreeSet::from(["a list".to_string()]));
+        for (key, _, text, as_what) in &sent {
+            assert_eq!(stored[*key], *text, "{key}");
+            assert_eq!(sent_as.get(*key), as_what.as_ref(), "{key}");
+        }
     }
 }
 

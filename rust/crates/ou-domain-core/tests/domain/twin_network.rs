@@ -1,4 +1,4 @@
-//! Network devices, sites, endpoints, discovery imports, linked appliances,
+//! Network devices, sites, discovery imports, linked appliances,
 //! hosts, host log sessions, OpenStack notices, cloud connections, cloud
 //! resource metrics, and resource AI agents on PostgreSQL through `PgCoreStore`
 //! (see `twin.rs`).
@@ -15,8 +15,8 @@ use ou_domain_core::cloud_reads::unreported::UnreportedTarget;
 use ou_domain_core::pg_store::PgCoreStore;
 use ou_domain_core::{
     CloudConnectionRecord, DomainError, HostLogSessionRecord, HostRecord, InMemoryCoreStore,
-    NetworkDeviceRecord, NetworkDiscoveredDeviceRecord, NetworkDiscoveryImportRecord,
-    NetworkInventoryStore, NetworkSiteRecord, OpenStackNoticeRecord, ResourceAiAgentRecord,
+    NetworkDeviceRecord, NetworkDiscoveryImportRecord, NetworkInventoryStore, NetworkSiteRecord,
+    OpenStackNoticeRecord, ResourceAiAgentRecord,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,7 +30,6 @@ pub(super) enum NetworkSeed {
     Site(NetworkSiteRecord),
     Device(NetworkDeviceRecord),
     DeviceLinks(NetworkDeviceRecord),
-    Discovered(NetworkDiscoveredDeviceRecord),
     Host(HostRecord),
     HostLogSession(HostLogSessionRecord),
     OpenStackNotice(OpenStackNoticeRecord),
@@ -43,7 +42,6 @@ pub(super) enum NetworkSeed {
 #[derive(Default)]
 pub(super) struct NetworkWritten {
     devices: HashMap<String, NetworkDeviceRecord>,
-    discovered: HashMap<String, NetworkDiscoveredDeviceRecord>,
     imports: HashMap<String, NetworkDiscoveryImportRecord>,
     hosts: HashMap<String, HostRecord>,
     host_log_sessions: HashMap<String, HostLogSessionRecord>,
@@ -53,7 +51,7 @@ pub(super) struct NetworkWritten {
 
 impl NetworkSeed {
     /// After projects: root sites, then child sites, then devices/hosts/clouds,
-    /// then device links, endpoints, log sessions, and AI agents.
+    /// then device links, log sessions, and AI agents.
     pub(super) const fn rank(&self) -> u8 {
         match self {
             Self::Site(site) if site.parent_site_id.is_none() => 3,
@@ -62,10 +60,7 @@ impl NetworkSeed {
             | Self::Host(_)
             | Self::OpenStackNotice(_)
             | Self::CloudConnection(_) => 5,
-            Self::DeviceLinks(_)
-            | Self::Discovered(_)
-            | Self::HostLogSession(_)
-            | Self::ResourceAiAgent(_) => 6,
+            Self::DeviceLinks(_) | Self::HostLogSession(_) | Self::ResourceAiAgent(_) => 6,
         }
     }
 
@@ -73,9 +68,6 @@ impl NetworkSeed {
         match self {
             Self::Device(dev) | Self::DeviceLinks(dev) => {
                 written.devices.insert(key(&dev.id), dev.clone());
-            }
-            Self::Discovered(ep) => {
-                written.discovered.insert(key(&ep.id), ep.clone());
             }
             Self::Host(host) => {
                 written.hosts.insert(key(&host.id), host.clone());
@@ -109,7 +101,6 @@ impl NetworkSeed {
             Self::Site(site) => memory.insert_network_site(site),
             Self::Device(dev) => memory.insert_network_device(dev),
             Self::DeviceLinks(_) => {}
-            Self::Discovered(ep) => memory.insert_discovered_device(ep),
             Self::Host(host) => memory.insert_host(host),
             Self::HostLogSession(session) => memory.insert_host_log_session(session),
             Self::OpenStackNotice(notice) => memory.insert_openstack_notice(notice),
@@ -134,7 +125,6 @@ impl NetworkSeed {
                     store.upsert_network_device(dev).await
                 }
             }
-            Self::Discovered(ep) => seed_discovered(store, &ep).await,
             Self::Host(host) => seed_host(pool, &host).await,
             Self::HostLogSession(session) => seed_host_log_session(pool, &session).await,
             Self::OpenStackNotice(notice) => seed_openstack_notice(pool, &notice).await,
@@ -235,68 +225,6 @@ async fn seed_site(pool: &PgPool, site: &NetworkSiteRecord) -> Result<(), Domain
     Ok(())
 }
 
-/// Ensures a soft-deleted anchor `NetworkDevice` exists in `project_id` so
-/// `NetworkEndpoint.attachedNetworkDeviceId` satisfies its FK without showing up
-/// in `list_network_devices` or occupying any `NetworkSite`.
-async fn ensure_endpoint_anchor_device(
-    pool: &PgPool,
-    project_id: Uuid,
-) -> Result<Uuid, DomainError> {
-    let anchor = deterministic_uuid(&project_id, "twin-endpoint-anchor-device");
-    sqlx::query(
-        r#"INSERT INTO "NetworkDevice" ("_id", "projectId", "name", "hostname", "slug",
-           "version", "createdByActorType", "createdAt", "updatedAt", "deletedAt")
-           VALUES ($1, $2, 'anchor', 'anchor.lan', $3, 1, 'System', now(), now(), now())
-           ON CONFLICT ("_id") DO NOTHING"#,
-    )
-    .bind(anchor)
-    .bind(project_id)
-    .bind(format!("anchor-{}", anchor.simple()))
-    .execute(pool)
-    .await
-    .map_err(sql)?;
-    Ok(anchor)
-}
-
-async fn seed_discovered(
-    store: &PgCoreStore,
-    ep: &NetworkDiscoveredDeviceRecord,
-) -> Result<(), DomainError> {
-    let pool = store.pool();
-    let id = uuid(&ep.id)?;
-    let project_id = uuid(&ep.project_id)?;
-    let anchor = ensure_endpoint_anchor_device(pool, project_id).await?;
-    let bytes = id.as_bytes();
-    let mac = format!(
-        "02:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    );
-    sqlx::query(
-        r#"INSERT INTO "NetworkEndpoint" ("_id", "projectId", "attachedNetworkDeviceId",
-           "macAddress", "hostname", "ipAddress", "lastSeenAt", "version", "createdAt", "updatedAt")
-           VALUES ($1, $2, $3, $4, $5, $6, now(), 1, now(), now())
-           ON CONFLICT ("_id") DO UPDATE SET
-             "hostname" = EXCLUDED."hostname",
-             "ipAddress" = EXCLUDED."ipAddress",
-             "deletedAt" = NULL,
-             "updatedAt" = now()"#,
-    )
-    .bind(id)
-    .bind(project_id)
-    .bind(anchor)
-    .bind(mac)
-    .bind(&ep.hostname)
-    .bind(&ep.ip_address)
-    .execute(pool)
-    .await
-    .map_err(sql)?;
-
-    if ep.hidden_from_map {
-        store.upsert_discovered_device(ep.clone()).await?;
-    }
-    Ok(())
-}
-
 async fn ensure_discovery_scan(
     pool: &PgPool,
     project_id: Uuid,
@@ -334,15 +262,10 @@ async fn ensure_discovery_scan(
 async fn seed_host(pool: &PgPool, host: &HostRecord) -> Result<(), DomainError> {
     let id = uuid(&host.id)?;
     let project_id = uuid(&host.project_id)?;
-    let collector_status = if host.needs_attention {
-        "disconnected"
-    } else {
-        "connected"
-    };
     sqlx::query(
         r#"INSERT INTO "Host" ("_id", "projectId", "name", "slug", "hostIdentifier",
            "otelCollectorStatus", "lastSeenAt", "isCollectorHealthy", "version", "createdAt", "updatedAt")
-           VALUES ($1, $2, $3, $4, $3, $5, now(), $6, 1, now(), now())
+           VALUES ($1, $2, $3, $4, $3, 'connected', now(), true, 1, now(), now())
            ON CONFLICT ("_id") DO UPDATE SET
              "name" = EXCLUDED."name",
              "hostIdentifier" = EXCLUDED."hostIdentifier",
@@ -355,8 +278,6 @@ async fn seed_host(pool: &PgPool, host: &HostRecord) -> Result<(), DomainError> 
     .bind(project_id)
     .bind(&host.hostname)
     .bind(format!("host-{}", id.simple()))
-    .bind(collector_status)
-    .bind(!host.needs_attention)
     .execute(pool)
     .await
     .map_err(sql)?;
@@ -567,10 +488,6 @@ impl TwinStore {
         self.seed(Seed::Network(NetworkSeed::Site(site)));
     }
 
-    pub fn insert_discovered_device(&self, device: NetworkDiscoveredDeviceRecord) {
-        self.seed(Seed::Network(NetworkSeed::Discovered(device)));
-    }
-
     pub fn insert_host(&self, host: HostRecord) {
         self.seed(Seed::Network(NetworkSeed::Host(host)));
     }
@@ -603,21 +520,6 @@ impl TwinStore {
         device
     }
 
-    fn overlay_discovered(
-        &self,
-        mut ep: NetworkDiscoveredDeviceRecord,
-    ) -> NetworkDiscoveredDeviceRecord {
-        if let Some(seeded) = self
-            .written()
-            .and_then(|w| w.network.discovered.get(&key(&ep.id)).cloned())
-        {
-            if ep.scan_id.is_empty() {
-                ep.scan_id = seeded.scan_id;
-            }
-        }
-        ep
-    }
-
     fn overlay_import(
         &self,
         mut job: NetworkDiscoveryImportRecord,
@@ -640,22 +542,8 @@ impl TwinStore {
             .and_then(|w| w.network.hosts.get(&key(&host.id)).cloned())
         {
             host.cloud_resource_id = seeded.cloud_resource_id;
-            host.needs_attention = seeded.needs_attention;
-            host.attention_reason = seeded.attention_reason;
         }
         host
-    }
-
-    fn overlay_host_log_session(&self, mut session: HostLogSessionRecord) -> HostLogSessionRecord {
-        if let Some(seeded) = self
-            .written()
-            .and_then(|w| w.network.host_log_sessions.get(&key(&session.id)).cloned())
-        {
-            if session.lines.is_empty() {
-                session.lines = seeded.lines;
-            }
-        }
-        session
     }
 
     fn overlay_cloud_connection(&self, mut conn: CloudConnectionRecord) -> CloudConnectionRecord {
@@ -845,68 +733,6 @@ impl NetworkInventoryStore for TwinStore {
             }))
     }
 
-    async fn list_hosts_needing_attention(
-        &self,
-        project_id: &str,
-    ) -> Result<(Vec<Value>, bool), DomainError> {
-        let Some(pg) = self.pg().await? else {
-            return self.memory().list_hosts_needing_attention(project_id).await;
-        };
-        let (mut rows, truncated) = pg.list_hosts_needing_attention(project_id).await?;
-        let hosts = self.list_hosts(project_id).await?;
-        let reasons_by_id: HashMap<String, Option<String>> = hosts
-            .into_iter()
-            .map(|h| (key(&h.id), h.attention_reason))
-            .collect();
-        for item in &mut rows {
-            if let Some(obj) = item.as_object_mut() {
-                if let Some(id) = obj.get("id").and_then(Value::as_str).map(key) {
-                    if let Some(Some(custom_reason)) = reasons_by_id.get(&id) {
-                        let hostname = obj
-                            .get("hostname")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        *obj = serde_json::Map::from_iter([
-                            ("id".to_string(), Value::String(id)),
-                            ("hostname".to_string(), Value::String(hostname)),
-                            ("reason".to_string(), Value::String(custom_reason.clone())),
-                        ]);
-                    }
-                }
-            }
-        }
-        Ok((rows, truncated))
-    }
-
-    async fn list_discovered_devices(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<NetworkDiscoveredDeviceRecord>, DomainError> {
-        let Some(pg) = self.pg().await? else {
-            return self.memory().list_discovered_devices(project_id).await;
-        };
-        Ok(pg
-            .list_discovered_devices(project_id)
-            .await?
-            .into_iter()
-            .map(|ep| self.overlay_discovered(ep))
-            .collect())
-    }
-
-    async fn upsert_discovered_device(
-        &self,
-        device: NetworkDiscoveredDeviceRecord,
-    ) -> Result<(), DomainError> {
-        let Some(pg) = self.pg().await? else {
-            return self.memory().upsert_discovered_device(device).await;
-        };
-        if let Some(mut w) = self.written() {
-            w.network.discovered.insert(key(&device.id), device.clone());
-        }
-        pg.upsert_discovered_device(device).await
-    }
-
     async fn get_discovery_import(
         &self,
         import_id: &str,
@@ -1013,10 +839,7 @@ impl NetworkInventoryStore for TwinStore {
                 .get_host_log_session(project_id, session_id)
                 .await;
         };
-        Ok(pg
-            .get_host_log_session(project_id, session_id)
-            .await?
-            .map(|s| self.overlay_host_log_session(s)))
+        pg.get_host_log_session(project_id, session_id).await
     }
 
     async fn get_openstack_notice(

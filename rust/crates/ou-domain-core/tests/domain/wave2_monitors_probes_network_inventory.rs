@@ -14,8 +14,8 @@ use ou_domain_core::monitors_probes::{MonitorStatusTimelineEngine, RecordMonitor
 use ou_domain_core::{
     build_router, CloudConnectionRecord, CoreDomainConfig, CoreDomainState, HostLogSessionRecord,
     HostRecord, MonitorGroupRecord, MonitorRecord, MonitorStatusRecord, MonitorTemplateRecord,
-    NetworkDeviceRecord, NetworkDiscoveredDeviceRecord, NetworkSiteRecord, OpenStackNoticeRecord,
-    PacketCaptureRecord, ProbeRecord, ProjectRecord, ResourceAiAgentRecord, StoredFileRecord,
+    NetworkDeviceRecord, NetworkSiteRecord, OpenStackNoticeRecord, PacketCaptureRecord,
+    ProbeRecord, ProjectRecord, ResourceAiAgentRecord, StoredFileRecord,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -203,27 +203,16 @@ fn setup_wave2() -> Result<(axum::Router, Arc<CoreDomainState>, String), Box<dyn
         neighbor_device_ids: Vec::new(),
         ..Default::default()
     });
-    store.insert_discovered_device(NetworkDiscoveredDeviceRecord {
-        id: DISC_1.to_string(),
-        project_id: PROJ_ID.to_string(),
-        scan_id: "scan-1".to_string(),
-        ip_address: "10.10.0.2".to_string(),
-        hostname: "edge-sw-02".to_string(),
-        hidden_from_map: false,
-    });
     store.insert_host(HostRecord {
         id: HOST_1.to_string(),
         project_id: PROJ_ID.to_string(),
         hostname: "web-01.prod".to_string(),
         cloud_resource_id: Some("i-012345".to_string()),
-        needs_attention: true,
-        attention_reason: Some("High disk usage".to_string()),
     });
     store.insert_host_log_session(HostLogSessionRecord {
         id: HLOG_1.to_string(),
         project_id: PROJ_ID.to_string(),
         host_id: HOST_1.to_string(),
-        lines: vec!["systemd started".to_string(), "nginx ready".to_string()],
         ..Default::default()
     });
     store.insert_openstack_notice(OpenStackNoticeRecord {
@@ -659,12 +648,12 @@ async fn wave2_network_devices_sites_discovery_hosts_cloud_and_resource_ai() -> 
         (
             Method::POST,
             "/api/network-discovered-device/hide-from-map",
-            Some(json!({ "ids": [DISC_1] })),
+            Some(json!({ "endpointIds": [DISC_1] })),
         ),
         (
             Method::POST,
             "/api/network-discovered-device/show-on-map",
-            Some(json!({ "ids": [DISC_1] })),
+            Some(json!({ "endpointIds": [DISC_1] })),
         ),
         (
             Method::POST,
@@ -686,11 +675,6 @@ async fn wave2_network_devices_sites_discovery_hosts_cloud_and_resource_ai() -> 
             Method::POST,
             format!("/api/host/{HOST_1}/cloud-machine").as_str(),
             Some(json!({})),
-        ),
-        (
-            Method::GET,
-            format!("/api/host-log-session/{HLOG_1}/lines").as_str(),
-            None,
         ),
         (
             Method::POST,

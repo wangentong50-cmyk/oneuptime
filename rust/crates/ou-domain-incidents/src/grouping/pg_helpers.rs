@@ -552,25 +552,43 @@ pub(super) struct AttachMembersParams<'a> {
     pub(super) project_id: Uuid,
     pub(super) episode_id: Uuid,
     pub(super) record_ids: &'a [Uuid],
-    pub(super) record_severities: &'a [Option<Uuid>],
-    pub(super) current_ep_sev: Option<Uuid>,
     pub(super) title_template: Option<&'a str>,
     pub(super) desc_template: Option<&'a str>,
     pub(super) now: DateTime<Utc>,
     pub(super) added_by: MembersAddedBy,
 }
 
+/// The members that records became in an episode, with what else making them wrote: told of
+/// once the transaction is committed ([`announce_members`]).
+#[derive(Debug)]
+pub(super) struct AddedMembers {
+    ids: Vec<Uuid>,
+    episode_id: Uuid,
+    /// The records that did not point at the episode before.
+    moved: Vec<Uuid>,
+    /// What it changed in the episode, but for its count, the time of its last record and the
+    /// texts that follow the count: Node starts no workflow for those when records come
+    /// (`countIncidentsAdded`, `countAlertsAdded`).
+    episode_columns: Vec<&'static str>,
+}
+
+impl std::ops::Deref for AddedMembers {
+    type Target = [Uuid];
+
+    fn deref(&self) -> &[Uuid] {
+        &self.ids
+    }
+}
+
 pub(super) async fn attach_members_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     meta: PgEpisodeMeta,
     params: AttachMembersParams<'_>,
-) -> Result<Vec<Uuid>, DomainError> {
+) -> Result<AddedMembers, DomainError> {
     let AttachMembersParams {
         project_id,
         episode_id,
         record_ids,
-        record_severities,
-        current_ep_sev,
         title_template,
         desc_template,
         now,
@@ -580,7 +598,12 @@ pub(super) async fn attach_members_in_tx(
         EpisodeKind::Incident => "isOwnerNotifiedOfIncidentAdded",
         EpisodeKind::Alert => "isOwnerNotifiedOfAlertAdded",
     };
-    let mut added = Vec::with_capacity(record_ids.len());
+    let mut added = AddedMembers {
+        ids: Vec::with_capacity(record_ids.len()),
+        episode_id,
+        moved: Vec::new(),
+        episode_columns: Vec::new(),
+    };
     for &rec_id in record_ids {
         let member_id: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             r#"INSERT INTO "{members}"
@@ -612,23 +635,28 @@ pub(super) async fn attach_members_in_tx(
         .fetch_optional(&mut **tx)
         .await
         .map_err(pg_err("grouping"))?;
-        added.extend(member_id);
+        added.ids.extend(member_id);
 
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "{rec_table}"
+        let is_moved: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"UPDATE "{rec_table}" r
                SET "{ep_col}" = $1,
                    "groupingWaitKey" = NULL,
                    "updatedAt" = NOW(),
-                   "version" = "version" + 1
-               WHERE "_id" = $2 AND "deletedAt" IS NULL"#,
+                   "version" = r."version" + 1
+               FROM (SELECT "{ep_col}" AS "episode" FROM "{rec_table}" WHERE "_id" = $2) old
+               WHERE r."_id" = $2 AND r."deletedAt" IS NULL
+               RETURNING old."episode" IS DISTINCT FROM r."{ep_col}""#,
             rec_table = meta.rec_table,
             ep_col = meta.ep_col,
         )))
         .bind(episode_id)
         .bind(rec_id)
-        .execute(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(pg_err("grouping"))?;
+        if is_moved == Some(true) {
+            added.moved.push(rec_id);
+        }
     }
 
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -648,10 +676,6 @@ pub(super) async fn attach_members_in_tx(
     let count_i32 = i32::try_from(count.max(0)).unwrap_or(i32::MAX);
     let count_usize = usize::try_from(count.max(1)).unwrap_or(1);
 
-    let mut all_sevs: Vec<Option<Uuid>> = record_severities.to_vec();
-    all_sevs.push(current_ep_sev);
-    let best_sev = highest_severity_in_tx(tx, meta.sev_table, &all_sevs).await?;
-
     let rendered_title = title_template
         .filter(|s| !s.trim().is_empty())
         .map(|tpl| {
@@ -663,33 +687,44 @@ pub(super) async fn attach_members_in_tx(
         .filter(|s| !s.trim().is_empty())
         .map(|tpl| EpisodeTemplateVariables::render_with_count(tpl, meta.kind, count_usize));
 
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"UPDATE "{ep_table}"
+    let is_new: Option<(bool, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        r#"UPDATE "{ep_table}" e
            SET "{count_col}" = $2,
-               "{last_col}" = GREATEST(COALESCE("{last_col}", $3), $3),
+               "{last_col}" = GREATEST(COALESCE(e."{last_col}", $3), $3),
                "{all_res_col}" = NULL,
-               "{sev_col}" = COALESCE($4, "{sev_col}"),
-               "title" = COALESCE($5, "title"),
-               "description" = COALESCE($6, "description"),
+               "title" = COALESCE($4, e."title"),
+               "description" = COALESCE($5, e."description"),
                "updatedAt" = NOW(),
-               "version" = "version" + 1
-           WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
+               "version" = e."version" + 1
+           FROM (SELECT "title", "description", "{all_res_col}" AS "allResolvedAt"
+                 FROM "{ep_table}" WHERE "_id" = $1) old
+           WHERE e."_id" = $1 AND e."deletedAt" IS NULL
+           RETURNING e."title" IS DISTINCT FROM old."title"
+                       OR e."description" IS DISTINCT FROM old."description",
+                     old."allResolvedAt" IS NOT NULL"#,
         ep_table = meta.ep_table,
         count_col = meta.ep_count_col,
         last_col = meta.ep_last_added_col,
         all_res_col = meta.all_resolved_col,
-        sev_col = meta.sev_col,
     )))
     .bind(episode_id)
     .bind(count_i32)
     .bind(now)
-    .bind(best_sev)
     .bind(rendered_title)
     .bind(rendered_desc)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(pg_err("grouping"))?;
-
+    let (are_texts_new, was_all_resolved) = is_new.unwrap_or_default();
+    if are_texts_new {
+        let episode = (project_id, episode_id);
+        queue_pages_of_new_texts(tx, meta.kind, episode)
+            .await
+            .map_err(pg_err("grouping"))?;
+    }
+    if was_all_resolved {
+        added.episode_columns.push(meta.all_resolved_col);
+    }
     Ok(added)
 }
 
@@ -702,6 +737,8 @@ pub(super) struct EpisodeFlapping {
     pub(super) is_flapping: bool,
     /// It started to with this alert: how many alerts joined it within the window.
     pub(super) entered_with: Option<i64>,
+    /// It had flapped before, until a time that is taken off it now.
+    had_ended: bool,
 }
 
 /// Evaluates an alert episode's flapping under the grouping lock, once the alert is in it: one
@@ -724,7 +761,7 @@ pub(super) async fn evaluate_pg_alert_flapping_in_tx(
     if was_flapping {
         return Ok(EpisodeFlapping {
             is_flapping: true,
-            entered_with: None,
+            ..EpisodeFlapping::default()
         });
     }
 
@@ -746,23 +783,26 @@ pub(super) async fn evaluate_pg_alert_flapping_in_tx(
     if recent_members < threshold_i64 {
         return Ok(EpisodeFlapping::default());
     }
-    sqlx::query(
-        r#"UPDATE "AlertEpisode"
+    let had_ended: Option<bool> = sqlx::query_scalar(
+        r#"UPDATE "AlertEpisode" e
            SET "isFlapping" = TRUE,
                "flappingDetectedAt" = $2,
                "flappingResolvedAt" = NULL,
                "updatedAt" = NOW(),
-               "version" = "version" + 1
-           WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
+               "version" = e."version" + 1
+           FROM (SELECT "flappingResolvedAt" FROM "AlertEpisode" WHERE "_id" = $1) old
+           WHERE e."_id" = $1 AND e."deletedAt" IS NULL
+           RETURNING old."flappingResolvedAt" IS NOT NULL"#,
     )
     .bind(episode_id)
     .bind(now)
-    .execute(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(pg_err("grouping"))?;
     Ok(EpisodeFlapping {
         is_flapping: true,
         entered_with: Some(recent_members),
+        had_ended: had_ended.unwrap_or(false),
     })
 }
 
@@ -778,6 +818,13 @@ pub(super) async fn tell_flapping(
     let Some(alerts) = flapping.entered_with else {
         return;
     };
+    let mut changed = vec!["isFlapping", "flappingDetectedAt"];
+    if flapping.had_ended {
+        changed.push("flappingResolvedAt");
+    }
+    service
+        .announce_update("AlertEpisode", &[episode_id], &changed)
+        .await;
     let record = WorkspaceRecord::new(
         project_id.to_string(),
         WorkspaceEventType::AlertEpisode,
@@ -1083,19 +1130,29 @@ pub(super) fn created_by_rule_entry(
     }
 }
 
-/// Announces a row the engine wrote as its create would have ([`PgService::announce_create`]);
-/// a failure is logged, as Node logged a failed step of a create's chain.
-pub(super) async fn announce(service: &PgService, table_name: &str, id: Uuid, create_by: CreateBy) {
+/// Announces a row the engine wrote as its create would have ([`PgService::announce_create`]).
+/// Says whether that came to its end; a failure is logged, as Node logged a failed step of a
+/// create's chain.
+pub(super) async fn announce(
+    service: &PgService,
+    table_name: &str,
+    id: Uuid,
+    create_by: CreateBy,
+) -> bool {
     let Some(table) = find_table(table_name) else {
-        return;
+        return true;
     };
-    if let Err(error) = service.announce_create(table, id, create_by).await {
-        tracing::error!(
-            table = table_name,
-            record_id = %id,
-            error = %error,
-            "a record the grouping engine wrote could not be announced as created"
-        );
+    match service.announce_create(table, id, create_by).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::error!(
+                table = table_name,
+                record_id = %id,
+                error = %error,
+                "a record the grouping engine wrote could not be announced as created"
+            );
+            false
+        }
     }
 }
 
@@ -1103,71 +1160,64 @@ pub(super) async fn announce(service: &PgService, table_name: &str, id: Uuid, cr
 /// added at once (`EpisodeMembersBatch`).
 pub const EPISODE_MEMBERS_ADDED_TOGETHER: &str = "episodeMembersAddedTogether";
 
-/// Announces the members the engine put in an episode as their creates would have, tells open
-/// pages of their records, which it pointed at the episode with a statement of its own, then lets
-/// the one entry that names them all be written (`addIncidentsGroupedByRule`).
+/// Raises an episode to the severity of a record that its grouping rule put in it, when that is the
+/// more severe (`updateEpisodeSeverity` in Node's grouping engines). An update through `service`,
+/// once the record is in: the episode's feed says so, and a policy of it that waits pages now where
+/// a rule for the new severity lets it.
+pub(super) async fn raise_to_severity_of(
+    service: &PgService,
+    pool: &PgPool,
+    meta: PgEpisodeMeta,
+    (project_id, episode_id): (Uuid, Uuid),
+    record_id: Uuid,
+) -> Result<(), DomainError> {
+    raise_episode_severity_via_service(
+        pool,
+        service,
+        meta.kind == EpisodeKind::Incident,
+        project_id,
+        episode_id,
+        &[record_id],
+        &InteractionProps::root(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Announces the members the engine put in an episode as their creates would have, and what that
+/// changed in the records and the episode, then lets the one entry that names them all be written
+/// (`addIncidentsGroupedByRule`).
 pub(super) async fn announce_members(
     service: &PgService,
     pool: &PgPool,
     meta: PgEpisodeMeta,
     project_id: Uuid,
-    member_ids: &[Uuid],
+    added: &AddedMembers,
     post: Option<JobWithRecord>,
 ) {
-    for &member_id in member_ids {
+    service
+        .announce_update(meta.rec_table, &added.moved, &[meta.ep_col])
+        .await;
+    service
+        .announce_update(meta.ep_table, &[added.episode_id], &added.episode_columns)
+        .await;
+    for &member_id in added.iter() {
         let mut create_by = CreateBy::new(PgRow::new(), InteractionProps::root());
         create_by
             .misc_data_props
             .insert(EPISODE_MEMBERS_ADDED_TOGETHER.to_string(), json!(true));
         announce(service, meta.member_table, member_id, create_by).await;
     }
-    tell_open_pages_of_records(service, pool, meta, project_id, member_ids).await;
     let Some(post) = post else {
         return;
     };
     if let Err(error) = post.let_go(pool).await {
         tracing::warn!(
             post = %post.idempotency_key,
+            %project_id,
             error = %error,
             "the entry that names the records a grouping rule added to an episode is written later"
         );
-    }
-}
-
-/// Tells open pages of the records of these members of an episode.
-async fn tell_open_pages_of_records(
-    service: &PgService,
-    pool: &PgPool,
-    meta: PgEpisodeMeta,
-    project_id: Uuid,
-    member_ids: &[Uuid],
-) {
-    let Some(records) = find_table(meta.rec_table) else {
-        return;
-    };
-    let record_ids: Result<Vec<Uuid>, sqlx::Error> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            r#"SELECT "{rec_col}" FROM "{members}"
-               WHERE "_id" = ANY($1::uuid[]) AND "projectId" = $2 AND "deletedAt" IS NULL"#,
-            rec_col = meta.rec_col,
-            members = meta.member_table,
-        )))
-        .bind(member_ids)
-        .bind(project_id)
-        .fetch_all(pool)
-        .await;
-    match record_ids {
-        Ok(ids) => {
-            for record_id in ids {
-                service
-                    .tell_open_pages_of_update(records, record_id, project_id)
-                    .await;
-            }
-        }
-        Err(error) => tracing::warn!(
-            error = %error,
-            "open pages could not be told of the records a grouping rule added to an episode"
-        ),
     }
 }
 
@@ -1231,6 +1281,60 @@ pub const EPISODE_REOPENED_BY_NEW_ALERT: &str =
 /// allows, and only on OneUptime's own create (Node's `createReopen`).
 pub const GROUPING_RULE_REOPEN_KEY: &str = "isGroupingRuleReopen";
 
+/// The episode that a grouping rule reopened for the record that joined it, and when. `None` when
+/// it reopened none for it, or one that flaps, which tells nobody of it.
+pub(crate) async fn read_episode_reopened_for(
+    pool: &PgPool,
+    kind: EpisodeKind,
+    (project_id, record_id): (Uuid, Uuid),
+) -> Result<Option<(Uuid, DateTime<Utc>)>, DomainError> {
+    let meta = PgEpisodeMeta::for_kind(kind);
+    let (root_cause, is_flapping) = match kind {
+        EpisodeKind::Incident => (EPISODE_REOPENED_BY_NEW_INCIDENT, "FALSE"),
+        EpisodeKind::Alert => (
+            EPISODE_REOPENED_BY_NEW_ALERT,
+            r#"COALESCE(episode."isFlapping", FALSE)"#,
+        ),
+    };
+    // One that a later record joined first was reopened for that one.
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        r#"SELECT member."{ep_col}", reopen."startsAt"
+           FROM "{members}" member
+           JOIN "{episodes}" episode ON episode."_id" = member."{ep_col}"
+             AND episode."deletedAt" IS NULL
+           JOIN "{timeline}" reopen ON reopen."{ep_col}" = member."{ep_col}"
+             AND reopen."rootCause" = $3 AND reopen."deletedAt" IS NULL
+             AND reopen."startsAt" >= date_trunc('milliseconds', member."addedAt")
+           WHERE member."{rec_col}" = $1 AND member."projectId" = $2
+             AND member."matchedRuleId" IS NOT NULL AND member."deletedAt" IS NULL
+             AND NOT {is_flapping}
+             AND NOT EXISTS (
+                 SELECT 1 FROM "{members}" later
+                 WHERE later."{ep_col}" = member."{ep_col}"
+                   AND later."addedAt" > member."addedAt"
+                   AND later."addedAt" <= reopen."startsAt"
+             )
+           ORDER BY reopen."startsAt" DESC
+           LIMIT 1"#,
+        ep_col = meta.ep_col,
+        rec_col = meta.rec_col,
+        episodes = meta.ep_table,
+        members = meta.member_table,
+        timeline = meta.ep_timeline_table,
+    )))
+    .bind(record_id)
+    .bind(project_id)
+    .bind(root_cause)
+    .fetch_optional(pool)
+    .await
+    .map_err(pg_err("grouping"))
+}
+
+/// An episode that a grouping rule reopens: the state it is in, the latest row of its state
+/// timeline and the state of that, and how often it was reopened, which only an alert episode
+/// counts.
+type EpisodeToReopen = (Option<Uuid>, Option<Uuid>, Option<Uuid>, Option<i32>);
+
 /// Reopens a resolved episode its grouping rule put a record in within its reopen window, as
 /// Node's `IncidentEpisodeService.reopenEpisode` and `AlertEpisodeService.reopenEpisode` did: a row
 /// of its state timeline in the project's created state, created through `service` as OneUptime's
@@ -1238,8 +1342,12 @@ pub const GROUPING_RULE_REOPEN_KEY: &str = "isGroupingRuleReopen";
 /// resolved, its feed says so, its owners are told unless `notify_owners` is false, its on-call
 /// runs follow it, and its records stay where they are - then its resolved times are cleared, and
 /// an alert episode's reopen is counted. An episode already in the created state (reopened another
-/// way since the rule found it) is left as it is. A failure is logged, as Node logged a failed
+/// way since the rule found it) is left as it is. One whose last reopen ended once its row was
+/// written is reopened anew, and that row is gone. A failure is logged, as Node logged a failed
 /// step of grouping a record.
+///
+/// Says whether the episode is known to be open now: one that is not notifies nobody of the
+/// record that should have reopened it.
 pub(super) async fn reopen_episode(
     service: &PgService,
     pool: &PgPool,
@@ -1248,7 +1356,7 @@ pub(super) async fn reopen_episode(
     episode_id: Uuid,
     created_state_id: Uuid,
     notify_owners: bool,
-) {
+) -> bool {
     let (state_col, root_cause) = match meta.kind {
         EpisodeKind::Incident => ("incidentStateId", EPISODE_REOPENED_BY_NEW_INCIDENT),
         EpisodeKind::Alert => ("alertStateId", EPISODE_REOPENED_BY_NEW_ALERT),
@@ -1257,14 +1365,25 @@ pub(super) async fn reopen_episode(
         find_table(meta.ep_timeline_table),
         find_table(meta.ep_table),
     ) else {
-        return;
+        return false;
     };
-    let latest_state: Result<Option<Option<Uuid>>, sqlx::Error> =
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            r#"SELECT "{state_col}" FROM "{timeline}"
-               WHERE "{ep_col}" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL
-               ORDER BY "createdAt" DESC
-               LIMIT 1"#,
+    let reopen_count = match meta.kind {
+        EpisodeKind::Incident => "NULL::int",
+        EpisodeKind::Alert => r#"COALESCE(episode."reopenCount", 0)"#,
+    };
+    let read: Result<Option<EpisodeToReopen>, sqlx::Error> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            r#"SELECT episode."{ep_state_col}", latest."_id", latest."{state_col}", {reopen_count}
+               FROM "{ep_table}" episode
+               LEFT JOIN LATERAL (
+                   SELECT "_id", "{state_col}" FROM "{timeline}"
+                   WHERE "{ep_col}" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL
+                   ORDER BY "startsAt" DESC NULLS LAST, "createdAt" DESC
+                   LIMIT 1
+               ) latest ON TRUE
+               WHERE episode."_id" = $1 AND episode."deletedAt" IS NULL"#,
+            ep_state_col = meta.ep_state_col,
+            ep_table = meta.ep_table,
             timeline = meta.ep_timeline_table,
             ep_col = meta.ep_col,
         )))
@@ -1272,30 +1391,34 @@ pub(super) async fn reopen_episode(
         .bind(project_id)
         .fetch_optional(pool)
         .await;
-    let reopen_count: Result<Option<i32>, sqlx::Error> = match meta.kind {
-        EpisodeKind::Incident => Ok(None),
-        EpisodeKind::Alert => {
-            sqlx::query_scalar(
-                r#"SELECT COALESCE("reopenCount", 0) FROM "AlertEpisode" WHERE "_id" = $1"#,
-            )
-            .bind(episode_id)
-            .fetch_optional(pool)
-            .await
-        }
-    };
-    let (latest_state, reopen_count) = match (latest_state, reopen_count) {
-        (Ok(latest_state), Ok(reopen_count)) => (latest_state.flatten(), reopen_count),
-        (Err(error), _) | (_, Err(error)) => {
+    let (state, latest_row, latest_state, reopen_count) = match read {
+        Ok(Some(episode)) => episode,
+        Ok(None) => return false,
+        Err(error) => {
             tracing::error!(
                 episode_id = %episode_id,
                 error = %error,
                 "an episode its grouping rule reopens could not be read"
             );
-            return;
+            return false;
         }
     };
-    if latest_state == Some(created_state_id) {
-        return;
+    let is_created = |state: Option<Uuid>| state == Some(created_state_id);
+    if let Some(row) = latest_row.filter(|_| is_created(latest_state)) {
+        if is_created(state) {
+            return true;
+        }
+        let removed = service
+            .delete_one_by_id(timelines, row, false, &InteractionProps::root())
+            .await;
+        if let Err(error) = removed {
+            tracing::error!(
+                episode_id = %episode_id,
+                error = %error,
+                "what the last reopening of an episode left behind could not be removed"
+            );
+            return false;
+        }
     }
 
     let row = PgRow::from_iter([
@@ -1315,7 +1438,7 @@ pub(super) async fn reopen_episode(
             error = %error,
             "an episode its grouping rule reopens could not be moved into its created state"
         );
-        return;
+        return false;
     }
 
     let mut cleared = PgRow::from_iter([
@@ -1341,4 +1464,5 @@ pub(super) async fn reopen_episode(
             "the resolved times of an episode its grouping rule reopened could not be cleared"
         );
     }
+    true
 }

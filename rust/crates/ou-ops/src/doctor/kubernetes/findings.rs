@@ -879,12 +879,12 @@ pub async fn request_from_here(url: &str) -> AddressAnswer {
         code: code.to_string(),
         message,
     };
-    let tls = match ou_http_kit::node_tls_config(ou_http_kit::CertificateCheck::Required) {
+    let tls = match ou_http_kit::node_tls_config(ou_http_kit::CertificateCheck::of_process()) {
         Ok(tls) => tls,
         Err(message) => return failed("ERROR", message),
     };
-    let client = match reqwest::Client::builder()
-        .use_preconfigured_tls(tls)
+    let client = match tls
+        .onto(reqwest::Client::builder())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(ADDRESS_TIMEOUT)

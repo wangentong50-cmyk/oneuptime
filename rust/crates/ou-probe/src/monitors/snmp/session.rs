@@ -1,6 +1,7 @@
 //! SNMP session, UDP transport, OID polling, config parsing, and monitor poll orchestration.
 
 use super::fibre_channel::read_fibre_channel_ports;
+use super::hardware_identity::add_what_its_maker_keeps;
 use super::transceivers::read_optics;
 use super::*;
 
@@ -223,7 +224,7 @@ pub async fn poll_snmp_get(
         }
     };
 
-    let msg = match exchange_snmp_request(target, &packet, request_id, timeout).await {
+    let msg = match exchange_snmp_request(target, &packet, request_id, (timeout, 0)).await {
         Ok(msg) => msg,
         Err((cause, is_timeout)) => return snmp_err_resp(start, cause, is_timeout),
     };
@@ -266,7 +267,9 @@ pub async fn poll_snmp_get(
     }
 }
 
-/// Sends `packet` to `target` and waits up to `timeout` for the reply to `request_id`.
+/// Sends `packet` to `target` and waits up to `timeout` for the reply to `request_id`. While none
+/// comes it sends the same again, up to `retries` times, and the reply to any of them counts: that
+/// of a slow device to the first may come after the second was sent.
 /// As in net-snmp's `Session.onMsg`, a datagram that does not decode and a reply to another
 /// request answer nothing, and are passed over; and the reply may come from any address: an
 /// agent polled on a virtual or multi-homed address can answer from another.
@@ -275,16 +278,17 @@ pub(super) async fn exchange_snmp_request(
     target: SocketAddr,
     packet: &[u8],
     request_id: i64,
-    timeout: Duration,
+    patience: (Duration, u32),
 ) -> Result<SnmpMessage, (String, bool)> {
-    exchange_snmp_request_with_security(target, packet, request_id, timeout, None, None, None).await
+    exchange_snmp_request_with_security(target, packet, request_id, patience, None, None, None)
+        .await
 }
 
 pub(super) async fn exchange_snmp_request_with_security(
     target: SocketAddr,
     packet: &[u8],
     request_id: i64,
-    timeout: Duration,
+    (timeout, mut retries): (Duration, u32),
     expected_v3_level: Option<SnmpSecurityLevel>,
     auth_ctx: Option<(SnmpV3AuthProtocol, &[u8])>,
     priv_ctx: Option<(SnmpV3PrivProtocol, &[u8])>,
@@ -296,13 +300,21 @@ pub(super) async fn exchange_snmp_request_with_security(
         .await
         .map_err(udp_failure("send"))?;
 
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut deadline = tokio::time::Instant::now() + timeout;
     let mut buf = vec![0u8; 65535];
     loop {
-        let len = tokio::time::timeout_at(deadline, sock.recv(&mut buf))
-            .await
-            .map_err(|_| (format!("SNMP poll to {target} timed out"), true))?
-            .map_err(udp_failure("recv"))?;
+        let Ok(received) = tokio::time::timeout_at(deadline, sock.recv(&mut buf)).await else {
+            if retries == 0 {
+                return Err((format!("SNMP poll to {target} timed out"), true));
+            }
+            retries -= 1;
+            sock.send_to(packet, target)
+                .await
+                .map_err(udp_failure("send"))?;
+            deadline = tokio::time::Instant::now() + timeout;
+            continue;
+        };
+        let len = received.map_err(udp_failure("recv"))?;
         let raw = &buf[..len];
         match peek_snmp_version(raw) {
             Ok(SnmpVersion::V3) => {
@@ -410,9 +422,9 @@ pub(super) fn snmp_err_resp(
 // ---------------------------------------------------------------------------
 
 /// An error-status (RFC 1157 4.1.1): the answer would not fit into one message.
-const TOO_BIG: i64 = 1;
+pub(super) const TOO_BIG: i64 = 1;
 /// An error-status: the device does not have the object that the error-index names.
-const NO_SUCH_NAME: i64 = 2;
+pub(super) const NO_SUCH_NAME: i64 = 2;
 
 /// SNMPv2 system group OIDs (`1.3.6.1.2.1.1.{1..6}.0`), read in their own best-effort GET.
 pub(super) const SYSTEM_GROUP_OIDS: [&str; 6] = [
@@ -943,6 +955,8 @@ pub(crate) struct SnmpSession {
     pub(super) v3_engine_id: Vec<u8>,
     v3_engine_boots: i64,
     v3_engine_time: i64,
+    /// How many times a question is sent again while no answer comes.
+    pub(super) retries: u32,
 }
 
 impl SnmpSession {
@@ -992,6 +1006,7 @@ impl SnmpSession {
             v3_engine_id: engine_id,
             v3_engine_boots: 0,
             v3_engine_time: 0,
+            retries: 0,
         })
     }
 
@@ -1112,14 +1127,17 @@ impl SnmpSession {
         }
     }
 
-    async fn discover_v3_engine_if_needed(&mut self, timeout: Duration) {
+    /// Asks the device for its engine ID, which every SNMPv3 request names (RFC 3414 §4), for
+    /// all security levels. A device that does not answer this one answers no other either.
+    async fn discover_v3_engine_if_needed(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(), (String, bool)> {
         if self.version != SnmpVersion::V3 || !self.v3_engine_id.is_empty() {
-            return;
+            return Ok(());
         }
-        // RFC 3414 §4: discover authoritative engine ID for ALL SNMPv3 security levels,
-        // including noAuthNoPriv.
         let req_id = rand::thread_rng().gen_range(1..=i64::from(i32::MAX));
-        if let Ok(probe_pkt) = encode_snmp_v3_pdu_message(
+        let probe_pkt = encode_snmp_v3_pdu_message(
             req_id,
             SnmpV3SecurityContext {
                 engine_id: &[],
@@ -1137,27 +1155,16 @@ impl SnmpSession {
                 error_index_or_max_rep: 0,
                 varbinds: &[],
             },
-        ) {
-            if let Ok(report) = exchange_snmp_request_with_security(
-                self.target,
-                &probe_pkt,
-                req_id,
-                timeout,
-                None,
-                None,
-                None,
-            )
-            .await
-            {
-                if let Some(ref v3) = report.v3 {
-                    if !v3.engine_id.is_empty() {
-                        self.v3_engine_id = v3.engine_id.clone();
-                        self.v3_engine_boots = v3.engine_boots;
-                        self.v3_engine_time = v3.engine_time;
-                    }
-                }
-            }
+        )
+        .map_err(|e| (e.to_string(), false))?;
+        let patience = (timeout, self.retries);
+        let report = exchange_snmp_request(self.target, &probe_pkt, req_id, patience).await?;
+        if let Some(v3) = report.v3.filter(|v3| !v3.engine_id.is_empty()) {
+            self.v3_engine_id = v3.engine_id;
+            self.v3_engine_boots = v3.engine_boots;
+            self.v3_engine_time = v3.engine_time;
         }
+        Ok(())
     }
 
     async fn ask(
@@ -1168,7 +1175,7 @@ impl SnmpSession {
         oids: &[String],
         timeout: Duration,
     ) -> Result<SnmpMessage, (String, bool)> {
-        self.discover_v3_engine_if_needed(timeout).await;
+        self.discover_v3_engine_if_needed(timeout).await?;
         let varbinds: Vec<SnmpVarbind> = oids
             .iter()
             .map(|oid| SnmpVarbind {
@@ -1204,7 +1211,7 @@ impl SnmpSession {
                 self.target,
                 &packet,
                 request_id,
-                timeout,
+                (timeout, self.retries),
                 expected_v3_level,
                 auth_ref,
                 priv_ref,
@@ -1440,7 +1447,7 @@ impl SnmpSession {
 }
 
 /// The device's answer that it does not give what it was asked for.
-fn refusal(reply: &SnmpMessage) -> String {
+pub(super) fn refusal(reply: &SnmpMessage) -> String {
     format!(
         "SNMP agent returned error-status {} at index {}",
         reply.error_status, reply.error_index
@@ -1454,7 +1461,8 @@ pub(super) fn is_refusal(cause: &str) -> bool {
 }
 
 pub(super) fn is_non_retryable_snmp_error(cause: &str) -> bool {
-    cause.contains("SNMPv3 Report PDU")
+    USM_OBJECTIONS.iter().any(|(_, words, _)| *words == cause)
+        || cause.contains("SNMPv3 Report PDU")
         || cause.contains("HMAC verification failed")
         || cause.contains("decryption failed")
         || cause.contains("replied without authentication")
@@ -1830,14 +1838,29 @@ async fn read_cached_entity_info(
     {
         return cached.entity_info;
     }
+    // What is read is kept for the hour only when the device answered every request.
+    let mut has_answered = true;
     let mut ent_vbs = Vec::new();
     for col in ENT_PHYSICAL_WALK_COLUMNS {
-        if let Ok(mut vbs) = session.walk_subtree(col, 2048, config.timeout, 25).await {
-            ent_vbs.append(&mut vbs);
+        match session.walk_subtree(col, 2048, config.timeout, 25).await {
+            Ok(mut vbs) => ent_vbs.append(&mut vbs),
+            Err((_, true)) => {
+                has_answered = false;
+                break;
+            }
+            Err(_) => {}
         }
     }
-    let parsed_entity = parse_chassis_entity_info(&ent_vbs);
-    if has_sys {
+    let mut info = parse_chassis_entity_info(&ent_vbs);
+    let sys_object_id = sys.sys_object_id.as_deref();
+    if let Err((cause, is_timeout)) =
+        add_what_its_maker_keeps(session, sys_object_id, &mut info, config.timeout).await
+    {
+        has_answered &= !is_timeout;
+        tracing::debug!(host = %config.hostname, cause, "a device's own objects of its hardware were not read");
+    }
+    let parsed_entity = (!info.is_empty()).then_some(Value::Object(info));
+    if has_sys && has_answered {
         GLOBAL_SNMP_INVENTORY_CACHE.record(cache_key, sys, parsed_entity.clone(), Instant::now());
     }
     parsed_entity

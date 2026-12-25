@@ -6,6 +6,7 @@
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use ou_i18n::ServerTranslator;
 use ou_wire::is_empty_error_phrase;
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
@@ -15,16 +16,21 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::email_log::clip_text;
-use crate::email_templates::EmailEnvelope;
+use crate::email_templates::{EmailEnvelope, ONEUPTIME_PRODUCT_NAME};
+use crate::installation_brand::installation_brand;
+use crate::rollup_category::may_roll_up;
 /// The category (`RollupCategory`'s stored value) an email of a
 /// `UserNotificationSetting.eventType` rolls up in, from Node's table.
 pub use crate::rollup_category::rollup_category_for_event;
 use crate::voice_sms::{write_code_for_call, TwimlStep};
 
+mod call_voice;
 mod server;
 mod twilio_variables;
 
+pub use call_voice::projects_choose_call_voice;
 pub use server::{SentThrough, ServerTelegramConfig, ServerTelephonyConfig, ServerWhatsAppConfig};
+pub use twilio_variables::server_twilio_environment_answer;
 
 // ============================================================================
 // 1. High-Risk Country Dialing Codes (#14454 Finding 5)
@@ -560,8 +566,11 @@ fn is_stripped_symbol_or_emoji(cp: u32) -> bool {
 /// `#14422` Finding 4): converts to GSM-7 look-alikes, drops the turn-off footer
 /// when doing so fits the message into 1 SMS segment, and caps extremely long owner
 /// SMS texts to at most 3 GSM-7 segments (~459 chars) while preserving any trailing URL.
+/// It is made to fit with the installation's own name in it, as it goes out.
 pub fn fit_notification_sms_for_sending(message: &str) -> String {
-    let written = to_gsm7_message(message);
+    let written = installation_brand()
+        .text(&to_gsm7_message(message))
+        .into_owned();
     if count_sms_segments(&written) <= 1 {
         return written;
     }
@@ -682,7 +691,8 @@ pub enum EmailRollupDecision {
 
 /// Records an owner email in `UserNotificationEmailRollupItem` and decides whether to
 /// send it immediately or defer it into the user's burst rollup (`EmailRollupWriter.ts`,
-/// `#14422` Finding 4).
+/// `#14422` Finding 4). One that cannot wait ([`may_roll_up`]) is sent and not recorded, so it
+/// does not count towards the rollup of the others.
 ///
 /// Fails open (`EmailRollupDecision::SendNow`) on any database error so broken rollup
 /// bookkeeping can NEVER drop a notification.
@@ -695,6 +705,9 @@ pub async fn record_or_defer_owner_email(
     envelope: &EmailEnvelope,
     now: DateTime<Utc>,
 ) -> EmailRollupDecision {
+    if !may_roll_up(event_type) {
+        return EmailRollupDecision::SendNow;
+    }
     // 1. Respect user opt-out in `UserNotificationEmailRollupSetting`.
     let setting_enabled: Option<bool> = match sqlx::query_scalar(
         r#"SELECT "isEnabled"
@@ -900,46 +913,68 @@ pub fn build_channel_verification_email(code: &str) -> EmailEnvelope {
     }
 }
 
-/// Builds the SMS verification text sent when adding or resending `UserSMS`
-/// (`UserSmsService.ts`, `#14451` Finding 1).
-pub fn build_channel_verification_sms(code: &str) -> String {
-    format!(
-        "This message is from OneUptime. Your verification code is {}",
-        code.trim()
+/// The SMS that verifies a number for somebody's pages, in their language
+/// (`VerificationCodeSms.ts`).
+pub fn build_channel_verification_sms(translator: ServerTranslator, code: &str) -> String {
+    verification_sms(
+        translator,
+        "This message is from {{product}}. Your verification code is {{code}}",
+        code,
     )
 }
 
-/// The SMS that verifies a number for incoming calls (`UserIncomingCallNumberService.ts`): it
-/// says what for, as the same person may be verifying the number for their pages too.
-pub fn build_incoming_call_number_verification_sms(code: &str) -> String {
-    format!(
-        "This message is from OneUptime. Your verification code for incoming call routing is {}",
-        code.trim()
+/// The SMS that verifies a number for incoming calls: it says what for, as the same person may be
+/// verifying the number for their pages too.
+pub fn build_incoming_call_number_verification_sms(
+    translator: ServerTranslator,
+    code: &str,
+) -> String {
+    verification_sms(
+        translator,
+        "This message is from {{product}}. Your verification code for incoming call routing is {{code}}",
+        code,
     )
 }
 
-/// Builds the spoken TwiML steps and plain message for `UserCall` verification, which says the
-/// code three times (`VerificationCodeCall.ts`, `#14451` Finding 1).
-pub fn build_channel_verification_call(code: &str) -> (String, Vec<TwimlStep>) {
-    let the_code = format!(
-        "Your verification code is {}",
-        write_code_for_call(code.trim())
+fn verification_sms(translator: ServerTranslator, sentence: &str, code: &str) -> String {
+    write_sms_message(&translator.translate_template(
+        sentence,
+        &[("product", ONEUPTIME_PRODUCT_NAME), ("code", code.trim())],
+    ))
+}
+
+/// What the call that verifies a number says, in one text and step by step: the code three times,
+/// a digit at a time (`VerificationCodeCall.ts`).
+pub fn build_channel_verification_call(
+    translator: ServerTranslator,
+    code: &str,
+) -> (String, Vec<TwimlStep>) {
+    let code = write_code_for_call(code.trim());
+    let say = |sentence: &str, name: &str, value: &str| {
+        translator.translate_template(sentence, &[(name, value)])
+    };
+    let opening = say(
+        "This is a call from {{project}}.",
+        "project",
+        ONEUPTIME_PRODUCT_NAME,
     );
-    let sentences = [
-        "This is a call from OneUptime.",
-        &the_code,
-        &the_code,
-        &the_code,
-        "Thank you for using OneUptime. Good bye.",
-    ];
+    let the_code = say("Your verification code is {{code}}.", "code", &code);
+    let goodbye = say(
+        "Thank you for using {{product}}. Good bye.",
+        "product",
+        ONEUPTIME_PRODUCT_NAME,
+    );
+    let sentences = [&opening, &the_code, &the_code, &the_code, &goodbye];
     let steps = sentences
         .iter()
-        .map(|sentence| TwimlStep::Say {
-            message: (*sentence).to_owned(),
+        .map(|sentence| TwimlStep::SaySpoken {
+            message: (*sentence).clone(),
+            record_number: None,
+            code: Some(code.clone()),
         })
         .chain([TwimlStep::Hangup])
         .collect();
-    (sentences.join(" "), steps)
+    (sentences.map(String::as_str).join(" "), steps)
 }
 
 /// What somebody is told when their code did not go out: where it was to go, and `reason` as its
@@ -1176,13 +1211,23 @@ mod tests {
         .execute(&pool)
         .await?;
 
-        // EmailRollup across alerts, alert-episodes, incident-episodes, and unknown category + currentStatus/currentStatusColor fallback
+        // How severe the record of each email is and how it stands is written down for the rollup.
+        const ALERT: &str = "Send alert created notification when I am the owner of the alert";
         let now = Utc::now();
         for (ev, sev_key) in [
-            ("AlertCreated", "alertSeverity"),
-            ("AlertEpisodeCreated", "episodeSeverity"),
-            ("IncidentEpisodeCreated", "episodeSeverity"),
-            ("ScheduledMaintenanceCreated", "other"),
+            (ALERT, "alertSeverity"),
+            (
+                "Send alert episode created notification when I am the owner of the alert episode",
+                "episodeSeverity",
+            ),
+            (
+                "Send incident episode created notification when I am the owner of the incident episode",
+                "episodeSeverity",
+            ),
+            (
+                "Send event created notification when I am the owner of the event",
+                "other",
+            ),
         ] {
             let mut vars = Map::new();
             vars.insert(sev_key.to_owned(), json!("Critical"));
@@ -1209,6 +1254,35 @@ mod tests {
             .await;
             assert_eq!(dec, EmailRollupDecision::SendNow);
         }
+        type Written = (String, Option<String>, Option<String>, String, String);
+        let written: Vec<Written> = sqlx::query_as(
+            r#"SELECT "rollupCategory", "severity", "severityColor", "currentState", "currentStateColor"
+               FROM "UserNotificationEmailRollupItem" WHERE "projectId" = $1
+               ORDER BY "rollupCategory""#,
+        )
+        .bind(project_id)
+        .fetch_all(&pool)
+        .await?;
+        let line = |category: &str, severity: Option<(&str, &str)>| -> Written {
+            let (severity, color) = severity.unzip();
+            (
+                category.to_owned(),
+                severity.map(str::to_owned),
+                color.map(str::to_owned),
+                "Triggered".to_owned(),
+                "#00ff00".to_owned(),
+            )
+        };
+        let critical = Some(("Critical", "#ff0000"));
+        assert_eq!(
+            written,
+            [
+                line("alert-episodes", critical),
+                line("alerts", critical),
+                line("incident-episodes", critical),
+                line("scheduled-maintenance", None),
+            ]
+        );
 
         // Closed pool exercises fail-open DB error branch cleanly
         pool.close().await;
@@ -1226,7 +1300,7 @@ mod tests {
                 project_id,
                 user_id,
                 "tc@example.test",
-                "AlertCreated",
+                ALERT,
                 &closed_env,
                 now,
             )

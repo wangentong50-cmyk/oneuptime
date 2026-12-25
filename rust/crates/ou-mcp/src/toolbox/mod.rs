@@ -45,10 +45,11 @@ mod rum;
 mod runbooks;
 mod security;
 mod serialize;
+mod shared;
 mod slos;
 mod traces;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
@@ -57,6 +58,7 @@ use std::time::Duration;
 use chrono::Utc;
 use ou_ai::code_host_commits::CodeHostCommits;
 use ou_ai::meaning;
+use ou_ai::setup_actions::holds_any_of;
 use ou_ai::{RedactionOptions, ToolResultSerializer};
 use ou_analytics_api::AnalyticsApiState;
 use ou_base_api::AuthResolver;
@@ -71,8 +73,9 @@ use self::citation::{citation, derived_target, CitationTarget};
 use self::error::ToolError;
 use self::read::Reader;
 use self::serialize::{Serialized, HIDE_ALL, KEEP_OBSERVABLES};
+pub use self::shared::SharedToolReads;
 use crate::api_client::McpApiClient;
-use crate::caller::{resolve_caller, ToolFamily};
+use crate::caller::{resolve_caller, ToolCaller, ToolFamily};
 use crate::catalog::{
     not_run_message, McpOperation, McpToolAccess, McpToolDescriptor, McpToolFailure,
     ToolAnnotations, ToolExecutionContext,
@@ -170,44 +173,63 @@ enum Gate {
 }
 
 impl Gate {
-    /// Whether `props` open it (`HeldPermissionsUtil.holdsAnyOf` with `labelledBlocksRefuse`): the
-    /// caller holds one of the permissions, and no team of theirs blocks any of them, even on
-    /// some labels. Coarser than a record's own check, so that a tool which sums a project up
-    /// never counts what a block keeps from its caller. Arguments that name nothing it reads are
-    /// refused in words of their own.
-    fn admits(self, props: &InteractionProps, args: &Args<'_>) -> Result<bool, ToolError> {
-        let read_permissions = |table: &str| {
+    /// The permissions it asks for, a group for each kind of thing the tool reads
+    /// (`getRequiredPermissionGroups`): its caller holds one of each group. Arguments that name
+    /// nothing the tool reads are refused in words of their own; where they are not, they leave a
+    /// group that nobody holds one of.
+    fn groups(self, args: &Args<'_>) -> Result<Vec<Vec<&'static str>>, ToolError> {
+        let readers = |table: &str| {
             ou_db_pg::find_table(table).map_or(&[][..], |table| table.read_permissions())
         };
-        let permissions: Vec<&str> = match self {
-            Self::AnyOf(permissions) => permissions.to_vec(),
-            Self::ReadsTable(table) => read_permissions(table).to_vec(),
-            Self::ReadsAnyTable(tables) => tables
-                .iter()
-                .flat_map(|table| read_permissions(table).iter().copied())
-                .collect(),
-            Self::Both(gates) => return Self::all_admit(gates, props, args),
-            Self::Asked(gates) => return Self::all_admit(&gates(args)?, props, args),
-        };
-        let held = RbacEngine::held_permissions_for(props, props.tenant_id.as_deref());
-        let blocked = permissions.iter().any(|permission| {
-            held.blocked.contains(*permission) || held.blocked_for_some_labels.contains(*permission)
-        });
-        Ok(!blocked && held.is_granted_any(&permissions, None))
-    }
-
-    /// Whether `props` open every one of `gates`; not when there are none.
-    fn all_admit(
-        gates: &[Self],
-        props: &InteractionProps,
-        args: &Args<'_>,
-    ) -> Result<bool, ToolError> {
-        for gate in gates {
-            if !gate.admits(props, args)? {
-                return Ok(false);
+        let each = |gates: &[Self]| {
+            let mut groups = Vec::new();
+            for gate in gates {
+                groups.extend(gate.groups(args)?);
             }
+            if groups.is_empty() {
+                groups.push(Vec::new());
+            }
+            Ok(groups)
+        };
+        match self {
+            Self::AnyOf(permissions) => Ok(vec![permissions.to_vec()]),
+            Self::ReadsTable(table) => Ok(vec![readers(table).to_vec()]),
+            Self::ReadsAnyTable(tables) => Ok(vec![tables
+                .iter()
+                .flat_map(|table| readers(table).iter().copied())
+                .collect()]),
+            Self::Both(gates) => each(gates),
+            Self::Asked(gates) => each(&gates(args)?),
         }
-        Ok(!gates.is_empty())
+    }
+}
+
+/// Whether `props` hold one permission of each of `groups` (`HeldPermissionsUtil.holdsAnyOf` with
+/// `labelledBlocksRefuse`), and no team of theirs blocks any of them, even on some labels.
+/// Coarser than a record's own check, so that a tool which sums a project up never counts what a
+/// block keeps from its caller. OneUptime itself and a server admin hold every permission.
+fn holds_one_of_each(props: &InteractionProps, groups: &[Vec<&'static str>]) -> bool {
+    if props.is_root || props.is_master_admin {
+        return true;
+    }
+    let held = RbacEngine::held_permissions_for(props, props.tenant_id.as_deref());
+    groups.iter().all(|group| holds_any_of(&held, group))
+}
+
+/// Why a tool did not run.
+#[derive(Debug)]
+enum NotRun {
+    /// Its caller does not hold one permission of each of these groups.
+    Gate(Vec<Vec<&'static str>>),
+    /// A product it is of is switched off on this server, as this says.
+    ProductOff(String),
+    /// What its arguments, a read of it or the plan stopped it with.
+    Failed(ToolError),
+}
+
+impl From<ToolError> for NotRun {
+    fn from(error: ToolError) -> Self {
+        Self::Failed(error)
     }
 }
 
@@ -510,31 +532,27 @@ struct Definition {
     toolsets: Vec<String>,
 }
 
-/// The tools' definitions by name. `tools.json` is part of this crate: the tests read it, and one
-/// that could not be read would leave its tools out of the catalog.
-fn definitions() -> &'static HashMap<String, Definition> {
-    static DEFINITIONS: OnceLock<HashMap<String, Definition>> = OnceLock::new();
-    DEFINITIONS.get_or_init(|| {
-        serde_json::from_str::<Vec<Definition>>(include_str!("tools.json"))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|definition| (definition.name.clone(), definition))
-            .collect()
-    })
+/// The tools' definitions, in the order Node listed them. `tools.json` is part of this crate: the
+/// tests read it, and one that could not be read would leave its tools out of the catalog.
+fn definitions() -> &'static [Definition] {
+    static DEFINITIONS: OnceLock<Vec<Definition>> = OnceLock::new();
+    DEFINITIONS.get_or_init(|| serde_json::from_str(include_str!("tools.json")).unwrap_or_default())
+}
+
+fn definition(name: &str) -> Option<&'static Definition> {
+    definitions().iter().find(|tool| tool.name == name)
 }
 
 /// Whether `toolset` holds the tool `name`; none when it is not one of these tools.
 pub(crate) fn in_toolset(name: &str, toolset: &str) -> Option<bool> {
-    definitions()
-        .get(name)
-        .map(|tool| tool.toolsets.iter().any(|held_by| held_by == toolset))
+    definition(name).map(|tool| tool.toolsets.iter().any(|held_by| held_by == toolset))
 }
 
 /// The tools this server offers, as Node's `generateSreIntelligenceTools` lists them.
 pub(crate) fn descriptors() -> Vec<McpToolDescriptor> {
-    TOOLS
+    definitions()
         .iter()
-        .filter_map(|tool| definitions().get(tool.name))
+        .filter(|definition| TOOLS.iter().any(|tool| tool.name == definition.name))
         .map(|tool| McpToolDescriptor {
             name: tool.name.clone(),
             description: tool.description.clone(),
@@ -552,7 +570,6 @@ pub(crate) fn descriptors() -> Vec<McpToolDescriptor> {
             table_name: None,
             crud_api_path: None,
             required_permissions: Vec::new(),
-            readable_columns: Vec::new(),
             is_analytics: false,
         })
         .collect()
@@ -598,51 +615,64 @@ impl Toolbox<'_> {
         ctx: &ToolExecutionContext,
         arguments: &Map<String, Value>,
     ) -> Result<Value, McpToolFailure> {
-        let (Some(auth), Some(api), Some(definition)) =
-            (self.auth, self.api, definitions().get(tool.name))
+        let (Some(auth), Some(_), Some(definition)) = (self.auth, self.api, definition(tool.name))
         else {
             return Err(McpToolFailure::from(not_run_message(tool.name)));
         };
         let caller = resolve_caller(auth, ctx, FAMILY).await?;
         let taken = taken_arguments(definition, arguments);
-        let args = Args::new(&taken, Utc::now());
-        // `refuseByGates`, then `refuseProductsOffOnServer`.
-        if !tool.gate.admits(&caller.props, &args)? {
-            return Err(ToolError::not_allowed(format!(
-                "Permission denied for tool: {}",
-                tool.name
-            ))
-            .into());
-        }
-        if let Some(products) = self.products {
-            if let Some(off) = products.first_off(tool.products).await {
-                return Err(ToolError::not_allowed(product_off_message(off)).into());
-            }
-        }
-
-        let reader = Reader {
-            service: self.service,
-            api,
-            analytics: self.analytics,
-            code_commits: self.code_commits,
-            code_readers: self.code_readers,
-            caller: &caller,
-        };
-        let output = tokio::time::timeout(
-            TOOL_EXECUTION_TIMEOUT,
-            (tool.run)(reader, args),
-        )
-        .await
-        .unwrap_or_else(|_| Err(ToolError::bad_data("Tool execution timed out.")))
-        .map_err(|error| {
-            tracing::debug!(tool = tool.name, error = %error.message, "an MCP tool of OneUptime AI's did not run");
-            McpToolFailure::from(error)
-        })?;
+        let output = self
+            .run_as(tool, &caller, &taken)
+            .await
+            .map_err(|not_run| {
+                McpToolFailure::from(match not_run {
+                    NotRun::Gate(_) => {
+                        ToolError::not_allowed(format!("Permission denied for tool: {}", tool.name))
+                    }
+                    NotRun::ProductOff(message) => ToolError::not_allowed(message),
+                    NotRun::Failed(error) => error,
+                })
+            })?;
         let output = ToolOutput {
             target: output.target.or_else(|| derived_target(tool.name, &taken)),
             ..output
         };
         Ok(self.answer(tool, definition, output, &caller.project_id))
+    }
+
+    /// Runs `tool` as `caller` with the arguments its schema takes: its gate and its products
+    /// first (`refuseByGates`, then `refuseProductsOffOnServer`), then the tool, held to its time.
+    async fn run_as(
+        &self,
+        tool: &Tool,
+        caller: &ToolCaller,
+        taken: &Map<String, Value>,
+    ) -> Result<ToolOutput, NotRun> {
+        let args = Args::new(taken, Utc::now());
+        let groups = tool.gate.groups(&args)?;
+        if !holds_one_of_each(&caller.props, &groups) {
+            return Err(NotRun::Gate(groups));
+        }
+        if let Some(products) = self.products {
+            if let Some(off) = products.first_off(tool.products).await {
+                return Err(NotRun::ProductOff(product_off_message(off)));
+            }
+        }
+        let reader = Reader {
+            service: self.service,
+            api: self.api,
+            analytics: self.analytics,
+            code_commits: self.code_commits,
+            code_readers: self.code_readers,
+            caller,
+        };
+        let output = tokio::time::timeout(TOOL_EXECUTION_TIMEOUT, (tool.run)(reader, args))
+            .await
+            .unwrap_or_else(|_| Err(ToolError::bad_data("Tool execution timed out.")))
+            .inspect_err(|error| {
+                tracing::debug!(tool = tool.name, error = %error.message, "a tool of OneUptime AI's did not run");
+            })?;
+        Ok(output)
     }
 
     /// The answer an MCP client gets, its words redacted once more, as a whole.
@@ -730,7 +760,10 @@ mod tests {
     #[test]
     fn every_tool_is_defined_and_every_definition_runs() {
         let run: BTreeSet<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        let defined: BTreeSet<&str> = definitions().keys().map(String::as_str).collect();
+        let defined: BTreeSet<&str> = definitions()
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
         assert_eq!(run, defined);
         assert_eq!(run.len(), TOOLS.len());
         assert_eq!(descriptors().len(), TOOLS.len());
@@ -756,8 +789,8 @@ mod tests {
         let member = || UserPermission::allow("ProjectMember".to_owned());
         let admits = |gate: Gate, permissions: Vec<UserPermission>| {
             let none = Map::new();
-            gate.admits(&caller_with(permissions), &Args::new(&none, Utc::now()))
-                .unwrap_or_default()
+            gate.groups(&Args::new(&none, Utc::now()))
+                .is_ok_and(|groups| holds_one_of_each(&caller_with(permissions), &groups))
         };
         assert!(admits(gate, vec![member()]));
         assert!(!admits(
@@ -779,6 +812,15 @@ mod tests {
         ));
         // A gate the arguments name none of admits nobody.
         assert!(!admits(Gate::Asked(|_| Ok(Vec::new())), vec![member()]));
+        // OneUptime itself and a server admin hold every permission.
+        assert!(holds_one_of_each(
+            &InteractionProps::root(),
+            &[vec!["ProjectMember"]]
+        ));
+        assert!(holds_one_of_each(
+            &InteractionProps::master_admin(None::<String>),
+            &[vec!["ProjectMember"]]
+        ));
     }
 
     #[test]
@@ -790,7 +832,8 @@ mod tests {
                 .map(|permission| UserPermission::allow((*permission).to_owned()))
                 .collect();
             let arguments = arguments.as_object().cloned().unwrap_or_default();
-            gate.admits(&caller_with(held), &Args::new(&arguments, Utc::now()))
+            gate.groups(&Args::new(&arguments, Utc::now()))
+                .map(|groups| holds_one_of_each(&caller_with(held), &groups))
                 .map_err(|error| error.message)
         };
         let host_logs = json!({ "resourceType": "Host", "signal": "logs" });
@@ -819,7 +862,7 @@ mod tests {
 
     #[test]
     fn arguments_the_schema_does_not_name_are_dropped() -> Result<(), String> {
-        let definition = definitions().get("get_trace").ok_or("get_trace")?;
+        let definition = definition("get_trace").ok_or("get_trace")?;
         let given = json!({"traceId": "abc", "projectId": PROJECT, "isRoot": true});
         assert_eq!(
             Value::Object(taken_arguments(

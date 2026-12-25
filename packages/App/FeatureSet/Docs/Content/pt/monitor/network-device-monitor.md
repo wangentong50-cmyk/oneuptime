@@ -780,7 +780,7 @@ Recorra a uma quando:
 
 Duas coisas a saber antes de executar uma:
 
-- A sonda precisa de um ambiente de execução que permita ICMP. A varredura faz o ping com `fping`, um único processo para milhares de endereços, e dá a cada endereço os dois ecos com um segundo de intervalo que o `ping` daria. Quando o `fping` está ausente ou falha, ela executa em vez disso o `ping` do sistema operacional uma vez por endereço, o que custa mais CPU à sonda. Em ambos os casos, o contêiner da sonda precisa da capability `NET_RAW`. As implantações do próprio OneUptime a têm: `docker-compose.base.yml` e o `probeContainerSecurityContext` do chart Helm adicionam `NET_RAW`, e a imagem da sonda instala `fping` e `iputils-ping`. Uma falha aqui geralmente significa que um `securityContext` do Kubernetes endurecido removeu `NET_RAW`, ou que uma imagem de sonda personalizada deixou de fora tanto o `fping` quanto o `ping`. Uma varredura ICMP não tem então mais nada a tentar, então ela falha com uma mensagem que diz isso, em vez de informar uma faixa vazia. Se o ping parar de funcionar no meio do caminho, a varredura mantém os hosts que já confirmou e informa que a faixa não foi totalmente verificada.
+- A sonda precisa de um ambiente de execução que permita ICMP. A varredura faz o ping com `fping`, um único processo para milhares de endereços, e dá a cada endereço os dois ecos com um segundo de intervalo que o `ping` daria. Quando o `fping` está ausente ou falha, ela executa em vez disso o `ping` do sistema operacional uma vez por endereço, o que custa mais CPU à sonda. O `fping` precisa da capability `NET_RAW`; o `ping` precisa dela ou de um `net.ipv4.ping_group_range` que inclua o usuário da sonda. As implantações do próprio OneUptime a têm: `docker-compose.base.yml` e o `probeContainerSecurityContext` do chart Helm adicionam `NET_RAW`, e a imagem da sonda instala `fping` e `iputils-ping`. Uma falha aqui geralmente significa que um `securityContext` do Kubernetes endurecido removeu `NET_RAW`, ou que uma imagem de sonda personalizada deixou de fora tanto o `fping` quanto o `ping`. Uma varredura ICMP não tem então mais nada a tentar, então ela falha com uma mensagem que diz isso, em vez de informar uma faixa vazia. Se o ping parar de funcionar no meio do caminho, a varredura mantém os hosts que já confirmou e informa que a faixa não foi totalmente verificada.
 - Tudo o que ela encontra é importado como dispositivo consultado pela sonda sem credenciais, que recebe ping da sonda da varredura desde a primeira sondagem. Adicione credenciais, no dispositivo ou como um perfil nele ou no site dele, quando as tiver, e a sonda começa também a fazer o walk do dispositivo.
 
 Uma varredura ICMP encontra apenas hosts que respondem ao eco ICMP. Hosts que descartam ping (hosts Windows por padrão, e muitas vezes VLANs de gerenciamento) ficam invisíveis para ela mesmo quando respondem a SNMP. Uma varredura SNMP cobre esse caso: quando a passada de ping dela não encontra nenhum equipamento que responda a SNMP, ela volta e consulta via SNMP também os endereços silenciosos. Então, se você espera dispositivos gerenciados em uma faixa e uma varredura ICMP volta vazia, mude o **Método de varredura** dela para **SNMP**.
@@ -952,7 +952,7 @@ Depois de adicionar o pacote, escolha as severidades e as políticas de plantão
 
 ## Traps SNMP
 
-A sondagem pega um problema na próxima sondagem; os traps o pegam em segundos. Cada sonda executa um receptor de traps SNMP que aceita traps e informs v1, v2c e v3 e os encaminha ao OneUptime. Ele confirma cada inform, para que o dispositivo pare de reenviá-lo.
+A sondagem pega um problema na próxima sondagem; os traps o pegam em segundos. Cada sonda executa um receptor de traps SNMP que aceita traps e informs v1, v2c e v3 e os encaminha ao OneUptime. Ele confirma cada inform que aceita, para que o dispositivo pare de reenviá-lo.
 
 ```mermaid title="De um trap a um incidente"
 flowchart TB
@@ -978,6 +978,8 @@ O receptor vem ativado por padrão e escuta em UDP 162. Configure-o na sonda com
 | `PROBE_SNMP_TRAP_RATE_LIMIT_PER_MINUTE` | Quantos traps ele encaminha por minuto antes de descartar o resto. | `300` |
 | `PROBE_SNMP_ENGINE_ID` | O ID de motor SNMPv3 da sonda, em hexadecimal (de 5 a 32 octetos). Defina-o só para manter o ID de motor de um receptor que esta sonda substitui. | Derivado do ID da sonda |
 
+O limite vale para todos os dispositivos juntos. Quando ele se esgota, os traps de um dispositivo que enviou menos de um décimo dele ainda passam, até outro tanto para todos esses dispositivos, de modo que um dispositivo barulhento não silencia os outros. A sonda descarta o resto e registra no log quantos, e qual endereço enviou mais. Ela não confirma um inform que descarta, então o dispositivo o envia de novo.
+
 Com a rede do host, que toda configuração da página [Sondas personalizadas](/docs/probe/custom-probe) usa, a sonda recebe os traps no próprio endereço do host. Sem ela, publique a porta UDP para que os traps possam chegar até ela:
 
 ```bash
@@ -986,7 +988,7 @@ docker run ... -p 162:162/udp oneuptime/probe
 
 Fora do Docker, uma porta abaixo de 1024 exige privilégios elevados: execute a sonda com eles, ou defina `PROBE_SNMP_TRAP_RECEIVER_PORT` como uma porta acima de 1024 e envie para lá os traps dos seus dispositivos. Uma falha de bind é registrada em log e nunca afeta a sondagem. A página da sonda indica a porta que ela não consegue abrir, e a sonda tenta novamente a cada 30 segundos.
 
-`probe-1`, a sonda que um OneUptime auto-hospedado executa com o Docker Compose, usa a própria rede do servidor e não tem privilégio para a porta 162. Defina `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` no `config.env`, execute `npm start` e envie os traps dos seus dispositivos para a porta 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` desativa o receptor de traps dela.
+`probe-1`, a sonda que um OneUptime auto-hospedado executa com o Docker Compose, usa a própria rede do servidor e recebe os traps na porta 162 dele. Se outro programa do servidor ocupar essa porta, defina `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` no `config.env`, execute `npm start` e envie os traps dos seus dispositivos para a porta 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` desativa o receptor de traps dela.
 
 Depois, aponte o destino de traps dos seus dispositivos para a sonda; no Cisco IOS, por exemplo:
 

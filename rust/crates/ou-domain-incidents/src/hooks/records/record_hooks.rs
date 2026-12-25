@@ -58,11 +58,8 @@ impl ModelHooks for RecordHooks {
             self.record == Record::Incident && is_postmortem_written_by(&update_by.data);
         let sev_keys = severity_keys_for(self.record);
         let sev_written = is_present(&update_by.data, &sev_keys);
-        let labels_written = update_by.data.contains_key("labels")
-            || update_by
-                .list_changes
-                .as_ref()
-                .is_some_and(|lists| lists.contains_key("labels"));
+        let labels_written = update_by.data.contains_key("labels");
+        let is_rule_input_written = writes_rule_input(&update_by.data, &sev_keys);
         let reminders_written = update_by.data.contains_key("enableReminders");
         let analytics_written = is_analytics_update_written(self.record, &update_by.data);
         let root_cause_written =
@@ -70,15 +67,11 @@ impl ModelHooks for RecordHooks {
         let needs_snapshot = told.is_some()
             || is_told_alone(&update_by.data)
             || is_postmortem_written
-            || sev_written
-            || labels_written
+            || is_rule_input_written
             || reminders_written
             || analytics_written
             || root_cause_written
-            || !scope_changes.is_empty()
-            || update_by.data.contains_key("title")
-            || update_by.data.contains_key("description")
-            || update_by.data.contains_key("monitors");
+            || !scope_changes.is_empty();
         if needs_snapshot {
             let mut select = told.unwrap_or_default();
             select.extend(columns(&["_id", "projectId"]));
@@ -108,6 +101,12 @@ impl ModelHooks for RecordHooks {
                 .service
                 .find_rows_and_hold_update_to_them(ctx.table, &mut update_by, &select)
                 .await?;
+            if is_rule_input_written && self.postgres.is_some() {
+                let kind = self.record.triggered_kind();
+                queue_pages_with_update(&mut update_by, kind, &before, |data, row| {
+                    detect_record_rule_changes(self.record, data, Some(row)).for_paging()
+                });
+            }
             return Ok(OnUpdate::with_carry_forward(
                 update_by,
                 CarryForward::new(EditedRecords {
@@ -159,12 +158,7 @@ impl ModelHooks for RecordHooks {
                 self.tell_postmortem_note_changed(ctx, &record, data, props)
                     .await;
             }
-            if changes_topic(data) {
-                self.feeds
-                    .workspace_messaging
-                    .refresh_channel_topic(&record)
-                    .await;
-            }
+            topic_follows_edit(&self.feeds, &record, data).await;
         }
 
         // Status-page scope-change feed entries & missed added-pages requeue (`A4-T2-18`).
@@ -354,9 +348,15 @@ impl ModelHooks for RecordHooks {
             add_member_roles(ctx, &record_id, &project_id, create_by).await;
         }
         if let Some(alerts) = carried_alerts {
-            let caller = &create_by.props;
-            apply_carried_incident_alerts(ctx, &self.feeds, &created, caller, &alerts, is_resumed)
-                .await;
+            apply_carried_incident_alerts(
+                ctx,
+                &self.feeds,
+                &created,
+                create_by,
+                &alerts,
+                is_resumed,
+            )
+            .await;
         }
         // Told of it as owners added only when OneUptime's own write asks (`notifyOwners`).
         let misc = &create_by.misc_data_props;
@@ -414,21 +414,14 @@ impl ModelHooks for RecordHooks {
                 .await;
         }
 
-        let effective_secret = if self.encryption_secret.is_empty() {
-            ctx.service.encryption_secret()
-        } else {
-            self.encryption_secret.as_str()
-        };
-
         if let Some(alert) = &new_alert {
             alert.rules_read_owners();
         }
         let is_quiet = if let Some((pool, proj_uuid, rec_uuid)) = parsed_uuids {
-            self.dispatch_post_create_paging_grouping_and_ai(
+            self.page_and_group_created(
                 ctx,
                 pool,
                 names,
-                effective_secret,
                 &project_id,
                 proj_uuid,
                 rec_uuid,
@@ -437,7 +430,7 @@ impl ModelHooks for RecordHooks {
                 starting_stage,
                 is_resumed,
             )
-            .await?
+            .await
         } else {
             release_created_notification(self.postgres.as_ref(), names, &created).await;
             false
@@ -445,23 +438,62 @@ impl ModelHooks for RecordHooks {
         if let (true, Some((pool, proj_uuid, rec_uuid))) =
             (new_alert.is_some_and(NewAlert::finish), parsed_uuids)
         {
+            let change = RecordChange {
+                kind: TriggeredRecordKind::Alert,
+                project_id: proj_uuid,
+                record_id: rec_uuid,
+                changed: Changed::Owners,
+            };
             let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
-            let runs = alert_owners_changed(feed, proj_uuid, rec_uuid).await;
-            self.run_starter.start_in_background(runs);
+            let job = change.job(Uuid::new_v4());
+            change.page_now(feed, &self.run_starter, &job).await;
         }
-        on_create.carry_forward = CarryForward::new(StepsDone { kept, is_quiet });
+        // What was queued and decided before the server stopped stands.
+        let begun = match parsed_uuids {
+            Some((pool, _, rec_uuid))
+                if is_resumed && starting_stage != StartingStage::Resolved =>
+            {
+                AiBegun::of(pool, self.record, rec_uuid).await?
+            }
+            _ => AiBegun::default(),
+        };
+        on_create.carry_forward = CarryForward::new(CreatedRecord {
+            stage: starting_stage,
+            begun,
+            done: StepsDone { kept, is_quiet },
+        });
         Ok(created)
     }
 
+    /// The rest of a create, which waits until the creator owns the record as Node's does: an
+    /// incident that a rule declares from an alert takes the alert's owners, and the notification
+    /// rules its channels are opened by may ask who owns the record.
     async fn after_create_owners(
         &self,
-        _ctx: HookContext<'_>,
+        ctx: HookContext<'_>,
         on_create: &mut OnCreate,
         created: &PgRow,
     ) {
-        let record = self
-            .record
-            .workspace(&id_of(created, "projectId"), &id_of(created, "_id"));
+        let Some(CreatedRecord { stage, begun, done }) = on_create.carry_forward.take() else {
+            return;
+        };
+        let (project_id, record_id) = (id_of(created, "projectId"), id_of(created, "_id"));
+        // One created resolved is over.
+        if stage != StartingStage::Resolved {
+            if let (Some(pool), Ok(project_uuid), Ok(record_uuid)) = (
+                self.postgres.as_ref(),
+                Uuid::parse_str(&project_id),
+                Uuid::parse_str(&record_id),
+            ) {
+                self.run_rules_that_follow_up(ctx, pool, (project_uuid, record_uuid), begun)
+                    .await;
+            }
+        }
+        if self.record == Record::Alert && stage != StartingStage::Resolved {
+            self.check_incidents_again(&project_id, &record_id).await;
+        }
+        let record = self.record.workspace(&project_id, &record_id);
+        on_create.carry_forward = CarryForward::new(done);
         record_follow_up::let_go_when_done(self.postgres.as_ref(), &record, on_create).await;
     }
 
@@ -667,6 +699,18 @@ impl ModelHooks for RecordHooks {
                         "Failed to recount episode after member record deletion"
                     );
                 }
+                let kind = if is_incident {
+                    WorkspaceEventType::IncidentEpisode
+                } else {
+                    WorkspaceEventType::AlertEpisode
+                };
+                let episode =
+                    WorkspaceRecord::new(project_id.to_string(), kind, episode_id.to_string());
+                // Its title may say how many it has.
+                self.feeds
+                    .workspace_messaging
+                    .refresh_channel_topic(&episode)
+                    .await;
             }
 
             cancel_active_on_call_runs_for_records(pool, run_col, deleted_ids, noun).await;
@@ -687,10 +731,7 @@ impl ModelHooks for RecordHooks {
                     by_project.entry(proj_uuid).or_default().push(rec_uuid);
                 }
             }
-            let measured_kind = match self.record {
-                Record::Incident => MeasuredRecordKind::Incident,
-                Record::Alert => MeasuredRecordKind::Alert,
-            };
+            let measured_kind = self.record.measured_kind();
             for (proj_uuid, rec_ids) in by_project {
                 self.analytics
                     .tombstone_deleted_records(measured_kind, proj_uuid, &rec_ids)
@@ -699,6 +740,23 @@ impl ModelHooks for RecordHooks {
         }
 
         Ok(())
+    }
+
+    /// When somebody was first paged about the record is a moment a measurement starts or ends
+    /// at.
+    async fn on_bookkeeping_written(
+        &self,
+        ctx: HookContext<'_>,
+        project_id: Uuid,
+        ids: &[Uuid],
+        columns: &[&str],
+    ) {
+        if columns.contains(&"firstPagedAt") {
+            let kind = self.record.measured_kind();
+            self.analytics
+                .refresh_measurements_and_metrics(ctx.service, kind, project_id, ids)
+                .await;
+        }
     }
 }
 
@@ -762,10 +820,7 @@ impl RecordHooks {
         {
             return;
         }
-        let measured_kind = match self.record {
-            Record::Incident => MeasuredRecordKind::Incident,
-            Record::Alert => MeasuredRecordKind::Alert,
-        };
+        let measured_kind = self.record.measured_kind();
         let mut refresh_by_project: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for &rec_id in updated_ids {
             let rec_id_str = rec_id.to_string();
@@ -848,33 +903,13 @@ impl RecordHooks {
         updated_ids: &[Uuid],
         moved_state_ids: &[Uuid],
     ) {
-        let data = &update_by.data;
-        let sev_keys = severity_keys_for(self.record);
-        let sev_written = is_present(data, &sev_keys);
-        let labels_list_changed = update_by
-            .list_changes
-            .as_ref()
-            .is_some_and(|lists| lists.contains_key("labels"));
-        let labels_written = data.contains_key("labels") || labels_list_changed;
-        let reminders_written = data.contains_key("enableReminders");
-        let affects_on_call_or_owner_rules = sev_written
-            || data.contains_key("title")
-            || data.contains_key("description")
-            || labels_written
-            || data.contains_key("monitors");
-        if !affects_on_call_or_owner_rules && !reminders_written {
+        let affects_on_call_rules =
+            writes_rule_input(&update_by.data, &severity_keys_for(self.record));
+        if !affects_on_call_rules && !update_by.data.contains_key("enableReminders") {
             return;
         }
         let Some(ref pool) = self.postgres else {
             return;
-        };
-        let kind = match self.record {
-            Record::Incident => TriggeredRecordKind::Incident,
-            Record::Alert => TriggeredRecordKind::Alert,
-        };
-        let rule_kind = match self.record {
-            Record::Incident => RuleRecordKind::Incident,
-            Record::Alert => RuleRecordKind::Alert,
         };
         let reminder_kind = match self.record {
             Record::Incident => ReminderRecordKind::Incident,
@@ -894,97 +929,33 @@ impl RecordHooks {
             else {
                 continue;
             };
-            let changes = detect_record_rule_changes(
-                pool,
-                self.record,
-                rec_id,
-                data,
-                labels_list_changed,
-                before_row,
-            )
-            .await;
+            let changes = detect_record_rule_changes(self.record, &update_by.data, before_row);
 
-            if affects_on_call_or_owner_rules {
-                match reevaluate_waiting_runs_on_record_change_with_feed(
-                    pool,
-                    Some(run_feed(pool, ctx, &self.feeds, self.cache.as_deref())),
-                    kind,
-                    proj_uuid,
-                    rec_id,
-                )
-                .await
+            if affects_on_call_rules {
+                let change = RecordChange {
+                    kind: self.record.triggered_kind(),
+                    project_id: proj_uuid,
+                    record_id: rec_id,
+                    changed: changes.for_paging(),
+                };
+                let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+                page_for_update(feed, &self.run_starter, change, update_by).await;
+                if self.record == Record::Incident
+                    && !lifecycle::is_incident_resolved(pool, proj_uuid, rec_id).await
                 {
-                    Ok(started) => self.run_starter.start_in_background(started),
-                    Err(err) => tracing::error!(
-                        record_id = %rec_id,
-                        project_id = %proj_uuid,
-                        error = %err,
-                        "Failed to re-evaluate waiting on-call runs on record update"
-                    ),
-                }
-                if changes.severity_changed || changes.labels_changed {
-                    match release_ai_holds_on_record_change(
-                        pool,
-                        Some(run_feed(pool, ctx, &self.feeds, self.cache.as_deref())),
-                        kind,
-                        proj_uuid,
-                        rec_id,
-                        now,
-                    )
-                    .await
-                    {
-                        Ok(released) => self.run_starter.start_in_background(released),
-                        Err(err) => tracing::error!(
-                            record_id = %rec_id,
-                            project_id = %proj_uuid,
-                            error = %err,
-                            "Failed releasing AI first-responder holds on record update"
-                        ),
-                    }
-                    if self.record == Record::Incident {
-                        match apply_incident_on_call_rules_on_change(
-                            pool,
-                            Some(run_feed(pool, ctx, &self.feeds, self.cache.as_deref())),
-                            proj_uuid,
-                            rec_id,
-                            now,
-                        )
-                        .await
+                    if changes.severity_changed {
+                        if let Err(err) =
+                            recalculate_sla_for_incident(pool, ctx.service, proj_uuid, rec_id).await
                         {
-                            Ok(scheduled) => self.run_starter.start_in_background(scheduled),
-                            Err(err) => tracing::error!(
+                            tracing::error!(
                                 record_id = %rec_id,
                                 project_id = %proj_uuid,
                                 error = %err,
-                                "Failed evaluating IncidentOnCallRule on incident update"
-                            ),
+                                "Failed to recalculate incident SLA on record update"
+                            );
                         }
                     }
-                }
-                if let Err(err) =
-                    apply_owner_rules(pool, ctx.service, rule_kind, proj_uuid, rec_id).await
-                {
-                    tracing::error!(
-                        record_id = %rec_id,
-                        project_id = %proj_uuid,
-                        error = %err,
-                        "Failed to re-evaluate owner rules on record update"
-                    );
-                }
-                if self.record == Record::Incident {
-                    if let Err(err) =
-                        recalculate_sla_for_incident(pool, ctx.service, proj_uuid, rec_id).await
-                    {
-                        tracing::error!(
-                            record_id = %rec_id,
-                            project_id = %proj_uuid,
-                            error = %err,
-                            "Failed to recalculate incident SLA on record update"
-                        );
-                    }
-                    if !moved_state_ids.contains(&rec_id)
-                        && !lifecycle::is_incident_resolved(pool, proj_uuid, rec_id).await
-                    {
+                    if !moved_state_ids.contains(&rec_id) {
                         let ws_record = self
                             .record
                             .workspace(&proj_uuid.to_string(), &rec_id.to_string());
@@ -1012,7 +983,7 @@ impl RecordHooks {
                     );
                 }
             }
-            if affects_on_call_or_owner_rules {
+            if affects_on_call_rules {
                 let project_llm = self.project_llm.get();
                 let starter = ou_ai::InvestigationStarter {
                     pool,
@@ -1056,14 +1027,14 @@ impl RecordHooks {
             Record::Alert => ReminderRecordKind::Alert,
         };
         or_logged(
-            apply_label_rules(pool, rule_kind, proj_uuid, rec_uuid).await,
-            0,
-            &format!("Label rules failed in {}.onCreateSuccess", names.service),
-        );
-        or_logged(
             apply_owner_rules(pool, ctx.service, rule_kind, proj_uuid, rec_uuid).await,
             0,
             &format!("Owner rules failed in {}.onCreateSuccess", names.service),
+        );
+        or_logged(
+            apply_label_rules(pool, ctx.service, rule_kind, proj_uuid, rec_uuid).await,
+            0,
+            &format!("Label rules failed in {}.onCreateSuccess", names.service),
         );
         let now = Utc::now();
         if self.record == Record::Incident && stage != StartingStage::Resolved {
@@ -1122,13 +1093,23 @@ impl RecordHooks {
         Ok(())
     }
 
+    /// The secret private records' grouping keys are made with.
+    fn grouping_secret<'a>(&'a self, ctx: &HookContext<'a>) -> &'a str {
+        if self.encryption_secret.is_empty() {
+            ctx.service.encryption_secret()
+        } else {
+            self.encryption_secret.as_str()
+        }
+    }
+
+    /// Pages the on-call policies of a record just created and groups it into an episode. Whether
+    /// it is quiet: an alert whose grouping rule tells of its episode instead.
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_post_create_paging_grouping_and_ai(
+    async fn page_and_group_created(
         &self,
         ctx: HookContext<'_>,
         pool: &PgPool,
         names: &Names,
-        effective_secret: &str,
         project_id: &str,
         proj_uuid: Uuid,
         rec_uuid: Uuid,
@@ -1136,8 +1117,9 @@ impl RecordHooks {
         created: &PgRow,
         stage: StartingStage,
         is_resumed: bool,
-    ) -> Result<bool, DbError> {
+    ) -> bool {
         let is_ongoing = stage != StartingStage::Resolved;
+        let effective_secret = self.grouping_secret(&ctx);
         let grouping_options = PgGroupingOptions {
             may_open_episode: stage == StartingStage::Open,
             is_resumed,
@@ -1154,19 +1136,9 @@ impl RecordHooks {
                 )
                 .await;
                 if let Ok(scheduled) = &scheduled {
-                    remember_created_record_runs_page_start(
-                        self.cache.as_deref(),
-                        created,
-                        &scheduled.immediate_execution_log_ids,
-                    )
-                    .await;
-                    tell_runs_created(
-                        run_feed(pool, ctx, &self.feeds, self.cache.as_deref()),
-                        &scheduled.execution_log_ids,
-                    )
-                    .await;
-                    self.run_starter
-                        .start_in_background(scheduled.immediate_execution_log_ids.clone());
+                    let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+                    let incident = (TriggeredRecordKind::Incident, proj_uuid, rec_uuid);
+                    start_runs(feed, &self.run_starter, incident, created, scheduled).await;
                 }
                 or_logged(
                     scheduled.map(|_| ()),
@@ -1193,22 +1165,17 @@ impl RecordHooks {
                         episode_id,
                         rule_id,
                         ..
-                    }) = outcome
+                    }) = &outcome
                     {
                         episode_roles::give_grouping_rule_roles(
-                            ctx,
-                            project_id,
-                            &episode_id,
-                            &rule_id,
+                            ctx, project_id, episode_id, rule_id,
                         )
                         .await;
                     }
-                    or_logged(
-                        apply_runbook_rules(pool, RuleRecordKind::Incident, proj_uuid, rec_uuid)
-                            .await,
-                        0,
-                        "Runbook rules failed in IncidentService.onCreateSuccess",
-                    );
+                    if outcome.is_some_and(|outcome| may_have_reopened(&outcome, is_resumed)) {
+                        self.page_reopened_episode(ctx, pool, (proj_uuid, rec_uuid), created)
+                            .await;
+                    }
                 }
             }
             Record::Alert => {
@@ -1224,7 +1191,12 @@ impl RecordHooks {
                     )
                     .await;
                     match grouped {
-                        Ok((_, suppress)) => suppress,
+                        Ok((outcome, suppress)) => {
+                            let alert = (proj_uuid, rec_uuid);
+                            let is_paged = !may_have_reopened(&outcome, is_resumed)
+                                || self.page_reopened_episode(ctx, pool, alert, created).await;
+                            suppress && is_paged
+                        }
                         Err(err) => {
                             tracing::error!(
                                 "Episode grouping failed in AlertService.onCreateSuccess: {err}"
@@ -1278,19 +1250,9 @@ impl RecordHooks {
                     )
                     .await;
                     if let Ok(scheduled) = &scheduled {
-                        remember_created_record_runs_page_start(
-                            self.cache.as_deref(),
-                            created,
-                            &scheduled.immediate_execution_log_ids,
-                        )
-                        .await;
-                        tell_runs_created(
-                            run_feed(pool, ctx, &self.feeds, self.cache.as_deref()),
-                            &scheduled.execution_log_ids,
-                        )
-                        .await;
-                        self.run_starter
-                            .start_in_background(scheduled.immediate_execution_log_ids.clone());
+                        let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+                        let alert = (TriggeredRecordKind::Alert, proj_uuid, rec_uuid);
+                        start_runs(feed, &self.run_starter, alert, created, scheduled).await;
                     }
                     or_logged(
                         scheduled.map(|_| ()),
@@ -1298,84 +1260,181 @@ impl RecordHooks {
                         "On-call policy scheduling failed in AlertService.onCreateSuccess",
                     );
                 }
-                if is_ongoing {
-                    or_logged(
-                        evaluate_alert_incident_rules(
-                            pool,
-                            ctx.service,
-                            effective_secret,
-                            proj_uuid,
-                            rec_uuid,
-                            Utc::now(),
-                        )
-                        .await,
-                        AlertIncidentRuleResult::NoRuleMatched,
-                        "Alert-to-incident rules failed in AlertService.onCreateSuccess",
-                    );
-                    or_logged(
-                        apply_runbook_rules(pool, RuleRecordKind::Alert, proj_uuid, rec_uuid).await,
-                        0,
-                        "Runbook rules failed in AlertService.onCreateSuccess",
-                    );
-                }
             }
         }
-
-        // Fail-safe AI investigation & auto-remediation rule triggers (`#14463` #1/#5,
-        // `A4-T2-06`): skipped when declared already resolved (`StartingStageUtil.isOngoing`).
-        if is_ongoing {
-            let entity = self.record.rule_entity();
-            let admission = self.project_llm.get();
-            let investigation = ou_ai::trigger_investigation_on_create(
-                pool,
-                admission.as_deref(),
-                proj_uuid,
-                entity.name(),
-                rec_uuid,
-            )
-            .await;
-            let mut is_investigation_queued = or_logged(
-                investigation.map(|outcome| outcome.is_queued()),
-                false,
-                &format!(
-                    "AI investigation trigger failed in {}.onCreateSuccess",
-                    names.service
-                ),
-            );
-            let mut is_decided = false;
-            if is_resumed {
-                // What was queued and decided before its server stopped stands.
-                let store = PgAiPipelinesStore::new(pool.clone());
-                let kind = entity.name().to_ascii_lowercase();
-                let id = rec_uuid.to_string();
-                is_investigation_queued |= store.has_active_investigation(&kind, &id).await?;
-                is_decided = store
-                    .find_latest_remediation_decision_for_subject(&kind, &id)
-                    .await?
-                    .is_some();
-            }
-
-            // The rules that fix it wait for its investigation, when one was queued.
-            if !is_decided {
-                or_logged(
-                    ou_ai::apply_rules_to_new_record(
-                        pool,
-                        proj_uuid,
-                        entity,
-                        rec_uuid,
-                        is_investigation_queued,
-                    )
-                    .await,
-                    (),
-                    &format!(
-                        "Auto-remediation rule evaluation failed in {}.onCreateSuccess",
-                        names.service
-                    ),
-                );
-            }
-        }
-        Ok(is_quiet)
+        is_quiet
     }
+
+    /// Runs the on-call policies again of the episode that a grouping rule opened again for the new
+    /// `record`, if it did. Says whether the episode pages all of them: where one could not be
+    /// started, an alert does not leave its pages to the episode. The record's follow-up job starts
+    /// those that are left.
+    async fn page_reopened_episode(
+        &self,
+        ctx: HookContext<'_>,
+        pool: &PgPool,
+        record: (Uuid, Uuid),
+        created: &PgRow,
+    ) -> bool {
+        let kind = match self.record {
+            Record::Incident => TriggeredRecordKind::Incident,
+            Record::Alert => TriggeredRecordKind::Alert,
+        };
+        let (project_id, record_id) = record;
+        match schedule_on_call_policies_of_reopened_episode(pool, kind, record).await {
+            Ok(Some(episode)) => {
+                let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+                let reopened = (episode.kind, project_id, episode.id);
+                start_runs(
+                    feed,
+                    &self.run_starter,
+                    reopened,
+                    created,
+                    &episode.scheduled,
+                )
+                .await;
+                episode.scheduled.not_started == 0
+            }
+            Ok(None) => true,
+            Err(error) => {
+                tracing::error!(
+                    %project_id,
+                    %record_id,
+                    %error,
+                    "the on-call policies of the episode that a grouping rule opened again for a \
+                     new record did not start"
+                );
+                false
+            }
+        }
+    }
+
+    /// The rules that act on a record once its owners are known: those that declare an incident
+    /// from an alert, those that run a runbook, and those that investigate it with AI and fix it.
+    /// Each is on its own: one that fails is logged. What AI has `begun` is not begun again.
+    async fn run_rules_that_follow_up(
+        &self,
+        ctx: HookContext<'_>,
+        pool: &PgPool,
+        (project_id, record_id): (Uuid, Uuid),
+        begun: AiBegun,
+    ) {
+        let service = self.record.names().service;
+        let rule_kind = match self.record {
+            Record::Incident => RuleRecordKind::Incident,
+            Record::Alert => RuleRecordKind::Alert,
+        };
+        if self.record == Record::Alert {
+            or_logged(
+                evaluate_alert_incident_rules(
+                    pool,
+                    ctx.service,
+                    self.grouping_secret(&ctx),
+                    &self.feeds.dashboard_url,
+                    project_id,
+                    record_id,
+                    Utc::now(),
+                )
+                .await,
+                AlertIncidentRuleResult::NoRuleMatched,
+                "Alert-to-incident rules failed in AlertService.onCreateSuccess",
+            );
+        }
+        or_logged(
+            apply_runbook_rules(pool, rule_kind, project_id, record_id).await,
+            0,
+            &format!("Runbook rules failed in {service}.onCreateSuccess"),
+        );
+
+        let entity = self.record.rule_entity();
+        let admission = self.project_llm.get();
+        let investigation = ou_ai::trigger_investigation_on_create(
+            pool,
+            admission.as_deref(),
+            project_id,
+            entity.name(),
+            record_id,
+        )
+        .await;
+        let is_investigation_queued = or_logged(
+            investigation.map(|outcome| outcome.is_queued()),
+            false,
+            &format!("AI investigation trigger failed in {service}.onCreateSuccess"),
+        );
+        if begun.is_decided {
+            return;
+        }
+        // The rules that fix it wait for its investigation, when one was queued.
+        or_logged(
+            ou_ai::apply_rules_to_new_record(
+                pool,
+                project_id,
+                entity,
+                record_id,
+                is_investigation_queued || begun.is_investigation_queued,
+            )
+            .await,
+            (),
+            &format!("Auto-remediation rule evaluation failed in {service}.onCreateSuccess"),
+        );
+    }
+}
+
+impl RecordHooks {
+    /// Has OneUptime AI investigate the open incidents on the infrastructure of a new alert once
+    /// more, with that alert in hand. When that fails it is logged: the alert itself is done.
+    async fn check_incidents_again(&self, project_id: &str, alert_id: &str) {
+        let (Some(pool), Ok(project_id), Ok(alert_id)) = (
+            self.postgres.as_ref(),
+            Uuid::parse_str(project_id),
+            Uuid::parse_str(alert_id),
+        ) else {
+            return;
+        };
+        let admission = self.project_llm.get();
+        or_logged(
+            ou_ai::check_incidents_again(pool, admission.as_deref(), project_id, alert_id).await,
+            Vec::new(),
+            "Checking the incidents of a new alert again failed in AlertService.onCreateSuccess",
+        );
+    }
+}
+
+/// What a create hands to [`ModelHooks::after_create_owners`].
+struct CreatedRecord {
+    stage: StartingStage,
+    begun: AiBegun,
+    done: StepsDone,
+}
+
+/// What OneUptime AI had begun for a record before the server that created it stopped.
+#[derive(Default)]
+struct AiBegun {
+    /// An investigation of it waits or runs.
+    is_investigation_queued: bool,
+    /// The rules that fix it have decided.
+    is_decided: bool,
+}
+
+impl AiBegun {
+    async fn of(pool: &PgPool, record: Record, id: Uuid) -> Result<Self, DbError> {
+        let store = PgAiPipelinesStore::new(pool.clone());
+        let kind = record.rule_entity().name().to_ascii_lowercase();
+        let id = id.to_string();
+        let decision = store
+            .find_latest_remediation_decision_for_subject(&kind, &id)
+            .await?;
+        Ok(Self {
+            is_investigation_queued: store.has_active_investigation(&kind, &id).await?,
+            is_decided: decision.is_some(),
+        })
+    }
+}
+
+/// Whether a grouping rule may have opened an episode again for the record it grouped: for one whose
+/// create goes on after its server stopped, that server may have.
+fn may_have_reopened(outcome: &GroupingOutcome, is_resumed: bool) -> bool {
+    is_resumed || matches!(outcome, GroupingOutcome::ReopenedEpisode { .. })
 }
 
 /// The person a create makes an owner of the record once it returns, if any.
@@ -1447,6 +1506,7 @@ fn is_analytics_update_written(record: Record, data: &PgRow) -> bool {
         }
         Record::Alert => {
             data.contains_key("createdAt")
+                || data.contains_key("impactStartedAt")
                 || data.contains_key("monitorId")
                 || data.contains_key("monitor")
         }
@@ -1460,18 +1520,31 @@ struct RecordRuleFieldChanges {
     enable_reminders_changed: bool,
 }
 
+impl RecordRuleFieldChanges {
+    /// What of it decides who is paged about the record.
+    const fn for_paging(self) -> Changed {
+        if self.severity_changed || self.labels_changed {
+            Changed::SeverityOrLabels {
+                severity: self.severity_changed,
+                labels: self.labels_changed,
+            }
+        } else {
+            Changed::Details
+        }
+    }
+}
+
 fn normalized_sorted_ids(value: Option<&Value>) -> Vec<String> {
     let mut ids = status_page_ids(value);
     ids.sort();
     ids
 }
 
-async fn detect_record_rule_changes(
-    pool: &PgPool,
+/// What the update changes of a record that was `before_row`. One that was not read counts as
+/// changed.
+fn detect_record_rule_changes(
     record: Record,
-    rec_id: Uuid,
     data: &PgRow,
-    labels_list_changed: bool,
     before_row: Option<&PgRow>,
 ) -> RecordRuleFieldChanges {
     let sev_keys = severity_keys_for(record);
@@ -1493,39 +1566,10 @@ async fn detect_record_rule_changes(
         false
     };
 
-    let labels_written = data.contains_key("labels") || labels_list_changed;
-    let labels_changed = if labels_written {
-        match before_row {
-            None => true,
-            Some(row) => {
-                let before_labels = normalized_sorted_ids(row.get("labels"));
-                let after_labels = if data.contains_key("labels") {
-                    normalized_sorted_ids(data.get("labels"))
-                } else {
-                    let (join_tbl, rec_col) = match record {
-                        Record::Incident => ("IncidentLabel", "incidentId"),
-                        Record::Alert => ("AlertLabel", "alertId"),
-                    };
-                    let mut ids: Vec<String> = sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(
-                        format!(r#"SELECT "labelId" FROM "{join_tbl}" WHERE "{rec_col}" = $1"#),
-                    ))
-                    .bind(rec_id)
-                    .fetch_all(pool)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|u| u.to_string().to_ascii_lowercase())
-                    .collect();
-                    ids.sort();
-                    ids.dedup();
-                    ids
-                };
-                before_labels != after_labels
-            }
-        }
-    } else {
-        false
-    };
+    let labels_changed = data.contains_key("labels")
+        && before_row.is_none_or(|row| {
+            normalized_sorted_ids(row.get("labels")) != normalized_sorted_ids(data.get("labels"))
+        });
 
     let enable_reminders_changed = if data.contains_key("enableReminders") {
         let after = to_stored_boolean(data.get("enableReminders")).unwrap_or(true);

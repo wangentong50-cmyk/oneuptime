@@ -30,6 +30,62 @@ fn oneuptime_binary_check_config_and_error_exit() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
+/// Docker and Kubernetes keep each line as it is printed, and the doctor reads it there: its
+/// level is a word of its own, and as JSON it names the process.
+#[test]
+fn the_server_and_the_probe_print_lines_without_colours_that_name_the_process_as_json(
+) -> Result<(), Box<dyn std::error::Error>> {
+    const SAID: &str = "Invalid environment variable LOG_LEVEL=\"loud\"";
+    for (role, service) in [("all", "api"), ("probe", "probe")] {
+        for format in ["text", "json"] {
+            let checked = std::process::Command::new(env!("CARGO_BIN_EXE_oneuptime"))
+                .args(["--role", role, "--check-config"])
+                .env_remove("NO_COLOR")
+                .env_remove("RUST_LOG")
+                .env("LOG_LEVEL", "loud")
+                .env("LOG_FORMAT", format)
+                .output()?;
+            let printed = String::from_utf8(checked.stderr)?;
+            assert!(checked.status.success(), "{printed}");
+            assert!(!printed.contains('\u{1b}'), "{printed}");
+            let line = printed
+                .lines()
+                .find(|line| line.contains("LOG_LEVEL"))
+                .ok_or(printed.clone())?;
+            if format == "text" {
+                let (_time, line) = line.split_once(' ').ok_or(printed.clone())?;
+                assert!(line.starts_with(&format!("WARN {SAID}")), "{line}");
+                continue;
+            }
+            let line: serde_json::Value = serde_json::from_str(line)?;
+            assert_eq!(line["level"], "WARN");
+            assert_eq!(line["service"], service);
+            assert!(line["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with(SAID)));
+        }
+    }
+    Ok(())
+}
+
+/// An installation on which no certificate is checked is told so at each start (#17957).
+#[test]
+fn the_server_and_the_probe_say_that_they_check_no_certificate(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for role in ["all", "probe"] {
+        for (set, times) in [("0", 1), ("1", 0)] {
+            let checked = std::process::Command::new(env!("CARGO_BIN_EXE_oneuptime"))
+                .args(["--role", role, "--check-config"])
+                .env("NODE_TLS_REJECT_UNAUTHORIZED", set)
+                .output()?;
+            let printed = String::from_utf8(checked.stderr)?;
+            let said = printed.matches(ou_http_kit::CHECKS_NOTHING).count();
+            assert_eq!(said, times, "{role}, {set}: {printed}");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn oneuptime_binary_home_role_stops_cleanly_on_sigterm() -> Result<(), Box<dyn std::error::Error>> {
@@ -178,6 +234,102 @@ async fn a_pooler_that_keeps_no_prepared_statements_is_named_with_what_to_set(
     Ok(())
 }
 
+/// The first line of the log of a server with `settings` that holds `words`.
+#[cfg(unix)]
+async fn line_of_a_server(
+    settings: &[(&'static str, String)],
+    words: &str,
+) -> Result<String, ou_tls::testing::TestError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let free = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = free.local_addr()?.port().to_string();
+    drop(free);
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_oneuptime"))
+        .args(["--role", "all", "--port", &port])
+        .envs(settings.iter().cloned())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(server.stdout.take().ok_or("missing stdout")?).lines();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains(words) {
+                return Ok(line);
+            }
+        }
+        Err(format!("the server ended without {words:?}").into())
+    })
+    .await?
+}
+
+/// Of Valkey and ClickHouse too, the server says what is wrong with the certificate and what to
+/// change (#17370): an update before the release that runs is stopped, the migrations before they
+/// change anything, and the server while it waits.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_certificate_is_named_with_what_to_change(
+) -> Result<(), ou_tls::testing::TestError> {
+    use ou_testkit::TestPgDatabase;
+    use ou_tls::testing::{cases, Server, Speaks};
+
+    let database = ou_testkit::or_skip!(TestPgDatabase::create_empty().await?);
+    let postgres = postgres_settings(database.url())?;
+    let cases = cases()?;
+    let (mut servers, mut all, mut said) = (Vec::new(), postgres.clone(), Vec::new());
+    for (name, [host, port, ca], kind, cause) in [
+        (
+            "Valkey",
+            ["VALKEY_HOST", "VALKEY_PORT", "VALKEY_TLS_CA"],
+            "expired",
+            "TLS failed: its certificate has expired (CERT_HAS_EXPIRED). Check the dates of Valkey's certificate, and renew it if this server's clock is right",
+        ),
+        (
+            "ClickHouse",
+            ["CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_TLS_CA"],
+            "for another name",
+            "TLS failed: its certificate is for another host: localhost is not in the cert's altnames: DNS:other.example.com (ERR_TLS_CERT_ALTNAME_INVALID). Check CLICKHOUSE_HOST in config.env (Helm: externalClickhouse.host): it has to be a name or an address that ClickHouse's certificate holds",
+        ),
+    ] {
+        let case = cases.iter().find(|case| case.kind == kind).ok_or(kind)?;
+        let server = Server::answering(Speaks::Tls13.server(&case.certificate, None)?, "").await?;
+        let own = [
+            (host, "localhost".to_string()),
+            (port, server.port().to_string()),
+            (ca, case.ca.pem()?),
+        ];
+        said.push(format!("could not use {name} at localhost:{}: {cause}", server.port()));
+
+        // The server waits for this one, and says why.
+        let settings = [&postgres[..], &own[..]].concat();
+        let line = line_of_a_server(&settings, &format!("Waiting for {name}")).await?;
+        assert!(line.contains(cause), "{line}");
+        all.extend(own);
+        servers.push(server);
+    }
+
+    for arguments in [&["migrate", "--check-connection"][..], &["migrate"]] {
+        let refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_oneuptime"))
+            .args(arguments)
+            .envs(all.clone())
+            .output()
+            .await?;
+        assert!(!refused.status.success(), "{arguments:?}");
+        let errors = String::from_utf8_lossy(&refused.stderr);
+        for line in &said {
+            assert!(errors.contains(line), "{arguments:?}: {errors}");
+        }
+    }
+    let pool = sqlx::PgPool::connect(database.url()).await?;
+    let tables: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(tables, 0, "something was migrated");
+    Ok(())
+}
+
 /// The server starts its own binary again to read an Oracle database.
 #[cfg(target_os = "linux")]
 #[test]
@@ -227,5 +379,75 @@ fn an_oracle_database_is_read_by_a_process_of_its_own() -> Result<(), Box<dyn st
     };
     assert_eq!(limit("Max data size").as_deref(), Some("1073741824"));
     assert_eq!(limit("Max core file size").as_deref(), Some("0"));
+    Ok(())
+}
+
+/// The server starts its own binary again to draw a logo.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_logo_is_drawn_by_a_process_of_its_own() -> Result<(), Box<dyn std::error::Error>> {
+    use ou_notifications::email_logos::DRAW_LOGO_FLAG;
+    use std::io::Write as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let start = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_oneuptime"))
+            .args([DRAW_LOGO_FLAG, "600", "144"])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let draw = |shapes: &str| {
+        let mut process = start()?;
+        let mut file = process.stdin.take().ok_or("no standard input")?;
+        write!(
+            file,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40">{shapes}</svg>"#
+        )?;
+        drop(file);
+        Ok::<_, Box<dyn std::error::Error>>(process.wait_with_output()?)
+    };
+
+    let drawn = draw(r#"<rect width="60" height="40" fill="teal"/>"#)?;
+    let said = String::from_utf8_lossy(&drawn.stderr);
+    assert!(drawn.status.success() && said.is_empty(), "{said}");
+    assert_eq!(drawn.stdout[..8], *b"\x89PNG\r\n\x1a\n");
+    let side = |at: usize| {
+        drawn.stdout[at..at + 4]
+            .iter()
+            .fold(0, |side, byte| side * 256 + u32::from(*byte))
+    };
+    assert_eq!((side(16), side(20)), (432, 144));
+
+    let refused = draw("<text>Acme</text>")?;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(refused.stdout.is_empty());
+    let why = String::from_utf8_lossy(&refused.stderr);
+    assert!(why.contains("an SVG with words"), "{why}");
+
+    // One that no program can draw ends this process, if anything, and no other.
+    let deep = 50_000;
+    let endless = draw(&["<g opacity=\".9\">".repeat(deep), "</g>".repeat(deep)].concat())?;
+    assert!(!endless.status.success() && endless.stdout.is_empty());
+    assert!(!endless.status.core_dumped());
+
+    // It may use only so much memory, and leaves none of it on the disk.
+    let mut waiting = start()?;
+    let limits = format!("/proc/{}/limits", waiting.id());
+    let limit = |name: &str| {
+        let limits = std::fs::read_to_string(&limits).ok()?;
+        let line = limits.lines().find_map(|line| line.strip_prefix(name))?;
+        line.split_whitespace().next().map(String::from)
+    };
+    let end = Instant::now() + Duration::from_secs(20);
+    while limit("Max core file size").as_deref() != Some("0") && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(limit("Max data size").as_deref(), Some("536870912"));
+    assert_eq!(limit("Max core file size").as_deref(), Some("0"));
+    drop(waiting.stdin.take());
+    waiting.wait()?;
     Ok(())
 }

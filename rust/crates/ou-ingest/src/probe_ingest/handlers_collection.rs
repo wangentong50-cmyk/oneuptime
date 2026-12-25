@@ -995,6 +995,7 @@ pub(super) async fn openstack_work(
         .into_response())
 }
 
+/// What a probe collected, which has its share of the memory for telemetry until it is queued.
 pub(super) async fn collection_ingest_for(
     state: ProbeIngestState,
     kind: &str,
@@ -1002,15 +1003,20 @@ pub(super) async fn collection_ingest_for(
     peer: Option<IpAddr>,
     body: Body,
 ) -> Result<Response, Response> {
-    let (probe, data) = state
-        .authorize_collection_request(&headers, peer, body)
-        .await?;
-    Ok(enqueue_or_503(
-        &state,
-        &format!("probe-{kind}-collection"),
-        json!({ "probeId": probe.id, "kind": kind, "collection": data }),
-    )
-    .await)
+    let queued = async {
+        let (probe, report) = state
+            .authorize_collection_request(&headers, peer, body)
+            .await?;
+        // `json!` would copy the report.
+        let job = Map::from_iter([
+            ("probeId".to_string(), Value::String(probe.id)),
+            ("kind".to_string(), kind.into()),
+            ("collection".to_string(), Value::Object(report)),
+        ]);
+        let queue = format!("probe-{kind}-collection");
+        Ok(enqueue_or_503(&state, &queue, Value::Object(job)).await)
+    };
+    in_its_share(&decode_budget::global(), queued).await.0
 }
 
 pub(super) async fn collection_test_for(
@@ -1245,60 +1251,6 @@ pub(super) async fn data_security_result(
         peer,
         &body,
         "probe-data-security",
-        "result",
-    )
-    .await
-}
-
-pub(super) async fn data_observability_work(
-    State(state): State<ProbeIngestState>,
-    ClientPeer(peer): ClientPeer,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    let (probe, data) = state.authorize_json_request(&headers, peer, &body).await?;
-    let empty = json!({ "stores": [] });
-    let _slot = scheduling_slot(
-        &state,
-        ProbeSchedulingLane::Work,
-        &probe.id,
-        &data,
-        "RetryAllWorkWhenBusy",
-        empty.clone(),
-    )
-    .await?;
-    let Some(work) = &state.work_store else {
-        return Ok((StatusCode::OK, Json(empty)).into_response());
-    };
-    let poll_started_at = Utc::now();
-    let stores = work
-        .claim_data_observability_work(&probe.id, poll_started_at)
-        .await
-        .map_err(|err| work_store_failure(&err))?;
-    record_pending_work_hint(
-        &state,
-        &probe.id,
-        pending_work_feature::DATA_OBSERVABILITY,
-        !stores.is_empty(),
-        poll_started_at,
-        None,
-    )
-    .await;
-    Ok((StatusCode::OK, Json(json!({ "stores": stores }))).into_response())
-}
-
-pub(super) async fn data_observability_result(
-    State(state): State<ProbeIngestState>,
-    ClientPeer(peer): ClientPeer,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, Response> {
-    enqueue_authenticated_probe(
-        &state,
-        &headers,
-        peer,
-        &body,
-        "probe-data-observability",
         "result",
     )
     .await

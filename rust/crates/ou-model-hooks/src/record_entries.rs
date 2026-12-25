@@ -23,7 +23,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use ou_db_pg::workspace_messaging::{
     NotPortedWorkspaceMessaging, WorkspaceChannelToSkip, WorkspaceEventType,
     WorkspaceMessageBlocks, WorkspaceMessaging, WorkspacePostedMessage, WorkspaceRecord,
-    WorkspaceType, WorkspaceUpdateKind,
+    WorkspaceUpdateKind,
 };
 use ou_db_pg::{find_table, DbError, InteractionProps, PgService};
 use ou_markdown::MarkdownText;
@@ -138,12 +138,11 @@ struct Post {
     update_kinds: Option<Vec<WorkspaceUpdateKind>>,
     created_card_facts: Vec<String>,
     except_channel: Option<WorkspaceChannelToSkip>,
-    /// What the channels hear in place of what the feed says, when they need less of it.
-    channel_markdown: Option<String>,
-    /// What a workspace hears in place of that, with its people named as it knows them.
-    markdown_by_workspace_type: Vec<(WorkspaceType, String)>,
     /// What the message carries under its words: a row of buttons (`appendMessageBlocks`).
     blocks: Vec<WorkspaceMessageBlocks>,
+    /// What a phone or a desktop shows of the message, when that is not its first words
+    /// (`notificationText`).
+    notification_text: Option<String>,
 }
 
 /// An entry of a record's feed.
@@ -285,26 +284,20 @@ impl RecordEntry {
         self
     }
 
-    /// Posted saying `markdown` in place of what the feed says, which keeps more than a channel
-    /// needs, and in each workspace of `by_workspace_type` what is written for it there
-    /// (`chatInfoInMarkdown`, `chatInfoByWorkspaceType`).
-    #[must_use]
-    pub fn said_in_channels_as(
-        mut self,
-        markdown: String,
-        by_workspace_type: Vec<(WorkspaceType, String)>,
-    ) -> Self {
-        let post = self.post.get_or_insert_default();
-        post.channel_markdown = Some(markdown).filter(|markdown| !markdown.is_empty());
-        post.markdown_by_workspace_type = by_workspace_type;
-        self
-    }
-
     /// Posted with `blocks` under its words, such as a call's Join button
     /// (`appendMessageBlocks`).
     #[must_use]
     pub fn with_blocks(mut self, blocks: Vec<WorkspaceMessageBlocks>) -> Self {
         self.post.get_or_insert_default().blocks = blocks;
+        self
+    }
+
+    /// Posted with `text` as what a phone or a desktop shows of the message, in place of its first
+    /// words (`notificationText`).
+    #[must_use]
+    pub fn notified_as(mut self, text: String) -> Self {
+        self.post.get_or_insert_default().notification_text =
+            Some(text).filter(|text| !text.is_empty());
         self
     }
 }
@@ -426,7 +419,26 @@ impl RecordFeeds {
         let Some(kind) = kind_of(record.event_type) else {
             return Ok(false);
         };
-        has_feed_item(service, kind.feed, &record.id, event_type, is_the_one).await
+        has_feed_item(service, kind.feed, &record.id, event_type, None, is_the_one).await
+    }
+
+    /// [`Self::has_entry`], of the entries written since `since`.
+    pub(crate) async fn has_entry_since(
+        &self,
+        service: &PgService,
+        record: &WorkspaceRecord,
+        event_type: &str,
+        since: DateTime<Utc>,
+        is_the_one: impl Fn(&str) -> bool,
+    ) -> Result<bool, DbError> {
+        let Some(kind) = kind_of(record.event_type) else {
+            return Ok(false);
+        };
+        let since = Some(since);
+        has_feed_item(
+            service, kind.feed, &record.id, event_type, since, is_the_one,
+        )
+        .await
     }
 
     /// Writes `entry` in a record's feed and tells the record's channels: whether it was written.
@@ -559,9 +571,7 @@ impl RecordFeeds {
             } else {
                 EntryAuthor::default()
             };
-            let said = post.channel_markdown.unwrap_or(markdown);
-            let mut message = entry_message(record.clone(), event_type, said, author);
-            message.markdown_by_workspace_type = post.markdown_by_workspace_type;
+            let mut message = entry_message(record.clone(), event_type, markdown, author);
             if let Some(kinds) = post.update_kinds {
                 message.update_kinds = Some(kinds);
             }
@@ -570,6 +580,7 @@ impl RecordFeeds {
             }
             message.except_channel = post.except_channel;
             message.blocks = post.blocks;
+            message.notification_text = post.notification_text;
             posted = self.workspace_messaging.post_message(&message).await;
         }
         if is_shown_on_card(record.event_type, event_type) {
@@ -691,13 +702,6 @@ mod tests {
         let rich = RecordEntry::new("IncidentUpdated", "body")
             .shown_on_card_as(vec!["Severity: Sev1".to_string()])
             .except_in(None)
-            .said_in_channels_as(
-                "channel body".to_string(),
-                vec![(
-                    ou_db_pg::workspace_messaging::WorkspaceType::Slack,
-                    "slack".to_string(),
-                )],
-            )
             .with_blocks(Vec::new());
         assert!(rich.post.is_some());
     }

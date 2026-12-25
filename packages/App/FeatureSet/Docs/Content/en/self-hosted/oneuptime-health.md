@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse does not answer
 
-ClickHouse holds logs, metrics, traces and monitor results. While it does not answer, none of them is saved. The usual causes: its container or pod stopped, its disk is full, or it ran out of memory.
+ClickHouse holds logs, metrics, traces and monitor results. While it does not answer, none of them is saved. Monitors of logs, metrics and traces wait for it. All other monitors, incidents and on-call paging go on. OneUptime also starts without it, and uses it as soon as it answers. The usual causes: its container or pod stopped, its disk is full, or it ran out of memory.
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey does not answer
 
-Valkey holds OneUptime's cache, its rate limit counters and its locks, and carries the live updates. While it does not answer, live updates stop, and nobody can sign in, as the attempts cannot be counted. Monitors, on-call paging and the other background jobs go on. The usual causes: its container or pod stopped, it ran out of memory, or the password OneUptime connects with is not Valkey's.
+Valkey holds OneUptime's cache, its rate limit counters and its locks, and carries the live updates. While it does not answer, live updates stop, and nobody can sign in, as the attempts cannot be counted. Monitors, on-call paging and the other background jobs go on. OneUptime also starts without it, and uses it as soon as it answers. The usual causes: its container or pod stopped, it ran out of memory, or the password OneUptime connects with is not Valkey's.
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 Set `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, put the CA that signed PostgreSQL's certificate in `DATABASE_SSL_CA` unless a public CA did, and run `npm start`. When the certificate does not pass, OneUptime does not connect, and the app's log says why:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 See what the app gets from your values:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 Set `externalPostgres.ssl.verify: true`, with the CA that signed PostgreSQL's certificate in `externalPostgres.ssl.ca` unless a public CA did, and run `helm upgrade`. When the certificate does not pass, OneUptime does not connect, and the app and the migrate Job log why:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ Raise `probes.<name>.monitorFetchLimit` (for example to `50`) and lower `probes.
 
 The probe cannot send native ICMP pings, so ping monitors fall back or fail. A probe needs the `NET_RAW` capability, or a `net.ipv4.ping_group_range` that includes its user.
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-OneUptime's probes `probe-1` and `probe-2` are given `NET_RAW`. A probe you run yourself: add `--cap-add NET_RAW` to its `docker run`, or `cap_add: [NET_RAW]` to its Compose service.
+OneUptime's probes `probe-1` and `probe-2` are given `NET_RAW`. If the finding names `no-new-privileges`, your Compose files are older than the probe's image: run `npm run update`, which brings both to the same release. A probe you run yourself: add `--cap-add NET_RAW` to its `docker run`, or `cap_add: [NET_RAW]` to its Compose service.
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-The chart gives its probes `NET_RAW`. A Pod Security admission level or policy that drops it keeps pings from working: allow it for the probe's pods, or set the sysctl `net.ipv4.ping_group_range` to `0 2147483647` in their pod security context.
+The chart gives its probes `NET_RAW`, and sets the sysctl `net.ipv4.ping_group_range` to `0 2147483647` for their pods, so that they ping even where a policy takes the capability away. If a probe still cannot ping, add that sysctl to `probes.<name>.podSecurityContext.sysctls` in your Helm values: a list you set there replaces the chart's.
 :::
 
 ### Probe synthetic browser

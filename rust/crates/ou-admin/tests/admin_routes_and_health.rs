@@ -24,13 +24,14 @@ use ou_admin::admin_log_level::{
 use ou_admin::admin_self_monitoring::{
     SELF_MONITORING_BUSY_MESSAGE, SELF_MONITORING_DASHBOARD_NAME,
     SELF_MONITORING_ENABLED_REQUIRED_MESSAGE, SELF_MONITORING_INGESTION_KEY_NAME,
-    SELF_MONITORING_LOCK_KEY, SELF_MONITORING_ON_CLOUD_MESSAGE, SELF_MONITORING_PROJECT_NAME,
+    SELF_MONITORING_ON_CLOUD_MESSAGE, SELF_MONITORING_PROJECT_NAME,
 };
 use ou_admin::certificates::EncryptionSecrets;
 use ou_admin::health_findings::HealthThresholds;
 use ou_admin::{build_admin_router, AdminServices, AdminSettings, AdminState, HealthSettings};
 use ou_base_api::{AuthResolver, InMemoryAuthResolver, UserSessionClaims};
-use ou_cache::{CacheBackend, DistributedLock, ValkeyCacheBackend};
+use ou_cache::redis_semaphore::{LockRequest, Semaphore};
+use ou_cache::{CacheBackend, LocalCacheBackend, ValkeyCacheBackend};
 use ou_config::EnvSource;
 use ou_db_ch::{ClickHouseClient, ClickHouseConfig};
 use ou_db_pg::enterprise_features::{EnterpriseFeatures, COMMUNITY_EDITION_MESSAGE};
@@ -46,6 +47,10 @@ use tower::ServiceExt as _;
 use tracing::level_filters::LevelFilter;
 use url::Url;
 use uuid::Uuid;
+
+#[path = "admin/record_service.rs"]
+mod record_service;
+use record_service::record_service;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -1103,6 +1108,7 @@ async fn admin_log_level_configuration_and_self_monitoring_end_to_end() -> TestR
     );
 
     let state = base_admin_state(pool.clone())
+        .with_record_service(record_service(&pool, "enc-secret")?)
         .with_auth_resolver(Arc::clone(&auth) as Arc<dyn AuthResolver>)
         .with_cache(Arc::clone(&valkey) as Arc<dyn CacheBackend>)
         .with_config_snapshot(AdminConfigSnapshot::from_env(&env))
@@ -2110,7 +2116,9 @@ async fn all_core_admin_health_routes_serve_live_pg_data_and_enforce_auth() -> T
     sqlx::query(
         r#"
         INSERT INTO "Runner" ("_id", "createdAt", "updatedAt", "version", "key", "name", "slug", "agentVersion", "lastAlive", "isGlobalRunner", "connectionStatus")
-        VALUES ($1, NOW(), NOW(), 1, 'rk-1', 'Global-Runner-1', 'global-runner-1', '18.8.0', NOW(), true, 'connected')
+        VALUES ($1, NOW(), NOW(), 1, 'rk-1', 'Global-Runner-1', 'global-runner-1', '18.8.0', NOW(), true, 'connected'),
+               (gen_random_uuid(), NOW(), NOW(), 1, 'rk-2', 'Global-Runner-2', 'global-runner-2', '18.7.6', NOW() - INTERVAL '1 hour', true, 'disconnected'),
+               (gen_random_uuid(), NOW(), NOW(), 1, 'rk-3', 'Global-Runner-3', 'global-runner-3', NULL, NULL, true, NULL)
         "#,
     )
     .bind(runner_id)
@@ -2295,6 +2303,25 @@ async fn all_core_admin_health_routes_serve_live_pg_data_and_enforce_auth() -> T
     assert_eq!(st, StatusCode::OK);
     assert_eq!(fleet["globalProbes"][0]["name"], "Global-US");
     assert_eq!(fleet["globalRunners"][0]["name"], "Global-Runner-1");
+
+    // The Versions page marks a global Runner that is not connected.
+    let path = "/api/admin/health/versions";
+    let (st, _, versions) = send(&router, Method::GET, path, &auth_hdr, None).await?;
+    assert_eq!(st, StatusCode::OK);
+    let runners: Vec<[&Value; 3]> = versions["globalRunners"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|runner| ["name", "version", "isConnected"].map(|key| &runner[key]))
+        .collect();
+    assert_eq!(
+        json!(runners),
+        json!([
+            ["Global-Runner-1", "18.8.0", true],
+            ["Global-Runner-2", "18.7.6", false],
+            ["Global-Runner-3", null, false],
+        ])
+    );
 
     let (st, _, replicas) = send(
         &router,
@@ -3050,7 +3077,8 @@ async fn the_migrations_page_reads_a_migrated_database_and_what_an_upgrade_left(
 #[tokio::test]
 async fn running_processes_read_the_hash_valkeys_release_and_the_global_runners() -> TestResult {
     use ou_admin::fleet_processes::{
-        process_seen_now, read_global_runners, read_valkey, running_processes_answer, FleetReading,
+        process_seen_now, read_global_runners, read_processes, running_processes_answer,
+        FleetReading,
     };
 
     let now = Utc::now();
@@ -3071,7 +3099,7 @@ async fn running_processes_read_the_hash_valkeys_release_and_the_global_runners(
                 Duration::from_secs(60),
             )
             .await?;
-        let (entries, release) = read_valkey(Some(valkey.as_ref()), &key).await;
+        let (entries, release) = read_processes(Some(&*valkey), &key).await;
         let removed = valkey
             .hash_delete(&key, &[r#"["probe","probe-7c9d"]"#.to_string()])
             .await?;
@@ -3647,18 +3675,18 @@ struct StandInTestEmail {
 
 #[async_trait::async_trait]
 impl ou_admin::health_actions::ServerTestEmail for StandInTestEmail {
-    async fn send_test_email(&self, to: &str) -> Value {
+    async fn send_test_email(&self, to: &str) -> Result<Value, String> {
         self.sent_to.lock().push(to.to_string());
         match self.result {
-            "accepted" => json!({
-                "channel": "Email", "result": "accepted", "to": to,
-                "sentThrough": "Server Mail", "message": null,
-            }),
-            _ => json!({
-                "channel": "Email", "result": "not-set-up", "to": to,
+            "accepted" => Ok(json!({
+                "channel": "email", "result": "accepted", "to": to,
+                "sentThrough": "smtp.example.com", "message": null,
+            })),
+            _ => Ok(json!({
+                "channel": "email", "result": "not-set-up", "to": to,
                 "sentThrough": null,
-                "message": "No mail server is configured on this OneUptime server.",
-            }),
+                "message": "Nothing is set up for email.",
+            })),
         }
     }
 }
@@ -3881,7 +3909,7 @@ async fn health_fixes_wait_for_the_session_and_then_really_run() -> TestResult {
     assert_eq!(logged[0].0, "Succeeded");
     assert_eq!(
         logged[0].1,
-        format!("Master admin {master_id} sent a test email to mara@example.test from OneUptime Health, and Server Mail took it.")
+        format!("Master admin {master_id} sent a test email to mara@example.test from OneUptime Health, and smtp.example.com took it.")
     );
     // An account with no address is told to send one from Settings > Emails.
     let (st, _, body) = send(
@@ -3936,7 +3964,7 @@ async fn health_fixes_wait_for_the_session_and_then_really_run() -> TestResult {
     assert_eq!(logged[2].0, "Failed");
     assert_eq!(
         logged[2].1,
-        format!("Master admin {master_id} sent a test email to mara@example.test from OneUptime Health, and nothing was sent: No mail server is configured on this OneUptime server.")
+        format!("Master admin {master_id} sent a test email to mara@example.test from OneUptime Health, and nothing was sent: Nothing is set up for email.")
     );
     assert_eq!(
         logged[2].2["sentThrough"],
@@ -5949,6 +5977,7 @@ async fn r3_admin_health_capacity_logs_failed_jobs_self_monitoring_and_live_tele
     })
     .with_app_version("18.8.0")
     .with_health_settings(settings)
+    .with_record_service(record_service(&pool, encryption_secret)?)
     .with_clickhouse(Arc::clone(&ch))
     .with_cache(Arc::clone(&valkey) as Arc<dyn CacheBackend>)
     .with_auth_resolver(Arc::clone(&auth) as Arc<dyn AuthResolver>)
@@ -6362,10 +6391,87 @@ async fn r3_admin_health_capacity_logs_failed_jobs_self_monitoring_and_live_tele
         SELF_MONITORING_INGESTION_KEY_NAME
     );
     assert_eq!(sm_on["isIngestionKeyUsable"], true);
+    // Its monitors need statuses, which nothing gives the project here. Once it has some, turning
+    // it on again makes them.
+    assert_eq!(sm_on["monitors"], json!([]));
+    let sm_project: Uuid = Uuid::parse_str(sm_on["project"]["id"].as_str().ok_or("project.id")?)?;
+    for (name, priority, up, down) in [
+        ("Operational", 1, true, false),
+        ("Degraded", 2, false, false),
+        ("Offline", 3, false, true),
+    ] {
+        sqlx::query(
+            r#"INSERT INTO "MonitorStatus" ("version", "projectId", "name", "slug", "color",
+                   "priority", "isOperationalState", "isOfflineState")
+               VALUES (1, $1, $2, $2, '#22c55e', $3, $4, $5)"#,
+        )
+        .bind(sm_project)
+        .bind(name)
+        .bind(priority)
+        .bind(up)
+        .bind(down)
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::query(
+        r#"INSERT INTO "AlertSeverity" ("version", "projectId", "name", "slug", "color", "order")
+           VALUES (1, $1, 'High', 'high', '#ef4444', 1), (1, $1, 'Low', 'low', '#f59e0b', 2)"#,
+    )
+    .bind(sm_project)
+    .execute(&pool)
+    .await?;
+    let made_before = sm_on;
+    let (st, _, sm_on) = send(
+        &router,
+        Method::POST,
+        "/api/admin/self-monitoring",
+        &auth_ref,
+        Some(json!({ "enabled": true })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{sm_on}");
+    assert_eq!(sm_on["monitors"].as_array().map(Vec::len), Some(6));
+    for kept in ["project", "dashboard", "ingestionKey"] {
+        assert_eq!(sm_on[kept]["id"], made_before[kept]["id"], "{kept}");
+    }
+    // Each waits as long as the chart's rule does, and its alert says which process, queue or job
+    // it is about (#18001).
+    let (monitor_type, steps): (String, Value) = sqlx::query_as(
+        r#"SELECT "monitorType", "monitorSteps" FROM "Monitor"
+           WHERE "projectId" = $1 AND "name" = 'OneUptimeDatabaseConnectionsWaiting'"#,
+    )
+    .bind(sm_project)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(monitor_type, "Metrics");
+    let (operational, degraded, severity): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        r#"SELECT
+               (SELECT "_id" FROM "MonitorStatus" WHERE "projectId" = $1 AND "isOperationalState"),
+               (SELECT "_id" FROM "MonitorStatus" WHERE "projectId" = $1
+                   AND NOT "isOperationalState" AND NOT "isOfflineState" ORDER BY "priority" LIMIT 1),
+               (SELECT "_id" FROM "AlertSeverity" WHERE "projectId" = $1
+                   ORDER BY "order" OFFSET 1 LIMIT 1)"#,
+    )
+    .bind(sm_project)
+    .fetch_one(&pool)
+    .await?;
     assert_eq!(
-        sm_on["monitors"].as_array().map(Vec::len),
-        Some(6),
-        "must provision 6 starter alert monitors"
+        steps["value"]["defaultMonitorStatusId"],
+        operational.to_string()
+    );
+    let step = &steps["value"]["monitorStepsInstanceArray"][0]["value"];
+    assert_eq!(step["metricMonitor"]["rollingTime"], "Past 10 Minutes");
+    let criteria = &step["monitorCriteria"]["value"]["monitorCriteriaInstanceArray"][0]["value"];
+    assert_eq!(criteria["monitorStatusId"], degraded.to_string());
+    let every_value = &criteria["filters"][0]["metricMonitorOptions"]["metricAggregationType"];
+    assert_eq!(every_value, "All Values");
+    let alert = &criteria["alerts"][0];
+    assert_eq!(alert["alertSeverityId"]["value"], severity.to_string());
+    let text = alert["description"].as_str().unwrap_or_default();
+    assert!(text.starts_with("Queries in {{pod}} wait"), "{text}");
+    assert!(
+        text.ends_with("monitor-oneuptime#oneuptimedatabaseconnectionswaiting"),
+        "{text}"
     );
 
     // Verify stored TelemetryIngestionKey decrypts cleanly and its secretKeyHash matches.
@@ -6440,25 +6546,33 @@ async fn r3_admin_health_capacity_logs_failed_jobs_self_monitoring_and_live_tele
     .await?;
     assert_eq!(
         sm_audit,
-        vec!["SelfMonitoringTurnedOn", "SelfMonitoringTurnedOff"]
+        [
+            "SelfMonitoringTurnedOn",
+            "SelfMonitoringTurnedOn",
+            "SelfMonitoringTurnedOff"
+        ]
     );
 
-    // Contended distributed lock `self-monitoring:setup` -> 400 SELF_MONITORING_BUSY_MESSAGE.
-    let held = valkey
-        .acquire(SELF_MONITORING_LOCK_KEY, Duration::from_secs(30))
-        .await?
-        .ok_or("acquire setup lock")?;
-    let (st, _, busy_body) = send(
-        &router,
-        Method::POST,
-        "/api/admin/self-monitoring",
-        &auth_ref,
-        Some(json!({ "enabled": true })),
-    )
-    .await?;
-    let _ = valkey.release(&held).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(busy_body["error"], SELF_MONITORING_BUSY_MESSAGE);
+    // Somebody else is turning it on or off: refused, also on a server without Valkey (#17585).
+    let own_cache = Arc::new(LocalCacheBackend::new(1_000));
+    for cache in [valkey.clone() as Arc<dyn CacheBackend>, own_cache] {
+        let locks = Semaphore::from_backend(cache.as_valkey());
+        let held = locks
+            .lock(LockRequest::new("self-monitoring", "setup"))
+            .await?;
+        let busy_router = build_admin_router(state.clone().with_cache(cache));
+        let (st, _, busy_body) = send(
+            &busy_router,
+            Method::POST,
+            "/api/admin/self-monitoring",
+            &auth_ref,
+            Some(json!({ "enabled": true })),
+        )
+        .await?;
+        locks.release(&held).await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(busy_body["error"], SELF_MONITORING_BUSY_MESSAGE);
+    }
 
     // Cloud (`is_billing_enabled = true`) -> GET says isAvailable: false, POST { enabled: true } -> 400.
     let cloud_state = state.clone().with_health_settings(HealthSettings {

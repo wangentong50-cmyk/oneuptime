@@ -15,6 +15,7 @@
 
 use crate::anomaly::hour_baseline::{BaselineWindow, JudgedHour};
 use crate::anomaly::metric_history::{HistoryQuery, KeptBaselines, MetricHistory};
+use crate::anomaly::payload::Normal;
 use crate::criteria::{check_on, js_number, stored_id};
 use crate::criteria_types::{extra_check_on, percentile_of};
 use crate::evaluation_summary::MonitorEvaluationCriteriaResult;
@@ -622,12 +623,20 @@ impl MonitorSeriesReader for ClickHouseMonitorSeriesReader {
             .read(&history, JudgedHour::of(query.measured_at), window)
             .await
             .map_err(|error| error.to_string())?;
-        let named = query.interfaces.iter().filter_map(|name| {
+        let mut named = BTreeMap::new();
+        for name in query.interfaces {
             let labels = Map::from_iter([(INTERFACE_NAME_ATTRIBUTE.to_string(), json!(name))]);
-            let normal = baselines.of_series(&compute_series_fingerprint(&labels))?;
-            Some(((*name).to_string(), normal))
-        });
-        Ok(named.collect())
+            match baselines.of_series(&compute_series_fingerprint(&labels)) {
+                Some(Normal::Known(normal)) => {
+                    named.insert((*name).to_string(), normal);
+                }
+                Some(Normal::Unread) => {
+                    return Err("the rows of its checks could not be read".to_string());
+                }
+                Some(Normal::StillLearned) | None => {}
+            }
+        }
+        Ok(named)
     }
 
     async fn record_match_history(
@@ -845,6 +854,8 @@ pub struct CriteriaInEffect {
     current_status_id: Option<String>,
     /// The series each criteria has a record open for.
     open_series: HashMap<String, HashSet<String>>,
+    /// The series the monitor has its status from, when it is off its default one.
+    behind_status: HashSet<String>,
 }
 
 impl CriteriaInEffect {
@@ -866,6 +877,7 @@ impl CriteriaInEffect {
         let mut in_effect = Self {
             current_status_id,
             open_series: HashMap::new(),
+            behind_status: HashSet::new(),
         };
         for criteria_id in open_criteria_ids {
             in_effect.add(criteria_id, WHOLE_MONITOR.to_string());
@@ -935,6 +947,39 @@ impl CriteriaInEffect {
         Ok(in_effect)
     }
 
+    /// The same, with the series the monitor has its status from (`SeriesBehindStatus.ts`).
+    pub(crate) fn with_series_behind_status(mut self, series: HashSet<String>) -> Self {
+        self.behind_status = series;
+        self
+    }
+
+    pub(crate) fn series_behind_status(&self) -> &HashSet<String> {
+        &self.behind_status
+    }
+
+    /// Whether `criteria` acts on a series until that meets its recovery condition: it has a
+    /// record open for the series, or the monitor has its status from it. Any other series the
+    /// criteria never acted on, whatever status the monitor has.
+    pub(crate) fn holds_series(&self, criteria: &Map<String, Value>, fingerprint: &str) -> bool {
+        if fingerprint == WHOLE_MONITOR_FINGERPRINT {
+            return self.is_in_effect(criteria);
+        }
+        let has_record =
+            opens_records(criteria) && self.is_in_effect_for_series(criteria, Some(fingerprint));
+        has_record || (self.is_status_of(criteria) && self.behind_status.contains(fingerprint))
+    }
+
+    /// Whether the monitor has the status that `criteria` sets.
+    fn is_status_of(&self, criteria: &Map<String, Value>) -> bool {
+        if !truthy(criteria.get("changeMonitorStatus")) {
+            return false;
+        }
+        let sets = stored_id(criteria.get("monitorStatusId"));
+        let current = self.current_status_id.as_deref();
+        sets.zip(current)
+            .is_some_and(|(sets, current)| current.eq_ignore_ascii_case(&sets))
+    }
+
     /// Whether `criteria` is in effect for the whole monitor.
     pub fn is_in_effect(&self, criteria: &Map<String, Value>) -> bool {
         self.is_in_effect_for_series(criteria, None)
@@ -959,14 +1004,7 @@ impl CriteriaInEffect {
                 .get(&criteria_id)
                 .is_some_and(|series| series.contains(fingerprint));
         }
-        if !truthy(criteria.get("changeMonitorStatus")) {
-            return false;
-        }
-        let wanted = stored_id(criteria.get("monitorStatusId"));
-        wanted.is_some_and(|wanted| {
-            let current = self.current_status_id.as_deref();
-            current.is_some_and(|current| current.eq_ignore_ascii_case(&wanted))
-        })
+        self.is_status_of(criteria)
     }
 }
 

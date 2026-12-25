@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
 use ou_db_pg::{InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor};
 use serde_json::{json, Map};
 use uuid::Uuid;
@@ -27,7 +26,7 @@ fn operational_action_titles_failure_mapping_and_metadata_cover_every_branch() {
         ("branchName".to_string(), json!("fix/leak")),
     ]);
 
-    for action in OPERATIONAL_ACTIONS {
+    for action in operational_actions() {
         assert!(!action.description().is_empty());
         assert_eq!(action.plan_order(), u32::MAX);
         assert!(!action.products().is_empty() || action.products().is_empty());
@@ -72,8 +71,8 @@ fn operational_action_titles_failure_mapping_and_metadata_cover_every_branch() {
 }
 
 #[tokio::test]
-async fn operational_actions_always_ask_rules_prepare_check_and_execute_error_path_with_live_pg(
-) -> TestResult {
+async fn an_update_of_a_workflow_without_its_id_is_refused_as_a_mistake_of_the_call() -> TestResult
+{
     let (_db_guard, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
     let service = Arc::new(PgService::new(
         Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
@@ -93,6 +92,7 @@ async fn operational_actions_always_ask_rules_prepare_check_and_execute_error_pa
     root_props.tenant_id = Some(project_id.to_string());
     let ctx = SetupActionContext {
         project_id,
+        conversation: None,
         props: root_props,
         service: Arc::clone(&service),
         pool: pool.clone(),
@@ -103,98 +103,17 @@ async fn operational_actions_always_ask_rules_prepare_check_and_execute_error_pa
         public_origin: None,
         plan_limits: PlanLimits::default(),
         is_outside_chat: false,
-        run_feed: OnCallRunFeedRelay::default(),
-        code_tasks: None,
         enterprise_features: None,
+        page: None,
+        project_llm: None,
+        records_seen: None,
     };
 
-    // AlwaysAskRule::Never, Always, ChangeDataSecurityIssue, JudgeDataSecurityFinding
-    assert!(
-        !AlwaysAskRule::Never
-            .asks_in_every_mode(&Map::new(), &ctx)
-            .await
-    );
-    assert!(
-        AlwaysAskRule::Always
-            .asks_in_every_mode(&Map::new(), &ctx)
-            .await
-    );
-    assert!(
-        AlwaysAskRule::ChangeDataSecurityIssue
-            .asks_in_every_mode(&Map::new(), &ctx)
-            .await
-    );
-    assert!(
-        !AlwaysAskRule::ChangeDataSecurityIssue
-            .asks_in_every_mode(
-                &Map::from_iter([("change".to_string(), json!("reopen"))]),
-                &ctx,
-            )
-            .await
-    );
-    assert!(
-        !AlwaysAskRule::ChangeDataSecurityIssue
-            .asks_in_every_mode(
-                &Map::from_iter([("change".to_string(), json!("assign"))]),
-                &ctx,
-            )
-            .await
-    );
-    assert!(
-        AlwaysAskRule::ChangeDataSecurityIssue
-            .asks_in_every_mode(
-                &Map::from_iter([("change".to_string(), json!("dismiss"))]),
-                &ctx,
-            )
-            .await
-    );
-
-    // JudgeDataSecurityFinding: missing decision -> true, non-confirm -> true,
-    // confirm with no DataSecuritySetting row -> false
-    assert!(
-        AlwaysAskRule::JudgeDataSecurityFinding
-            .asks_in_every_mode(&Map::new(), &ctx)
-            .await
-    );
-    assert!(
-        AlwaysAskRule::JudgeDataSecurityFinding
-            .asks_in_every_mode(
-                &Map::from_iter([("decision".to_string(), json!("not_sensitive"))]),
-                &ctx,
-            )
-            .await
-    );
-    let confirm_args = Map::from_iter([("decision".to_string(), json!("confirm"))]);
-    assert!(
-        !AlwaysAskRule::JudgeDataSecurityFinding
-            .asks_in_every_mode(&confirm_args, &ctx)
-            .await
-    );
-
-    // Insert DataSecuritySetting with raiseAlertsForCriticalIssues = true -> confirm asks!
-    sqlx::query(
-        r#"INSERT INTO "DataSecuritySetting" ("_id", "version", "projectId",
-               "raiseAlertsForCriticalIssues", "declareIncidentsForCriticalIssues")
-           VALUES ($1, 1, $2, TRUE, FALSE)"#,
-    )
-    .bind(Uuid::new_v4())
-    .bind(project_id)
-    .execute(&pool)
-    .await?;
-    assert!(
-        AlwaysAskRule::JudgeDataSecurityFinding
-            .asks_in_every_mode(&confirm_args, &ctx)
-            .await
-    );
-
-    // Prepare + check + execute (missing required incidentId -> ActionFailure::BadData)
-    let prep = ACKNOWLEDGE_INCIDENT.prepare(Map::new(), &ctx).await;
+    // Prepare + check + execute (missing required workflowId -> ActionFailure::BadData)
+    let prep = UpdateWorkflow.prepare(Map::new(), &ctx).await;
     assert!(prep.arguments.is_empty());
-    assert!(ACKNOWLEDGE_INCIDENT
-        .check(&Map::new(), &ctx)
-        .await
-        .is_none());
-    let exec_err = ACKNOWLEDGE_INCIDENT.execute(&Map::new(), &ctx).await;
+    assert!(UpdateWorkflow.check(&Map::new(), &ctx).await.is_none());
+    let exec_err = UpdateWorkflow.execute(&Map::new(), &ctx).await;
     assert!(matches!(exec_err, Err(ActionFailure::BadData(_))));
 
     Ok(())

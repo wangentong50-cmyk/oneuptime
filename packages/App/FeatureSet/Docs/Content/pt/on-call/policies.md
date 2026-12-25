@@ -36,7 +36,7 @@ Uma política não aciona ninguém até que algo a execute. Cada incidente, aler
 | --- | --- | --- |
 | O próprio registro | O campo **Política de plantão** ao criar um incidente ou alerta, um modelo de incidente, ou a seção recolhida **Plantão** dos critérios de um monitor | [Declarar um incidente](/docs/incidents/declaring-incidents) |
 | Regras de plantão | **Incidentes → Regras → Regras de plantão** e **Alertas → Regras → Regras de plantão** adicionam as políticas de cada regra que corresponde | [Regras de plantão de incidente](/docs/incidents/settings#regras-de-plantão-de-incidente) |
-| Regras de agrupamento | Uma regra de agrupamento executa suas políticas quando abre um episódio | [Episódios de alertas e regras de agrupamento](/docs/alerts/episodes) |
+| Regras de agrupamento | Uma regra de agrupamento executa suas políticas quando abre ou reabre um episódio | [Episódios de alertas e regras de agrupamento](/docs/alerts/episodes) |
 | À mão | **Executar política de plantão**, no menu **Ações** de um feed, ou em uma mensagem do Slack ou do Microsoft Teams | [O feed do incidente](/docs/incidents/notes-owners-and-feed#o-feed-do-incidente) |
 | Chat e workflows | `/oneuptime page` no Slack ou no Microsoft Teams, e a etapa **Page an On-Call Policy** de um workflow | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Cada linha mostra o que disparou a execução, quando, seu **Status** e quem a c
 Arquivar tira uma política de serviço e mantém tudo: abra as **Configurações** da política e clique em **Arquivar** no cartão de arquivamento dela, ou selecione políticas na lista e escolha **Arquivar**.
 
 - Uma política arquivada não aciona ninguém. Os incidentes e alertas que a usam a pulam, e uma execução que ainda esteja escalonando para no próximo passo.
+- Ninguém fica de plantão por ela. As pessoas que ela acionava não recebem mensagens sobre seus turnos por ela, **Plantão → Prontidão** deixa de fora quem nenhuma outra política aciona, e o [tempo de plantão](/docs/on-call/readiness#tempo-de-plantão-do-usuário) delas por ela termina. Tudo isso recomeça assim que ela é desarquivada.
 - Regras, modelos, orçamentos e critérios de monitor que a têm a mantêm. Ela não pode ser adicionada a outros até ser desarquivada.
 - Ela sai da lista **Políticas de plantão** e vai para **Plantão → Avançado → Políticas arquivadas**, onde **Desarquivar** a coloca de volta em serviço. Ela mantém o nome: quem cria uma nova política com esse nome é orientado a desarquivar esta em vez disso.
 

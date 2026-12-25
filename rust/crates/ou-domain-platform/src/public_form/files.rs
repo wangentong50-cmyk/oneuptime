@@ -8,7 +8,6 @@
 //! and what is taken away again when a request does not go through, are the rows this request
 //! stored and no others.
 
-use super::file_content::is_file_content_of_type;
 use super::submission::slug_of;
 use super::*;
 use crate::pg_store::{id_of, SYSTEM_ACTOR};
@@ -17,6 +16,7 @@ use crate::PlatformError;
 use base64::alphabet;
 use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
+use ou_security::file_content::is_file_content_of_type;
 use ou_security::malware_scan::{
     MalwareScanRefusal, ScanLogAttributes, ScannedFile, MALWARE_SCAN_UNAVAILABLE_MESSAGE,
 };
@@ -33,7 +33,7 @@ const KEPT_EXTENSION_MAX_LENGTH: usize = 10;
 
 /// The answer to a request that passed every check and could not be carried out
 /// (`FORM_SUBMIT_FAILED_MESSAGE`).
-const FORM_SUBMIT_FAILED_MESSAGE: &str =
+pub(crate) const FORM_SUBMIT_FAILED_MESSAGE: &str =
     "Your response could not be submitted. Please try again in a few minutes.";
 
 /// Standard base64, padded to a whole number of four characters (`decodeBase64`). As Node reads
@@ -129,7 +129,7 @@ pub(super) fn check_form_file(label: &str, entry: &Value) -> Result<Value, Strin
     let Ok(bytes) = FILE_BASE64.decode(data) else {
         return Err(not_a_file(label));
     };
-    if !is_file_content_of_type(&file_type, &bytes) {
+    if !is_file_content_of_type(&file_type, &bytes, bytes.len()) {
         return Err(format!(
             "A file in {label} does not hold what its type says. Upload the file as it was saved."
         ));
@@ -273,9 +273,7 @@ pub(crate) async fn store_form_files(
                     "Could not store the files of {context}"
                 );
                 delete_stored_form_files(state, form, &stored).await;
-                return Err(PlatformError::Internal(
-                    FORM_SUBMIT_FAILED_MESSAGE.to_string(),
-                ));
+                return Err(PlatformError::failed(FORM_SUBMIT_FAILED_MESSAGE));
             }
         }
         stored.push(StoredFormFile {

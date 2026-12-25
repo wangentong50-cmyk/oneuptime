@@ -13,6 +13,7 @@
 //!   connection; the next read carries on from there; a project that may not take telemetry is
 //!   not read, and events the ingest could not take are read again.
 
+use super::many_cloud_resources;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -765,12 +766,12 @@ struct World {
 impl World {
     async fn read(&self) -> CloudStreamReadOutcome {
         let deps = StreamReadDeps {
+            cache: &ou_cache::LocalCacheBackend::new(100),
             pool: &self.pool,
             clouds: &self.clouds,
             connector: &self.connector,
             importer: &self.ingest,
             admission: &self.admission,
-            cache: None,
             encryption_secret: SECRET,
             previous_encryption_secret: None,
         };
@@ -937,6 +938,25 @@ async fn a_read_ingests_the_connections_events_and_keeps_where_it_got_to() -> Te
     Ok(())
 }
 
+/// The machines that went before it do not keep an event from the machine it is about (#17561).
+#[tokio::test]
+async fn an_event_finds_its_resource_however_many_went_before_it() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let w = world(pool).await?;
+    let connection = Uuid::parse_str(CONNECTION)?;
+    many_cloud_resources::add(&w.pool, connection, SUBSCRIPTION, 10_000, true).await?;
+    assert_eq!(w.read().await.status, StreamReadStatus::Read);
+    // Its Region and its id as the reads hold them: the event says neither.
+    let (_, summary) = w.stream().await?;
+    assert_eq!(
+        summary["metricSources"][0]["region"], "westeurope",
+        "{summary}"
+    );
+    let metrics = w.ingest.metrics.lock().clone();
+    assert!(metrics[0].to_string().contains(VM), "{metrics:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_refused_project_or_ingest_moves_no_offset() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
@@ -987,11 +1007,10 @@ async fn reader_cache_offsets_skips_and_problem_branches_work_on_pg() -> TestRes
         connector: &w.connector,
         importer: &w.ingest,
         admission: &w.admission,
-        cache: Some(&cache),
+        cache: &cache,
         encryption_secret: SECRET,
         previous_encryption_secret: None,
     };
-    assert!(format!("{deps:?}").contains("has_cache: true"));
 
     // 1. Missing connection -> Skipped ("not streaming")
     let missing = read_azure(&deps, Uuid::new_v4(), chrono::Utc::now()).await;

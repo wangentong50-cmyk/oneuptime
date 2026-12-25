@@ -15,12 +15,13 @@
 
 mod domain_monitor_maint;
 mod lists_fields_domains;
-mod monitor_lifecycle_helpers;
+pub(crate) mod monitor_lifecycle_helpers;
 mod oncall_schedule_layers;
 mod probe_hooks;
 mod slo_secrets_keys;
 mod status_page_reports;
 mod status_page_users;
+mod subscriber_contacts;
 mod subscriber_notifications;
 mod subscribers_roles;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub use oncall_schedule_layers::*;
 pub use probe_hooks::*;
 pub use slo_secrets_keys::*;
 pub use status_page_users::*;
+pub use subscriber_contacts::*;
 pub use subscriber_notifications::*;
 pub use subscribers_roles::*;
 
@@ -49,6 +51,7 @@ pub(super) use crate::private_user_invitations::{
     InvitationCarry, InvitationDecision, PrivateUserInvitation, PrivateUserInvitationsRelay,
     PrivateUserResource,
 };
+pub(super) use crate::project_plan::{ProjectPlan, WHO_MAY_TURN_IT_ON};
 pub(super) use crate::record_entries::RecordFeeds;
 pub(super) use crate::record_follow_up;
 pub(super) use crate::resource_rules::{apply_rules_to_new_resource, ruled_resource};
@@ -61,7 +64,9 @@ pub(super) use chrono::{
     TimeZone, Utc,
 };
 pub(super) use ou_crypto::{generate_password_salt, legacy_hash_bare};
+pub(super) use ou_db_pg::hooks::create_limit::ProjectCountLimit;
 pub(super) use ou_db_pg::metadata::find_table;
+pub(super) use ou_db_pg::query::validate_uuid;
 pub(super) use ou_db_pg::relation_id;
 pub(super) use ou_db_pg::workspace_messaging::{WorkspaceEventType, WorkspaceRecord};
 pub(super) use ou_db_pg::{

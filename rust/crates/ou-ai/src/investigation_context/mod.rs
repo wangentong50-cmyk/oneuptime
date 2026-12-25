@@ -8,11 +8,13 @@
 //! Everyone who may see the record reads the report, so each part is read for all of them
 //! ([`ReadAudience`]): what one of them may not see is not named. Who they are has to be known, or
 //! the run is tried again; any part that cannot be read is logged, and the run goes on without it.
+//!
+//! A fix on Kubernetes clusters is told of the changes too ([`changes_before_fix`]).
 
 mod access;
 mod changes;
 mod impact;
-mod linked_infrastructure;
+pub(crate) mod linked_infrastructure;
 pub(crate) mod log_stall;
 mod past_records;
 mod security_case;
@@ -21,6 +23,7 @@ mod transceivers;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -34,7 +37,9 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use self::linked_infrastructure::{resources_of, LinkedResource, KINDS};
+use self::linked_infrastructure::{
+    kubernetes_cluster, resources_of, select_resources, LinkedResource,
+};
 use crate::ai_memory::{id_at, text_at, time_at, MemorySubjectKind};
 use crate::investigation_coverage::read_covered_alert_ids;
 use crate::service_knowledge::{named_services, NamedService};
@@ -117,21 +122,11 @@ pub(crate) async fn read(
     clickhouse: Option<&Arc<dyn ClickHouseQueryClient>>,
     about: RunSubject,
 ) -> Result<StartingContext, DbError> {
-    let db = PgService::new(
-        Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
-        PgServiceConfig::without_key(),
-    );
+    let db = service_over(pool);
     let Some(subject) = read_subject(&db, pool, about).await? else {
         return Ok(StartingContext::default());
     };
-    let is_incident = about.kind == MemorySubjectKind::Incident;
-    let readers_of = ReadAudienceSubject {
-        project_id: about.project_id,
-        incident_id: is_incident.then_some(about.id),
-        alert_id: (!is_incident).then_some(about.id),
-        ..ReadAudienceSubject::default()
-    };
-    let audience = for_subject(pool, &readers_of, ReadAudienceOptions::default()).await?;
+    let audience = readers_of(pool, about, &[]).await?;
     let reads = Reads {
         db: &db,
         pool,
@@ -159,6 +154,84 @@ pub(crate) async fn read(
     let optics = transceivers::section(&reads, &subject).await.map(Some);
     context.add(read_or_none(optics, "transceivers", &subject));
     Ok(context)
+}
+
+/// What a fix on the Kubernetes clusters `clusters` is told of the changes recorded before the
+/// incident or alert it is for: the suspects marked, and which of them it can undo there. Nothing
+/// on a server without telemetry, or when they cannot be read: the fix goes on without them.
+pub(crate) async fn changes_before_fix(
+    pool: &PgPool,
+    clickhouse: Option<&Arc<dyn ClickHouseQueryClient>>,
+    about: RunSubject,
+    clusters: &[Uuid],
+) -> Option<String> {
+    clickhouse?;
+    let read = read_changes_before_fix(pool, clickhouse, about, clusters).await;
+    read.unwrap_or_else(|error| {
+        tracing::error!(
+            "AI: could not read the recent changes of {} {} for its fix; continuing without them: {error}",
+            about.kind.as_str(),
+            about.id
+        );
+        None
+    })
+}
+
+async fn read_changes_before_fix(
+    pool: &PgPool,
+    clickhouse: Option<&Arc<dyn ClickHouseQueryClient>>,
+    about: RunSubject,
+    clusters: &[Uuid],
+) -> Result<Option<String>, String> {
+    let db = service_over(pool);
+    let subject = read_subject(&db, pool, about).await;
+    let Some(mut subject) = subject.map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    // What happened on the clusters it may change comes first, linked to the record or found
+    // through its monitor.
+    for cluster in clusters {
+        let mut resources = subject.resources.iter();
+        if !resources.any(|resource| resource.id == *cluster) {
+            subject.resources.extend(kubernetes_cluster(*cluster));
+        }
+    }
+    let audience = readers_of(pool, about, clusters).await;
+    let audience = audience.map_err(|error| error.to_string())?;
+    let reads = Reads {
+        db: &db,
+        pool,
+        clickhouse,
+        project_id: about.project_id,
+        audience: &audience,
+    };
+    changes::section_for_fix(&reads, &subject, clusters).await
+}
+
+fn service_over(pool: &PgPool) -> PgService {
+    PgService::new(
+        Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
+        PgServiceConfig::without_key(),
+    )
+}
+
+/// Everyone who may see the record. They are told of the Kubernetes clusters `clusters`, which the
+/// run acts on, whoever owns those.
+async fn readers_of(
+    pool: &PgPool,
+    about: RunSubject,
+    clusters: &[Uuid],
+) -> Result<ReadAudience, DbError> {
+    let is_incident = about.kind == MemorySubjectKind::Incident;
+    let clusters: Vec<String> = clusters.iter().map(Uuid::to_string).collect();
+    let subject = ReadAudienceSubject {
+        project_id: about.project_id,
+        incident_id: is_incident.then_some(about.id),
+        alert_id: (!is_incident).then_some(about.id),
+        targets: BTreeMap::from([("KubernetesCluster".to_string(), clusters)]),
+        ..ReadAudienceSubject::default()
+    };
+    for_subject(pool, &subject, ReadAudienceOptions::default()).await
 }
 
 impl StartingContext {
@@ -215,10 +288,9 @@ async fn read_subject(
         "labels": { "name": true }, "serviceLevelObjectives": { "_id": true },
     });
     select[monitors] = json!({ "_id": true, "name": true });
-    for kind in &KINDS {
-        select[kind.relation] = json!({ "_id": true, "name": true, "projectId": true });
+    if let Some(select) = select.as_object_mut() {
+        select_resources(select);
     }
-    select["cloudResources"]["cloudResourceKind"] = json!(true);
     let root = InteractionProps::root();
     let row = db
         .find_one_by_id(table, about.id, select.as_object(), &root)
@@ -283,14 +355,24 @@ fn of_related<'a>(row: &'a PgRow, key: &str) -> impl Iterator<Item = &'a PgRow> 
 }
 
 /// A moment as the tools take it.
-fn iso(at: DateTime<Utc>) -> String {
+pub(crate) fn iso(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-/// How long before or after the record something was (`describeRelativeTime`).
+/// [`time_beside`] the record.
 fn relative_time(at: DateTime<Utc>, subject: &Subject) -> String {
-    let this = subject.kind.as_str();
-    let seconds = (at - subject.created_at).num_milliseconds();
+    time_beside(at, subject.created_at, subject.kind)
+}
+
+/// How long before or after a record, created at `created_at`, something was
+/// (`describeRelativeTime`).
+pub(crate) fn time_beside(
+    at: DateTime<Utc>,
+    created_at: DateTime<Utc>,
+    kind: MemorySubjectKind,
+) -> String {
+    let this = kind.as_str();
+    let seconds = (at - created_at).num_milliseconds();
     let minutes = (seconds.abs() + 30_000) / 60_000;
     if minutes == 0 {
         return format!("within a minute of this {this}");

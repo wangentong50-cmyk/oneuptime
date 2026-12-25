@@ -1,9 +1,16 @@
 //! The PostgreSQL driver and a server, with the relay between them.
 
-use ou_http_kit::testing::TestCa;
-use ou_postgres_relay::connect;
+use ou_http_kit::testing::{SilentAddress, TestCa};
 use ou_postgres_relay::testing::serve;
+use ou_postgres_relay::{connect, connect_at};
 use ou_testkit::block_on_a_server_thread;
+#[cfg(feature = "openssl")]
+use ou_testkit::{DatabaseProtocol, TlsDatabase};
+#[cfg(feature = "openssl")]
+use ou_tls::testing::{
+    cases, postgres_over_tls, Certificate, Speaks, TestError, Wanted, NO_USER_IS_LET_IN,
+    RSA_KEY_EXCHANGE,
+};
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -100,8 +107,8 @@ fn outcome(connected: Result<PgConnection, sqlx::Error>) -> Result<(), String> {
 /// went, which has to be the same.
 async fn both_ways(options: &PgConnectOptions) -> Result<(), String> {
     let relayed = outcome(connect(options).await);
-    // In a program with two libraries for TLS the driver alone panics when it is to check a
-    // certificate and nobody chose one. The relay names its own.
+    // In a program with two of rustls' libraries for cryptography the driver alone panics when it
+    // is to check a certificate and nobody chose one. The relay names its own.
     let _ = aws_lc_rs::default_provider().install_default();
     let alone = outcome(PgConnection::connect_with(options).await);
     assert_eq!(relayed, alone);
@@ -178,12 +185,59 @@ async fn a_clients_own_certificate_is_shown() -> TestResult {
         .clone()
         .ssl_client_key_from_pem(client_key.serialize_pem());
     both_ways(&with_both).await?;
-    let refused = both_ways(&with_certificate).await.err();
+    // On OpenSSL the driver alone goes on without the certificate, and says nothing of it.
+    let refused = outcome(connect(&with_certificate).await).err();
     let refused = refused.ok_or("it has no key")?;
     assert!(refused.contains("given together"), "{refused}");
     let refused = outcome(connect(&options).await).err();
     let refused = refused.ok_or("the server knows nobody without a certificate")?;
-    assert!(refused.contains("CertificateRequired"), "{refused}");
+    let expected = if cfg!(feature = "openssl") {
+        "alert 116, certificate required"
+    } else {
+        "CertificateRequired"
+    };
+    assert!(refused.contains(expected), "{refused}");
+    Ok(())
+}
+
+/// The certificates people make themselves are taken (#17370), and a server that knows only the
+/// RSA key exchange is reached (#17371), as with Node.
+#[cfg(feature = "openssl")]
+#[tokio::test]
+async fn a_certificate_is_taken_or_refused_as_node_did() -> Result<(), TestError> {
+    for case in cases()? {
+        for speaks in [Speaks::Tls13, RSA_KEY_EXCHANGE] {
+            let server = postgres_over_tls(speaks, &case.certificate, None).await?;
+            let options = options(server.port())
+                .host("localhost")
+                .ssl_root_cert_from_pem(case.ca.pem()?.into_bytes());
+            for (mode, expected) in [
+                (PgSslMode::VerifyFull, case.refused),
+                (PgSslMode::Require, None),
+            ] {
+                let expected = expected.unwrap_or(NO_USER_IS_LET_IN);
+                let came = both_ways(&options.clone().ssl_mode(mode)).await.err();
+                let came = came.ok_or("a user was let in")?;
+                assert!(came.contains(expected), "{}, {speaks:?}: {came}", case.kind);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A CA that cannot be read is told of, and does not leave the public ones trusted in its place.
+#[cfg(feature = "openssl")]
+#[tokio::test]
+async fn a_ca_without_a_certificate_is_told_of() -> Result<(), TestError> {
+    let certificate = Certificate::self_signed(Wanted::default())?;
+    let server = postgres_over_tls(Speaks::Tls13, &certificate, None).await?;
+    let options = options(server.port())
+        .ssl_mode(PgSslMode::VerifyFull)
+        .ssl_root_cert_from_pem(b"no certificate".to_vec());
+    let refused = both_ways(&options).await.err();
+    let refused = refused.ok_or("nobody vouches for the server")?;
+    let expected = "the CA given holds no certificate that can be read";
+    assert!(refused.contains(expected), "{refused}");
     Ok(())
 }
 
@@ -249,6 +303,36 @@ async fn a_server_that_cannot_be_used_is_told_of_in_the_drivers_words() -> TestR
     Ok(())
 }
 
+/// Where TLS is only preferred, a server is reached without it if its TLS cannot be used, or if
+/// it lets nobody in over it. Who asks for TLS never is. The agents never only prefer it.
+#[cfg(feature = "openssl")]
+#[tokio::test]
+async fn a_server_is_reached_without_tls_where_that_is_only_preferred() -> TestResult {
+    let error = |error: ou_http_kit::testing::TestError| error.to_string();
+    let authority = TestCa::new("A certificate authority").map_err(error)?;
+    let config = authority
+        .server_config(&["db.example.com"])
+        .map_err(error)?;
+    let picky = TlsDatabase::start(DatabaseProtocol::Postgres, config).await?;
+    let broken = TlsDatabase::with_broken_tls(DatabaseProtocol::Postgres).await?;
+    let refusal = async |database: &TlsDatabase, mode| {
+        let options = options(database.port()).ssl_mode(mode);
+        outcome(connect(&options).await).err().unwrap_or_default()
+    };
+    for database in [&picky, &broken] {
+        let refused = refusal(database, PgSslMode::Prefer).await;
+        assert!(
+            refused.contains(TlsDatabase::REFUSAL_WITHOUT_TLS),
+            "{refused}"
+        );
+    }
+    let refused = refusal(&picky, PgSslMode::Require).await;
+    assert!(refused.contains(TlsDatabase::REFUSAL), "{refused}");
+    let refused = refusal(&broken, PgSslMode::Require).await;
+    assert!(refused.contains("TLS connection"), "{refused}");
+    Ok(())
+}
+
 /// A host's address is looked up once, when it is checked; the options hold it from then on.
 #[tokio::test]
 async fn the_address_the_options_hold_is_the_one_connected_to() -> TestResult {
@@ -267,6 +351,21 @@ async fn the_address_the_options_hold_is_the_one_connected_to() -> TestResult {
         .port(port)
         .ssl_mode(PgSslMode::Disable);
     connect(&by_name).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_first_approved_address_that_answers_is_connected_to() -> TestResult {
+    let port = serve(1, None).await?;
+    let silent = SilentAddress::on(port).await?;
+    let silent = silent.address().ip();
+    let approved = [silent, IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    // The address the options hold counts for nothing beside them.
+    let options = options(port).hostaddr(silent);
+    tokio::time::timeout(Duration::from_secs(5), connect_at(&options, &approved)).await??;
+    // Nor is the host looked up when none is approved.
+    let refused = connect_at(&options.host("localhost"), &[]).await;
+    assert!(matches!(refused, Err(sqlx::Error::Io(_))), "{refused:?}");
     Ok(())
 }
 

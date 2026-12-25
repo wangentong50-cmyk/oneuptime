@@ -12,15 +12,17 @@
 //!    segments and attaching override metadata.
 
 pub(super) use chrono::{
-    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, SubsecRound,
-    TimeZone, Timelike, Utc,
+    DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Offset, TimeZone, Timelike,
+    Utc,
 };
 pub(super) use ou_tz::Tz;
 pub(super) use serde::{Deserialize, Deserializer, Serialize, Serializer};
-pub(super) use std::collections::{BTreeMap, HashMap, HashSet};
+pub(super) use std::collections::{BTreeMap, HashSet};
 
+mod on_call_time;
 mod resolution;
 
+pub use on_call_time::OnCallTimeTally;
 pub use resolution::*;
 
 /// Default pre-window simulation cap (5,000,000 periods).
@@ -34,6 +36,9 @@ pub const CHECKPOINT_EVERY_TURNS: usize = 256;
 /// Seconds across which adjacent on-call hours windows are joined
 /// (`ScheduleOnCallHours.ON_CALL_HOURS_SETTLE_SECONDS`).
 pub const ON_CALL_HOURS_SETTLE_SECONDS: i64 = 5;
+/// How far ahead a schedule's on-call hours are looked for: with none in this time nobody is ever
+/// on call, which is a gap and no off hours (`ScheduleOnCallHours.ON_CALL_HOURS_LOOKAHEAD_DAYS`).
+const ON_CALL_HOURS_LOOKAHEAD_DAYS: i64 = 62;
 /// Maximum gap (in milliseconds) between two segments of the same turn/override that are folded
 /// into one contiguous timeline shift (`ScheduleShiftUtil.CONTIGUITY_TOLERANCE_SECONDS`).
 const TIMELINE_CONTIGUITY_TOLERANCE_MS: i64 = 5_000;

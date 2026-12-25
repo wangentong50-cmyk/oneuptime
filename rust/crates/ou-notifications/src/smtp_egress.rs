@@ -14,6 +14,8 @@ use std::net::IpAddr;
 use async_trait::async_trait;
 use ou_http_kit::SsrfPolicy;
 
+use crate::webhook_target::RefusedTarget;
+
 /// The address checks, shared with every other address a project member names.
 pub use ou_http_kit::egress::{check_address, ip_literal, BlockedAddress};
 
@@ -66,9 +68,8 @@ impl EgressPolicy {
     /// The same, as a policy of the HTTP clients, which [`addresses_allowed_by`] reads back.
     pub(crate) fn ssrf_policy(self) -> SsrfPolicy {
         SsrfPolicy {
-            allow_private_networks: !self.block_private_addresses,
             opaque_errors: !self.include_resolution_detail,
-            ..SsrfPolicy::default()
+            ..SsrfPolicy::egress(self.block_private_addresses)
         }
     }
 }
@@ -92,7 +93,7 @@ pub async fn addresses_allowed_by(
     host: &str,
     label: &str,
     resolver: &dyn HostResolver,
-) -> Result<Vec<IpAddr>, String> {
+) -> Result<Vec<IpAddr>, RefusedTarget> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let found = match ip_literal(bare) {
         Some(ip) => Ok(vec![ip]),
@@ -121,24 +122,30 @@ pub async fn allowed_addresses(
     label: &str,
     policy: EgressPolicy,
     resolver: &dyn HostResolver,
-) -> Result<Vec<IpAddr>, String> {
+) -> Result<Vec<IpAddr>, RefusedTarget> {
     if host.is_empty() {
-        return Err(format!("{label} host is required."));
+        return Err(RefusedTarget::as_written(format!(
+            "{label} host is required."
+        )));
     }
     let bare = host.strip_prefix('[').unwrap_or(host);
     let bare = bare.strip_suffix(']').unwrap_or(bare);
     let block = policy.block_private_addresses;
     if let Some(ip) = ip_literal(bare) {
         return match check_address(ip, block) {
-            Some(blocked) => Err(format!(
+            Some(blocked) => Err(RefusedTarget::as_written(format!(
                 "{label} host {bare} is not allowed: {}.",
                 blocked.reason
-            )),
+            ))),
             None => Ok(vec![ip]),
         };
     }
     let detail = policy.include_resolution_detail;
-    let unreachable = format!("{label} host {bare} could not be reached.");
+    let not_now = |words: String| RefusedTarget {
+        words,
+        may_pass: true,
+    };
+    let unreachable = not_now(format!("{label} host {bare} could not be reached."));
     let lower = label.to_lowercase();
     // What the caller is not told, the operator finds in the debug log.
     let addresses = match resolver.resolve(bare).await {
@@ -147,11 +154,15 @@ pub async fn allowed_addresses(
             tracing::debug!("EgressGuard: could not resolve {bare} - {error}");
             return Err(unreachable);
         }
-        Err(error) => return Err(format!("Could not resolve {lower} host {bare}: {error}")),
+        Err(error) => {
+            return Err(not_now(format!(
+                "Could not resolve {lower} host {bare}: {error}"
+            )))
+        }
     };
     if addresses.is_empty() {
         return Err(if detail {
-            format!("Could not resolve {lower} host {bare}.")
+            not_now(format!("Could not resolve {lower} host {bare}."))
         } else {
             tracing::debug!("EgressGuard: {bare} resolved to no addresses.");
             unreachable
@@ -169,9 +180,9 @@ pub async fn allowed_addresses(
             );
             Err(unreachable)
         }
-        Some((ip, blocked)) => Err(format!(
+        Some((ip, blocked)) => Err(RefusedTarget::as_written(format!(
             "{label} host {bare} resolves to {ip}, which is not allowed: {}.",
             blocked.reason
-        )),
+        ))),
     }
 }

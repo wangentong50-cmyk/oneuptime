@@ -9,9 +9,11 @@
 //! - **Phase 3.5 (#13719)**: `ProbeAuthorization` & All 19 `ProbeIngest/*` Route Groups
 //!   (`probe_ingest`), `ServerMonitorIngest` & `IncomingRequestIngest` (`monitor_ingest`).
 
+pub mod android_log_sessions;
 pub mod auth;
 pub mod aws_firehose_metrics;
 mod cloud_logging;
+mod cloudwatch_logs;
 pub mod compatible;
 pub mod compatible_decoders;
 pub mod dataset_matching;
@@ -21,6 +23,7 @@ pub mod dsym_hooks;
 pub mod dsym_macho;
 pub mod dsym_zip;
 pub mod host_collector;
+pub mod kubernetes_cost;
 pub mod monitor_ingest;
 pub mod msgpack;
 #[cfg(test)]

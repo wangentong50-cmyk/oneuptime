@@ -36,7 +36,7 @@ Una política no avisa a nadie hasta que algo la ejecuta. Cada incidente, alerta
 | --- | --- | --- |
 | El propio registro | El campo **Política de guardia** al crear un incidente o una alerta, una plantilla de incidente, o la sección plegada **Guardia** de los criterios de un monitor | [Declarar un incidente](/docs/incidents/declaring-incidents) |
 | Reglas de guardia | **Incidentes → Reglas → Reglas de guardia** y **Alertas → Reglas → Reglas de guardia** añaden las políticas de cada regla que coincide | [Reglas de guardia de incidentes](/docs/incidents/settings#reglas-de-guardia-de-incidentes) |
-| Reglas de agrupación | Una regla de agrupación ejecuta sus políticas cuando abre un episodio | [Episodios de alertas y reglas de agrupación](/docs/alerts/episodes) |
+| Reglas de agrupación | Una regla de agrupación ejecuta sus políticas cuando abre o reabre un episodio | [Episodios de alertas y reglas de agrupación](/docs/alerts/episodes) |
 | A mano | **Ejecutar política de guardia**, en el menú **Acciones** de un feed, o en un mensaje de Slack o Microsoft Teams | [El feed del incidente](/docs/incidents/notes-owners-and-feed#el-feed-del-incidente) |
 | Chat y workflows | `/oneuptime page` en Slack o Microsoft Teams, y el paso **Page an On-Call Policy** de un workflow | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Cada fila muestra qué desencadenó la ejecución, cuándo, su **Estado** y qui�
 Archivar retira una política del servicio y lo conserva todo: abre los **Ajustes** de la política y haz clic en **Archivar** en su tarjeta de archivo, o selecciona políticas en la lista y elige **Archivar**.
 
 - Una política archivada no avisa a nadie. Los incidentes y las alertas que la usan la omiten, y una ejecución que aún esté escalando se detiene en su siguiente paso.
+- Nadie está de guardia por ella. Las personas a las que avisaba no reciben mensajes sobre sus turnos por ella, **Guardia → Preparación** omite a quienes no avisa ninguna otra política, y su [tiempo de guardia](/docs/on-call/readiness#tiempo-de-guardia-del-usuario) por ella termina. Todo esto vuelve a empezar en cuanto se desarchiva.
 - Las reglas, las plantillas, los presupuestos y los criterios de monitor que la tienen la conservan. No se puede añadir a otros hasta que se desarchive.
 - Sale de la lista **Políticas de guardia** y pasa a **Guardia → Avanzado → Políticas archivadas**, donde **Desarchivar** la vuelve a poner en servicio. Conserva su nombre: a quien crea una política nueva con ese nombre se le indica que desarchive esta en su lugar.
 

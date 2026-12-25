@@ -8,6 +8,7 @@
 
 use crate::request_origin::RequestOriginEmailVars;
 use async_trait::async_trait;
+use ou_db_pg::private_user_invitations::PrivateUserAddressChanger;
 use parking_lot::Mutex;
 
 /// The product name Node's subjects carry (`ProductBrandingText.getProductName`).
@@ -28,8 +29,6 @@ pub enum AccountMailError {
 /// Which of Node's emails this is (`EmailTemplateType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountMailKind {
-    /// `ConfirmProjectSsoSignIn`: a link to let a project's SSO sign an account in.
-    ConfirmProjectSsoSignIn,
     /// `ForgotPassword`: a link to choose a new password, for a day.
     ForgotPassword,
     /// `SetPassword`: a link for an account with no password yet to set its
@@ -40,6 +39,13 @@ pub enum AccountMailKind {
     /// `SignupWelcomeEmail`: a new account's welcome, with a link to verify
     /// its address, for a day.
     SignUpWelcome,
+    /// `SignupAccountReadyEmail`: the welcome of a new account that is ready at once, on a server
+    /// that asks for no proof of its address, with a link to the Dashboard.
+    AccountReady {
+        /// Whether it is the server's first account, and so its admin: the email then says where
+        /// the server's settings are.
+        is_master_admin: bool,
+    },
     /// `AccountAlreadyExists`: someone tried to sign up with the address of
     /// an account that has signed up; a link to sign in.
     AccountAlreadyExists,
@@ -111,6 +117,11 @@ pub enum ExtendedAccountMailKind {
     /// `PrivateUserInvitation`: the invitation a private user the team adds to a dashboard or a
     /// form is emailed, with the link that sets their first password.
     PrivateUserInvitation,
+    /// `ConfirmProjectSsoSignIn`: a link to let the single sign-on of a project, which
+    /// `resource_name` names, sign the account at the address in.
+    ConfirmProjectSsoSignIn,
+    /// The same to an address with no account: confirming sets one up.
+    ConfirmProjectSsoNewAccount,
 }
 
 /// Status-page email branding and custom SMTP routing metadata (`#13939`).
@@ -229,6 +240,15 @@ impl EmailAddressChanger {
     }
 }
 
+/// What a backup code was spent for (`BackupCodeUse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupCodeUse {
+    /// To sign in: its second step.
+    SignIn,
+    /// To confirm it was them, before a change to how they sign in.
+    ConfirmItsYou,
+}
+
 /// What was just done with an account that its owner is told of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountSecurityEvent {
@@ -241,10 +261,12 @@ pub enum AccountSecurityEvent {
         /// password: its owner then has their mailbox to secure first.
         is_link_sign_in: bool,
     },
-    /// `TwoFactorBackupCodeUsed`: a backup code signed somebody in.
+    /// `TwoFactorBackupCodeUsed`: a backup code was spent.
     BackupCodeUsed {
         /// How many unused ones are left.
         remaining: usize,
+        /// What for.
+        used_for: BackupCodeUse,
     },
     /// `TwoFactorBackupCodesCreated`: backup codes were made with a first
     /// second step.
@@ -267,6 +289,26 @@ pub enum AccountSecurityEvent {
         /// the log, may be somebody else.
         masked_address: String,
     },
+    /// `ReauthenticationSignedOut`: a session was signed out after too many wrong attempts to
+    /// confirm it was its owner's.
+    SessionSignedOut {
+        /// Whether its owner has a password: a new one signs every device out. One without has
+        /// their organization's admin to turn to.
+        has_password: bool,
+    },
+}
+
+impl AccountSecurityEvent {
+    /// Whether the email that tells of it is written in the language its reader chose. The others
+    /// are written in English, as Node wrote them.
+    pub const fn is_in_readers_language(&self) -> bool {
+        matches!(
+            self,
+            Self::BackupCodeUsed { .. }
+                | Self::EmailAddressChanged { .. }
+                | Self::SessionSignedOut { .. }
+        )
+    }
 }
 
 /// An email that tells an account's owner what was done with their account,
@@ -280,6 +322,34 @@ pub struct AccountSecurityMail {
     /// When, from where and on which device.
     pub origin: RequestOriginEmailVars,
     /// The language its person reads, for an email that is written in it.
+    pub language: Option<String>,
+}
+
+/// What tells a status page's private user, at the address they had, that it was changed: written
+/// in the page's name and language, as the page's other emails to them are
+/// (`PrivateUserEmailAddressChangedNotice`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageAddressChangedMail {
+    /// The address they had.
+    pub to: String,
+    /// The private user, by whom the log names an email that is not sent.
+    pub private_user_id: String,
+    /// The page's name.
+    pub page_name: String,
+    /// Where the page is.
+    pub page_url: String,
+    /// The page's project.
+    pub project_id: String,
+    /// The page's logo and mail server.
+    pub delivery: StatusPageEmailDelivery,
+    /// The address they have now, as [`mask_email_address`] writes it: whoever reads the mailbox
+    /// of the old one may be somebody else.
+    pub masked_address: String,
+    /// Who changed it.
+    pub changed_by: PrivateUserAddressChanger,
+    /// When, as the page's readers read a time.
+    pub changed_at: String,
+    /// The page's language; none for English.
     pub language: Option<String>,
 }
 
@@ -324,6 +394,12 @@ pub trait AccountMailer: Send + Sync + std::fmt::Debug {
 
     /// Tells an account's owner what was done with their account.
     async fn send_security(&self, mail: AccountSecurityMail);
+
+    /// Tells a status page's private user, at the address they had, that it was changed. A mailer
+    /// that cannot says so in the log.
+    async fn send_page_address_changed(&self, mail: PageAddressChangedMail) {
+        tracing::warn!(private_user_id = %mail.private_user_id, "{NOT_SENT}");
+    }
 }
 
 /// Keeps every email it is given, for tests and local wiring.

@@ -14,13 +14,15 @@
 //! - `#14407`: Canonical `AutoRemediationSuggestion.executionMode` (`'Suggest'`) and
 //!   `RunnerJob.stepType` (`'Bash'`).
 
+use crate::notification_methods_pg::{mail_service, Mailbox};
 use chrono::{Duration, Utc};
 use ou_cache::LocalCacheBackend;
 use ou_db_pg::metadata::find_table;
 use ou_db_pg::testing::ToldWorkflows;
 use ou_db_pg::{
-    CreateBy, DeleteBy, InteractionProps, PgHookRegistry, PgRow, PgService, PgServiceConfig,
-    PlanType, SqlxPgExecutor, UpdateBy, UserPermission, UserTenantAccessPermission,
+    CreateBy, DbError, DeleteBy, InteractionProps, PgHookRegistry, PgRow, PgService,
+    PgServiceConfig, PlanType, RecordingAuditEmitter, SqlxPgExecutor, UpdateBy, UserPermission,
+    UserTenantAccessPermission, WorkflowRunAsAudit,
 };
 use ou_domain_incidents::hooks::{
     register_model_hooks, IncidentsHookDeps, STATE_CHANGED_BY_EPISODE,
@@ -33,6 +35,8 @@ use ou_model_hooks::{register_model_hooks as register_base_model_hooks, ModelHoo
 use ou_workers::catalog::{find_job_spec, DomainExecutorRegistry};
 use ou_workers::cron::WorkerJobContext;
 use ou_workers::execution::JobDeadline;
+use ou_workers::notices_on_their_way;
+use ou_workers::user_notifications::EVENT_INCIDENT_CREATED_OWNER;
 use ou_workers::ExecutorDeps;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -101,6 +105,7 @@ pub(crate) async fn run_domain_job(deps: &ExecutorDeps, job_name: &str) -> TestR
         .ok_or_else(|| format!("job {job_name} missing in catalog"))?;
     let ctx = WorkerJobContext::new(job_name, spec.queue, json!({}), JobDeadline::none());
     let res = registry.resolve(spec).execute(spec, &ctx).await?;
+    notices_on_their_way::finish().await;
     Ok(res.records_processed)
 }
 
@@ -366,7 +371,7 @@ pub(crate) async fn seed_project(pool: &PgPool) -> TestResult<SeededProject> {
     })
 }
 
-fn owner_props(user_id: Uuid, project_id: Uuid) -> InteractionProps {
+pub(crate) fn owner_props(user_id: Uuid, project_id: Uuid) -> InteractionProps {
     let mut props = InteractionProps::for_user(user_id.to_string(), Some(project_id.to_string()));
     props.current_plan = Some(PlanType::Enterprise);
     props.user_tenant_access_permission.insert(
@@ -379,7 +384,7 @@ fn owner_props(user_id: Uuid, project_id: Uuid) -> InteractionProps {
     props
 }
 
-async fn insert_monitor(
+pub(crate) async fn insert_monitor(
     pool: &PgPool,
     project_id: Uuid,
     name: &str,
@@ -402,7 +407,7 @@ async fn insert_monitor(
     Ok(mon_id)
 }
 
-async fn insert_label(pool: &PgPool, project_id: Uuid, name: &str) -> TestResult<Uuid> {
+pub(crate) async fn insert_label(pool: &PgPool, project_id: Uuid, name: &str) -> TestResult<Uuid> {
     let lbl_id = Uuid::new_v4();
     sqlx::query(
         r#"INSERT INTO "Label" ("_id", "version", "projectId", "name", "slug", "color", "createdAt", "updatedAt")
@@ -424,7 +429,7 @@ async fn insert_label(pool: &PgPool, project_id: Uuid, name: &str) -> TestResult
 const DEEP_HOOKS_STACK_BYTES: usize = 2 * 1024 * 1024;
 
 /// Runs `test` to its end on a runtime of its own, on a thread of [`DEEP_HOOKS_STACK_BYTES`].
-fn on_a_deep_stack<F>(test: fn() -> F) -> TestResult
+pub(crate) fn on_a_deep_stack<F>(test: fn() -> F) -> TestResult
 where
     F: std::future::Future<Output = TestResult> + 'static,
 {
@@ -1562,6 +1567,165 @@ async fn alert_to_incident_rules_immediate_grouping_and_wait() -> TestResult {
     Ok(())
 }
 
+/// An incident that a rule declares from an alert belongs to whoever created the alert, who is
+/// told of it, and has no root cause while nobody has found one. The alert's feed says which rule
+/// ran and what came of it: the incident it declared, or the open one that the alert joined.
+/// An incident a rule declared: its ID and title, its root cause and the cause of its first state,
+/// and the people who own it.
+type DeclaredIncident = (Uuid, String, Option<String>, Option<String>, Vec<Uuid>);
+
+#[test]
+fn an_incident_declared_from_an_alert_is_its_creators_pg() -> TestResult {
+    on_a_deep_stack(an_incident_declared_from_an_alert_is_its_creators)
+}
+
+async fn an_incident_declared_from_an_alert_is_its_creators() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let p = seed_project(&pool).await?;
+    let (project, alice) = (p.project_id, p.user_a);
+    let service = Arc::new(build_service(&pool)?);
+    let monitor = insert_monitor(&pool, project, "Database", p.mon_status_op).await?;
+    // The first rule declares at once, the second after a minute.
+    for (order, name, title) in [(0, "At *once*", "Disk.*"), (1, "Later", "Queue.*")] {
+        sqlx::query(
+            r#"INSERT INTO "AlertIncidentRule"
+               ("_id", "version", "projectId", "name", "order", "isEnabled", "alertTitlePattern",
+                "incidentSeverityId", "declareAfterInMinutes", "groupAlertsIntoExistingIncident",
+                "groupByMonitor", "createdAt", "updatedAt")
+               VALUES (gen_random_uuid(), 1, $1, $2, $3, TRUE, $4, $5, $3, TRUE, TRUE, NOW(), NOW())"#,
+        )
+        .bind(project)
+        .bind(name)
+        .bind(order)
+        .bind(title)
+        .bind(p.sev_high)
+        .execute(&pool)
+        .await?;
+    }
+    let mut alerts = Vec::new();
+    for title in ["Disk is full", "Disk is still full", "Queue is long"] {
+        let data = obj(json!({
+            "projectId": project,
+            "title": title,
+            "monitorId": monitor,
+            "alertSeverityId": p.alert_sev_high,
+        }));
+        let props = owner_props(alice, project);
+        let created = service
+            .create(table("Alert")?, data, &props, Vec::new())
+            .await?;
+        alerts.push(id_of(&created.record)?);
+    }
+
+    // The third alert has waited its minute.
+    sqlx::query(
+        r#"UPDATE "Alert" SET "createdAt" = NOW() - INTERVAL '1 minute', "nextIncidentRuleCheckAt" = NOW()
+           WHERE "_id" = $1"#,
+    )
+    .bind(alerts[2])
+    .execute(&pool)
+    .await?;
+    let mailbox = Mailbox::default();
+    let mail = mail_service(&service, &mailbox);
+    let deps = build_executor_deps(&pool, build_service(&pool)?).with_mail_service(Arc::new(mail));
+    run_domain_job(&deps, "AlertIncidentRule:DeclareIncidentsWhenWaitIsUp").await?;
+
+    let incidents: Vec<DeclaredIncident> = sqlx::query_as(
+        r#"SELECT i."_id", i."title", i."rootCause", t."rootCause",
+                  ARRAY(SELECT o."userId" FROM "IncidentOwnerUser" o
+                        WHERE o."incidentId" = i."_id" AND o."deletedAt" IS NULL)
+           FROM "Incident" i JOIN "IncidentStateTimeline" t ON t."incidentId" = i."_id"
+           ORDER BY i."incidentNumber""#,
+    )
+    .fetch_all(&pool)
+    .await?;
+    let [(at_once, ..), (later, ..)] = incidents[..] else {
+        return Err(format!("not two incidents: {incidents:?}").into());
+    };
+    assert_eq!(
+        incidents,
+        [
+            (at_once, "Disk is full".to_string(), None, None, vec![alice]),
+            (later, "Queue is long".to_string(), None, None, vec![alice]),
+        ]
+    );
+
+    let link = |id: Uuid, number: i32| {
+        format!("**[Incident #{number}](http://localhost/dashboard/{project}/incidents/{id})**")
+    };
+    let mut told = Vec::new();
+    for alert in alerts {
+        let entries: Vec<String> = sqlx::query_scalar(
+            r#"SELECT "feedInfoInMarkdown" FROM "AlertFeed"
+               WHERE "alertId" = $1 AND "alertFeedEventType" = 'IncidentRuleExecuted'"#,
+        )
+        .bind(alert)
+        .fetch_all(&pool)
+        .await?;
+        told.push(entries);
+    }
+    assert_eq!(
+        told,
+        [
+            [format!(
+                "🚨 **Alert Incident Rule executed:** **At \\*once\\***\n\nDeclared {} from this alert.",
+                link(at_once, 1)
+            )],
+            [format!(
+                "🔗 **Alert Incident Rule executed:** **At \\*once\\***\n\nLinked this alert to open {} instead of declaring a new incident.",
+                link(at_once, 1)
+            )],
+            [format!(
+                "🚨 **Alert Incident Rule executed:** **Later**\n\nDeclared {} from this alert: it had stayed unresolved for 1 minute.",
+                link(later, 2)
+            )],
+        ]
+    );
+
+    // Nobody in the project is a Project Owner, who would be told of an incident without owners.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO "GlobalConfig" ("_id", "version", "emailServerType", "smtpHost", "smtpPort", "smtpFromEmail", "smtpFromName")
+             VALUES ('{server}', 1, 'Custom SMTP', 'smtp.example.com', 587, 'alerts@example.com', 'OneUptime')
+             ON CONFLICT ("_id") DO UPDATE SET "emailServerType" = EXCLUDED."emailServerType",
+               "smtpHost" = EXCLUDED."smtpHost", "smtpPort" = EXCLUDED."smtpPort",
+               "smtpFromEmail" = EXCLUDED."smtpFromEmail", "smtpFromName" = EXCLUDED."smtpFromName";
+           UPDATE "User" SET "isEmailVerified" = TRUE;
+           INSERT INTO "UserEmail" ("_id", "version", "projectId", "userId", "email", "isVerified", "verificationCode")
+             VALUES (gen_random_uuid(), 1, '{project}', '{alice}', 'alice@wave4.test', TRUE, '000000');
+           INSERT INTO "UserNotificationEmailRollupSetting" ("_id", "version", "projectId", "userId", "isEnabled")
+             VALUES (gen_random_uuid(), 1, '{project}', '{alice}', FALSE);
+           INSERT INTO "UserNotificationSetting" ("_id", "version", "projectId", "userId", "eventType", "alertByEmail")
+             VALUES (gen_random_uuid(), 1, '{project}', '{alice}', '{EVENT_INCIDENT_CREATED_OWNER}', TRUE);
+           UPDATE "Incident" SET "createdAt" = "createdAt" - INTERVAL '10 minutes'"#,
+        server = Uuid::nil(),
+    )))
+    .execute(&pool)
+    .await?;
+    run_domain_job(&deps, "IncidentOwner:SendCreatedResourceEmail").await?;
+    let emails = std::mem::take(&mut *mailbox.0.lock());
+    let mut said: Vec<(&str, bool, bool)> = emails
+        .iter()
+        .map(|email| {
+            let is_of = |title: &str| email.subject.contains(title);
+            (
+                email.to.as_str(),
+                is_of("Disk is full"),
+                is_of("Queue is long"),
+            )
+        })
+        .collect();
+    said.sort_unstable();
+    assert_eq!(
+        said,
+        [
+            ("alice@wave4.test", false, true),
+            ("alice@wave4.test", true, false),
+        ],
+        "{emails:?}"
+    );
+    Ok(())
+}
+
 // ============================================================================
 // #14419: SLA recalculation, breach detection, and note reminders via PgService
 // ============================================================================
@@ -1858,6 +2022,7 @@ fn a_state_change_does_not_put_off_a_reminder_pg() -> TestResult {
 async fn a_state_change_does_not_put_off_a_reminder() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
     let p = seed_project(&pool).await?;
+    let told = ToldWorkflows::install(&pool);
     let service = &build_service(&pool)?;
     let root = &InteractionProps::root();
     let create = |name: &'static str, data: Value| {
@@ -1937,6 +2102,326 @@ async fn a_state_change_does_not_put_off_a_reminder() -> TestResult {
         let reopened = reopened.ok_or("a record that is open again is reminded of again")?;
         let after = reopened - Utc::now() - Duration::minutes(60);
         assert_eq!(after.num_minutes(), 0, "{record}");
+
+        // Workflows that watch the record hear of the reminder its rule set. When its state
+        // stops or restarts it, they have started for the change of the state.
+        let mut columns = told.columns_updated(record);
+        columns.retain(|column| column == "nextReminderNotificationAt");
+        assert_eq!(columns.len(), 1, "{record}");
+    }
+    Ok(())
+}
+
+/// A new, changed or deleted reminder rule reaches every open record, however many are open:
+/// the older ones are those somebody should be reminded of.
+#[test]
+fn a_reminder_rule_reaches_every_open_record_pg() -> TestResult {
+    on_a_deep_stack(a_reminder_rule_reaches_every_open_record)
+}
+
+async fn a_reminder_rule_reaches_every_open_record() -> TestResult {
+    const OPEN: i64 = 1_005;
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let p = seed_project(&pool).await?;
+    let service = build_service(&pool)?;
+    let root = InteractionProps::root();
+    for (record, state, severity, insert) in [
+        (
+            "Incident",
+            p.inc_created,
+            Some(p.sev_high),
+            r#"INSERT INTO "Incident" ("version", "projectId", "title", "slug",
+                   "currentIncidentStateId", "incidentSeverityId", "createdAt")
+               SELECT 1, $1, 'Number ' || n, 'number-' || n, $2, $3, NOW() - MAKE_INTERVAL(mins => n)
+               FROM generate_series(1, $4::int) n"#,
+        ),
+        (
+            "Alert",
+            p.alert_created,
+            Some(p.alert_sev_high),
+            r#"INSERT INTO "Alert" ("version", "projectId", "title",
+                   "currentAlertStateId", "alertSeverityId", "createdAt")
+               SELECT 1, $1, 'Number ' || n, $2, $3, NOW() - MAKE_INTERVAL(mins => n)
+               FROM generate_series(1, $4::int) n"#,
+        ),
+        (
+            "ScheduledMaintenance",
+            p.maint_ongoing,
+            None,
+            r#"INSERT INTO "ScheduledMaintenance" ("version", "projectId", "title", "slug",
+                   "currentScheduledMaintenanceStateId", "createdByUserId", "startsAt", "endsAt")
+               SELECT 1, $1, 'Number ' || n, 'number-' || n, $2, $3,
+                      NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 day'
+               FROM generate_series(1, $4::int) n"#,
+        ),
+    ] {
+        sqlx::query(insert)
+            .bind(p.project_id)
+            .bind(state)
+            .bind(severity)
+            .bind(OPEN)
+            .execute(&pool)
+            .await?;
+        let next = r#""nextReminderNotificationAt""#;
+        let how_many = async |condition: &str| -> TestResult<i64> {
+            Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                r#"SELECT COUNT(*) FROM "{record}" WHERE {next} {condition}"#
+            )))
+            .fetch_one(&pool)
+            .await?)
+        };
+
+        let rules = table(&format!("{record}ReminderRule"))?;
+        let rule = service
+            .create(
+                rules,
+                obj(json!({
+                    "projectId": p.project_id,
+                    "name": "Hourly",
+                    "reminderIntervalInMinutes": 60,
+                    "isEnabled": true,
+                })),
+                &root,
+                Vec::new(),
+            )
+            .await?;
+        let rule = id_of(&rule.record)?;
+        let hourly = how_many("< NOW() + INTERVAL '1 hour'").await?;
+        assert_eq!(hourly, OPEN, "{record}");
+
+        let twice_a_day = obj(json!({ "reminderIntervalInMinutes": 720 }));
+        service
+            .update_by(rules, UpdateBy::by_id(rule, twice_a_day, root.clone()))
+            .await?;
+        let twice_a_day = how_many("> NOW() + INTERVAL '10 hours'").await?;
+        assert_eq!(twice_a_day, OPEN, "{record}");
+
+        service
+            .delete_by(rules, DeleteBy::by_id(rule, root.clone()))
+            .await?;
+        let never = how_many("IS NULL").await?;
+        assert_eq!(never, OPEN, "{record}");
+    }
+    Ok(())
+}
+
+/// The audit entry of an incident or alert that a workflow moved says what the workflow ran as,
+/// and who gave it that, as the entry of the new line in its timeline does.
+#[test]
+fn a_record_a_workflow_moves_is_audited_with_what_it_ran_as_pg() -> TestResult {
+    on_a_deep_stack(a_record_a_workflow_moves_is_audited_with_what_it_ran_as)
+}
+
+async fn a_record_a_workflow_moves_is_audited_with_what_it_ran_as() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let p = seed_project(&pool).await?;
+    let audit = Arc::new(RecordingAuditEmitter::default());
+    let service = PgService::new(
+        Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
+        PgServiceConfig {
+            hooks: all_hooks(&pool)?,
+            audit_emitter: Some(audit.clone()),
+            encryption_secret: "wave4-test-secret".to_string(),
+            ..PgServiceConfig::default()
+        },
+    );
+    let ran_as = WorkflowRunAsAudit {
+        run_as: "CustomRole".to_string(),
+        custom_role_name: Some("Project Admin".to_string()),
+        given_by_user_id: Some(p.user_a.to_string()),
+        given_by_api_key_id: None,
+        given_by_name: Some("Alice".to_string()),
+    };
+    let workflow = InteractionProps {
+        workflow_id: Some(Uuid::new_v4().to_string()),
+        workflow_name: Some("Close what is old".to_string()),
+        workflow_run_as_audit: Some(ran_as.clone()),
+        ..InteractionProps::root()
+    };
+    let create = async |name: &str, data: Value, props: &InteractionProps| -> TestResult<Uuid> {
+        let mut data = obj(data);
+        data.insert("projectId".to_string(), json!(p.project_id));
+        let created = service
+            .create(table(name)?, data, props, Vec::new())
+            .await?;
+        id_of(&created.record)
+    };
+    for (record, severity, record_key, state_key, state) in [
+        (
+            "Incident",
+            json!({ "incidentSeverityId": p.sev_high }),
+            "incidentId",
+            "incidentStateId",
+            p.inc_ack,
+        ),
+        (
+            "Alert",
+            json!({ "alertSeverityId": p.alert_sev_high }),
+            "alertId",
+            "alertStateId",
+            p.alert_ack,
+        ),
+    ] {
+        let mut data = obj(severity);
+        data.insert("title".to_string(), json!("Disk is full"));
+        let id = create(record, Value::Object(data), &InteractionProps::root()).await?;
+        let earlier = audit.updates().len();
+        let moved = json!({ record_key: id, state_key: state });
+        create(&format!("{record}StateTimeline"), moved, &workflow).await?;
+        let state_column = format!("current{record}StateId");
+        let entries: Vec<_> = audit
+            .updates()
+            .into_iter()
+            .skip(earlier)
+            .filter(|update| {
+                update.event.table_name == record && update.after.contains_key(&state_column)
+            })
+            .map(|update| {
+                (
+                    update.event.workflow_name,
+                    update.event.workflow_run_as_audit,
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            [(Some("Close what is old".to_string()), Some(ran_as.clone()))],
+            "{record}"
+        );
+    }
+    Ok(())
+}
+
+/// Whoever moves a record on without a word why is named as the cause: in its state timeline,
+/// and in its feed. A cause that was given stays, and a change nobody made names nobody.
+#[test]
+fn a_state_change_by_hand_says_who_made_it_pg() -> TestResult {
+    on_a_deep_stack(a_state_change_by_hand_says_who_made_it)
+}
+
+async fn a_state_change_by_hand_says_who_made_it() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let p = seed_project(&pool).await?;
+    let service = &build_service(&pool)?;
+    let project = p.project_id;
+    let (alice, root) = (owner_props(p.user_a, project), InteractionProps::root());
+    let mut by_key = root.clone();
+    by_key.api_key_id = Some(Uuid::new_v4().to_string());
+    by_key.api_key_name = Some("Deploys".to_string());
+    let create = async |name: &str, data: Value, props: &InteractionProps| -> TestResult<PgRow> {
+        let mut data = obj(data);
+        data.insert("projectId".to_string(), json!(project));
+        let created = service
+            .create(table(name)?, data, props, Vec::new())
+            .await?;
+        Ok(created.record)
+    };
+    let person =
+        |name: &str, id: Uuid| format!("[{name}](http://localhost/dashboard/{project}/users/{id})");
+    let of_incidents = (
+        "incidentStateId",
+        [p.inc_ack, p.inc_investigating, p.inc_resolved, p.inc_closed],
+    );
+    // A record only moves on in the order of its states, so alerts get one after Closed.
+    let alert_reviewed = Uuid::new_v4();
+    sqlx::query(
+        r#"INSERT INTO "AlertState" ("_id", "version", "projectId", "name", "color", "order",
+               "isCreatedState", "isAcknowledgedState", "isResolvedState")
+           VALUES ($1, 1, $2, 'Reviewed', '#10b981', 5, FALSE, FALSE, FALSE)"#,
+    )
+    .bind(alert_reviewed)
+    .bind(project)
+    .execute(&pool)
+    .await?;
+    let of_alerts = (
+        "alertStateId",
+        [
+            p.alert_ack,
+            p.alert_resolved,
+            p.alert_closed,
+            alert_reviewed,
+        ],
+    );
+    for (record, severity, record_key, (state_key, states), said) in [
+        (
+            "Incident",
+            json!({ "incidentSeverityId": p.sev_high }),
+            "incidentId",
+            of_incidents,
+            "Incident state created by",
+        ),
+        (
+            "Alert",
+            json!({ "alertSeverityId": p.alert_sev_high }),
+            "alertId",
+            of_alerts,
+            "Alert state created by",
+        ),
+        (
+            "IncidentEpisode",
+            json!({}),
+            "incidentEpisodeId",
+            of_incidents,
+            "Episode state created by",
+        ),
+        (
+            "AlertEpisode",
+            json!({}),
+            "alertEpisodeId",
+            of_alerts,
+            "Episode state created by",
+        ),
+    ] {
+        let mut data = obj(severity);
+        data.insert("title".to_string(), json!("Checkout is down"));
+        let id = id_of(&create(record, Value::Object(data), &root).await?)?;
+        let given = "Failed over to the **second** site.";
+        let mut causes = Vec::new();
+        for (state, by, extra) in [
+            (states[0], &alice, json!({})),
+            // As a chat button or the link of a page writes it.
+            (states[1], &root, json!({ "createdByUserId": p.user_b })),
+            (states[2], &alice, json!({ "rootCause": given })),
+            (states[3], &by_key, json!({})),
+        ] {
+            let mut data = obj(extra);
+            data.insert(record_key.to_string(), json!(id));
+            data.insert(state_key.to_string(), json!(state));
+            let timeline = format!("{record}StateTimeline");
+            let row = id_of(&create(&timeline, Value::Object(data), by).await?)?;
+            let cause: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                r#"SELECT "rootCause" FROM "{timeline}" WHERE "_id" = $1"#
+            )))
+            .bind(row)
+            .fetch_one(&pool)
+            .await?;
+            causes.push(cause);
+        }
+        let by_alice = format!("{said} {}", person("Alice", p.user_a));
+        let by_bob = format!("{said} {}", person("Bob", p.user_b));
+        assert_eq!(
+            causes,
+            [
+                Some(by_alice.clone()),
+                Some(by_bob.clone()),
+                Some(given.to_string()),
+                None
+            ],
+            "{record}"
+        );
+        let in_feed: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"SELECT "moreInformationInMarkdown" FROM "{record}Feed"
+               WHERE "{record_key}" = $1 AND "moreInformationInMarkdown" LIKE '**Cause:**%'
+               ORDER BY "createdAt", "_id""#
+        )))
+        .bind(id)
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            in_feed,
+            [by_alice, by_bob, given.to_string()].map(|cause| format!("**Cause:**\n{cause}")),
+            "{record}"
+        );
     }
     Ok(())
 }
@@ -2161,6 +2646,80 @@ async fn node_parity_grouping_waiting_buffer_suppress_and_member_hooks() -> Test
     Ok(())
 }
 
+/// A template's events keep their time of day in its time zone: one that is none is refused, and
+/// a template that names none takes the zone its creator saw the times in.
+#[test]
+fn a_maintenance_template_is_in_a_time_zone_there_is_pg() -> TestResult {
+    on_a_deep_stack(a_maintenance_template_is_in_a_time_zone_there_is)
+}
+
+async fn a_maintenance_template_is_in_a_time_zone_there_is() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let p = seed_project(&pool).await?;
+    sqlx::query(r#"UPDATE "User" SET "timezone" = 'Asia/Calcutta' WHERE "_id" = $1"#)
+        .bind(p.user_a)
+        .execute(&pool)
+        .await?;
+    let service = build_service(&pool)?;
+    let templates = table("ScheduledMaintenanceTemplate")?;
+    let template = |timezone: Value| {
+        obj(json!({
+            "projectId": p.project_id,
+            "templateName": format!("Patching in {timezone}"),
+            "title": "Database Patch Window",
+            "timezone": timezone,
+        }))
+    };
+    let refused = "The timezone must be an IANA time zone name, such as \"Europe/Berlin\", \"America/New_York\" or \"UTC\". Events from the template keep the same time of day there all year.";
+    let owner = owner_props(p.user_a, p.project_id);
+    for (props, written, stored) in [
+        (&owner, json!(" europe/berlin "), "Europe/Berlin"),
+        (&owner, json!(""), "Asia/Kolkata"),
+        (&InteractionProps::root(), Value::Null, "UTC"),
+    ] {
+        let created = service
+            .create(templates, template(written.clone()), props, Vec::new())
+            .await?;
+        assert_eq!(created.record["timezone"], stored, "{written}");
+    }
+    let created = service
+        .create(templates, template(json!("Mars/Base")), &owner, Vec::new())
+        .await;
+    assert!(matches!(&created, Err(DbError::BadData(why)) if why == refused));
+
+    let in_paris = template(json!("Europe/Paris"));
+    let in_paris = service
+        .create(templates, in_paris, &owner, Vec::new())
+        .await?;
+    let id = id_of(&in_paris.record)?;
+    let zone = || async {
+        sqlx::query_scalar::<_, String>(
+            r#"SELECT "timezone" FROM "ScheduledMaintenanceTemplate" WHERE "_id" = $1"#,
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+    };
+    let moved = service
+        .update_one_by_id(templates, id, obj(json!({ "timezone": 5 })), None, &owner)
+        .await;
+    assert!(matches!(&moved, Err(DbError::BadData(why)) if why == refused));
+    assert_eq!(zone().await?, "Europe/Paris");
+    for (written, stored) in [
+        (json!("america/new_york"), "America/New_York"),
+        (Value::Null, "UTC"),
+    ] {
+        let change = obj(json!({ "timezone": written }));
+        service
+            .update_one_by_id(templates, id, change, None, &owner)
+            .await?;
+        assert_eq!(zone().await?, stored);
+    }
+    Ok(())
+}
+
 // ============================================================================
 // #14420: Recurring ScheduledMaintenanceTemplate, reminders, auto-start/end
 // ============================================================================
@@ -2207,13 +2766,13 @@ async fn recurring_scheduled_maintenance_reminders_and_monitor_pause() -> TestRe
             "firstEventScheduledAt": first_sched.to_rfc3339(),
             "firstEventStartsAt": first_start.to_rfc3339(),
             "firstEventEndsAt": first_end.to_rfc3339(),
-            "recurringInterval": { "_type": "Recurring", "value": { "intervalType": "Weeks", "intervalCount": 1 } },
+            "recurringInterval": { "_type": "Recurring", "value": { "intervalType": "Week", "intervalCount": 1 } },
             "timezone": "America/New_York",
             "changeMonitorStatusToId": p.mon_status_maint,
             "monitors": [{ "_id": mon_id }],
             "statusPages": [{ "_id": sp_id }],
             "labels": [{ "_id": lbl_id }],
-            "sendSubscriberNotificationsOnBeforeTheEvent": [{ "intervalType": "Hour", "intervalCount": 1 }],
+            "sendSubscriberNotificationsOnBeforeTheEvent": [{ "_type": "Recurring", "value": { "intervalType": "Hour", "intervalCount": 1 } }],
         })),
         InteractionProps::root(),
     );
@@ -2250,10 +2809,13 @@ async fn recurring_scheduled_maintenance_reminders_and_monitor_pause() -> TestRe
     let created = run_domain_job(&deps, "ScheduledMaintenance:ScheduleRecurringEvents").await?;
     assert_eq!(created, 1);
     // The workflows that wait for the template hear when its next event is, once.
-    let told = told.updated("ScheduledMaintenanceTemplate");
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told[0].0, tpl_id.to_string());
-    assert!(told[0].1["scheduleNextEventAt"].is_string(), "{told:?}");
+    let from_template = told.updated("ScheduledMaintenanceTemplate");
+    assert_eq!(from_template.len(), 1, "{from_template:?}");
+    assert_eq!(from_template[0].0, tpl_id.to_string());
+    assert!(
+        from_template[0].1["scheduleNextEventAt"].is_string(),
+        "{from_template:?}"
+    );
 
     // Template scheduleNextEventAt must advance ~7 days forward.
     let advanced_next: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
@@ -2325,6 +2887,8 @@ async fn recurring_scheduled_maintenance_reminders_and_monitor_pause() -> TestRe
         .await?;
     assert_eq!(ev_state_on, Some(p.maint_ongoing));
     assert!(before_rem_after.is_none());
+    let changed = told.columns_updated("ScheduledMaintenance");
+    assert!(changed.contains(&"nextSubscriberNotificationBeforeTheEventAt".to_string()));
 
     let (mon_paused, mon_status_on): (bool, Option<Uuid>) = sqlx::query_as(
         r#"SELECT COALESCE("disableActiveMonitoringBecauseOfScheduledMaintenanceEvent", FALSE),
@@ -2361,6 +2925,48 @@ async fn recurring_scheduled_maintenance_reminders_and_monitor_pause() -> TestRe
     assert!(!mon_paused_end);
     assert_eq!(mon_status_end, Some(p.mon_status_op));
 
+    Ok(())
+}
+
+#[test]
+fn a_template_whose_first_event_ends_before_it_starts_still_makes_its_events_pg() -> TestResult {
+    on_a_deep_stack(a_template_whose_first_event_ends_before_it_starts_still_makes_its_events)
+}
+
+/// Nobody can save such a template any more (#17755). One from before goes on: its events are
+/// made, and are over as they start.
+async fn a_template_whose_first_event_ends_before_it_starts_still_makes_its_events() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let pool = &pool;
+    ensure_ou_jobs_table(pool).await?;
+    let p = seed_project(pool).await?;
+    sqlx::query(
+        r#"INSERT INTO "ScheduledMaintenanceTemplate"
+               ("version", "projectId", "templateName", "title", "slug", "isRecurringEvent",
+                "recurringInterval", "firstEventScheduledAt", "firstEventStartsAt",
+                "firstEventEndsAt", "scheduleNextEventAt")
+           VALUES (1, $1, 'Patch', 'Patch', 'patch', TRUE,
+                   '{"_type":"Recurring","value":{"intervalType":"Week","intervalCount":1}}',
+                   NOW() - INTERVAL '1 minute', NOW() + INTERVAL '3 hours',
+                   NOW() + INTERVAL '2 hours', NOW() - INTERVAL '1 minute')"#,
+    )
+    .bind(p.project_id)
+    .execute(pool)
+    .await?;
+
+    let deps = build_executor_deps(pool, build_service(pool)?);
+    let made = run_domain_job(&deps, "ScheduledMaintenance:ScheduleRecurringEvents").await?;
+    assert_eq!(made, 1);
+    let is_over_as_it_starts: bool = sqlx::query_scalar(
+        r#"SELECT "startsAt" > NOW() AND "endsAt" = "startsAt"
+           FROM "ScheduledMaintenance" WHERE "projectId" = $1"#,
+    )
+    .bind(p.project_id)
+    .fetch_one(pool)
+    .await?;
+    assert!(is_over_as_it_starts);
     Ok(())
 }
 

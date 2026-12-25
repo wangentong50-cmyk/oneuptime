@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use aws_lc_rs::encoding::AsDer as _;
 use aws_lc_rs::rsa::{KeySize, PrivateDecryptingKey};
 use axum::body::Bytes;
@@ -18,33 +17,27 @@ use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_P
 use base64::Engine as _;
 use chrono::{Duration as ChronoDuration, Utc};
 use ou_db_pg::{
-    find_table, DeleteBy, InteractionProps, PgHookRegistry, PgService, PgServiceConfig,
+    find_table, DbError, DeleteBy, InteractionProps, PgHookRegistry, PgService, PgServiceConfig,
     SqlxPgExecutor, UpdateBy, UserPermission, UserTenantAccessPermission,
 };
 use ou_http_kit::{AllowlistEntry, SsrfPolicy};
 use ou_model_hooks::DashboardUrl;
+use ou_notifications::another_try::AnotherTry;
 use ou_notifications::custom_channel::{
     build_custom_channel_notification_payload, build_custom_channel_page_payload,
-    build_custom_channel_test_payload, build_personal_webhook_payload, next_custom_channel_health,
-    record_custom_channel_health, render_mqtt_topic_template, sanitize_mqtt_topic_segment,
-    send_custom_channel, webhook_ssrf_policy_from_process_env, CustomChannelActionLinks,
-    CustomChannelConfig, CustomChannelFailure, CustomChannelNotificationInput,
-    CustomChannelPageInput, CustomChannelPerson, CustomChannelRecord, CustomChannelReference,
-    CustomChannelTestInput, PersonalWebhookRecord, MAX_CUSTOM_CHANNEL_TEXT_LENGTH,
+    build_custom_channel_test_payload, next_custom_channel_health, record_custom_channel_health,
+    render_mqtt_topic_template, sanitize_mqtt_topic_segment, send_custom_channel,
+    webhook_ssrf_policy_from_process_env, CustomChannelActionLinks, CustomChannelConfig,
+    CustomChannelFailure, CustomChannelNotificationInput, CustomChannelPageInput,
+    CustomChannelPerson, CustomChannelRecord, CustomChannelReference, CustomChannelTestInput,
+    MAX_CUSTOM_CHANNEL_TEXT_LENGTH,
 };
-use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
-use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
-use ou_notifications::email_settings::{
-    EmailServer, SendGridConfig, ServerEmailEnvironmentReading,
-};
-use ou_notifications::email_store::PgEmailStore;
-use ou_notifications::email_templates::EmailRenderSettings;
 use ou_notifications::messaging_push::{ExpoPushClient, PushDeliveryLevel, PushEndpointOutcome};
 use ou_notifications::model_hooks::{
     only_links_made_by_sign_in, register_model_hooks, release_twilio_numbers_for_call_sms_config,
     workspace_user_group_no_schedule_message, VideoCallConnectionOAuthRevocationHooks,
     INCOMING_CALL_POLICY_ESCALATION_RULE_TABLE, INCOMING_CALL_POLICY_TABLE,
-    PROJECT_SMTP_CONFIG_TABLE, USER_INCOMING_CALL_NUMBER_TABLE, VIDEO_CALL_CONNECTION_TABLE,
+    USER_INCOMING_CALL_NUMBER_TABLE, VIDEO_CALL_CONNECTION_TABLE,
     WORKSPACE_NOTIFICATION_SUMMARY_TABLE, WORKSPACE_USER_AUTH_TOKEN_TABLE,
     WORKSPACE_USER_GROUP_TABLE, WRITTEN_BY_SIGN_IN_ONLY_MESSAGE,
 };
@@ -56,9 +49,8 @@ use ou_notifications::push_support::{
     PushTransportKind, SinglePushDispatchResult,
 };
 use ou_notifications::sending_health::{
-    merge_project_sending_health, merge_server_sending_health, record_project_sending_outcome,
-    record_server_sending_outcome, ProjectSenderType, ProjectSendingOutcome, ProjectSendingPart,
-    ServerSendingChannel, ServerSendingFailureScope, ServerSendingOutcome,
+    record_server_sending_outcome, ServerSendingChannel, ServerSendingFailureScope,
+    ServerSendingOutcome,
 };
 use ou_notifications::video_calls::{
     create_meeting_for_connection, failed_feed_markdown, has_fresh_access_token,
@@ -107,7 +99,7 @@ async fn custom_channel_payloads_http_and_health_pg() -> TestResult {
 
     let _ = webhook_ssrf_policy_from_process_env();
 
-    // 1. Payloads, fit_texts_to_budget truncation, PersonalWebhookRecord variants, topic rendering.
+    // 1. Payloads, fit_texts_to_budget truncation, topic rendering.
     let now = Utc::now();
     let huge_desc = "x".repeat(MAX_CUSTOM_CHANNEL_TEXT_LENGTH + 500);
     let page = build_custom_channel_page_payload(&CustomChannelPageInput {
@@ -136,12 +128,12 @@ async fn custom_channel_payloads_http_and_health_pg() -> TestResult {
         record_type: "alert".into(),
         record: CustomChannelRecord {
             id: "a-1".into(),
-            number: Some("ALT-9".into()),
+            number: "ALT-9".into(),
             title: "CPU High".into(),
             description: huge_desc,
-            severity: Some("High".into()),
-            state: Some("Triggered".into()),
-            url: None,
+            severity: "High".into(),
+            state: "Triggered".into(),
+            url: String::new(),
         },
         on_call_policy: None,
         escalation_rule: Some(CustomChannelReference {
@@ -156,9 +148,9 @@ async fn custom_channel_payloads_http_and_health_pg() -> TestResult {
             resolve: "https://ou.test/res".into(),
         },
     });
-    assert!(page["record"]["description"]
-        .as_str()
-        .is_some_and(|s| s.ends_with("...") && s.chars().count() < MAX_CUSTOM_CHANNEL_TEXT_LENGTH));
+    assert!(page["record"]["description"].as_str().is_some_and(
+        |s| s.ends_with("full text)") && s.chars().count() < MAX_CUSTOM_CHANNEL_TEXT_LENGTH
+    ));
 
     for (name, email, expect_who) in [
         ("Alice", "a@t.io", "Alice"),
@@ -207,50 +199,6 @@ async fn custom_channel_payloads_http_and_health_pg() -> TestResult {
     assert!(notif_p["message"]
         .as_str()
         .is_some_and(|s| s.ends_with("...")));
-
-    for rec in [
-        Some(PersonalWebhookRecord::Alert {
-            id: "a1".into(),
-            title: "T".into(),
-            description: "D".into(),
-            number: Some(1),
-            number_with_prefix: Some("ALT-1".into()),
-            severity: Some("High".into()),
-            state: Some("Open".into()),
-        }),
-        Some(PersonalWebhookRecord::IncidentEpisode {
-            id: "ie1".into(),
-            title: "T".into(),
-            description: "D".into(),
-            number: Some(2),
-            number_with_prefix: Some("EP-2".into()),
-            severity: Some("High".into()),
-            state: Some("Open".into()),
-        }),
-        Some(PersonalWebhookRecord::AlertEpisode {
-            id: "ae1".into(),
-            title: "T".into(),
-            description: "D".into(),
-            number: Some(3),
-            number_with_prefix: Some("AEP-3".into()),
-            severity: Some("High".into()),
-            state: Some("Open".into()),
-        }),
-        None,
-    ] {
-        let p = build_personal_webhook_payload(
-            "evt",
-            now,
-            "proj",
-            "usr",
-            rec.as_ref(),
-            None,
-            None,
-            Some("Subj"),
-            Some("Msg"),
-        );
-        assert_eq!(p["eventType"], "evt");
-    }
 
     assert_eq!(sanitize_mqtt_topic_segment(Some(" \x07 "), "fb"), "fb");
     assert!(render_mqtt_topic_template("", &page).is_ok());
@@ -1582,6 +1530,7 @@ async fn push_support_vapid_transports_and_dead_device_pg() -> TestResult {
             via_relay,
             server_failure: None,
             error_code: code.map(str::to_owned),
+            another_try: AnotherTry::Never,
         };
         let _ = push_provider(&res);
         let _ = push_failure_reason(&res);
@@ -1908,44 +1857,11 @@ async fn push_support_vapid_transports_and_dead_device_pg() -> TestResult {
     Ok(())
 }
 
-#[derive(Debug)]
-struct CapturingTransport(Arc<Mutex<Vec<String>>>);
-
-#[async_trait]
-impl MailTransport for CapturingTransport {
-    fn provider_name(&self) -> &'static str {
-        "capture"
-    }
-
-    async fn send_mail(&self, message: &EmailMessage) -> Result<Option<String>, EmailError> {
-        self.0.lock().push(message.to.clone());
-        Ok(Some("msg-id-1".into()))
-    }
-}
-
-#[derive(Debug)]
-struct CapturingTransports(Arc<Mutex<Vec<String>>>);
-
-#[async_trait]
-impl MailTransports for CapturingTransports {
-    async fn transport(
-        &self,
-        _server: &EmailServer,
-        _timeout: Option<Duration>,
-    ) -> Result<Box<dyn MailTransport>, EmailSendError> {
-        Ok(Box::new(CapturingTransport(Arc::clone(&self.0))))
-    }
-
-    fn server_sendgrid(&self, _config: &SendGridConfig) -> Box<dyn MailTransport> {
-        Box::new(CapturingTransport(Arc::clone(&self.0)))
-    }
-}
-
 #[tokio::test]
 async fn sending_health_and_all_model_hooks_pg() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
 
-    // 1. sending_health: GlobalConfig serverSendingHealth + ProjectSMTPConfig owner alert notice + re-arm!
+    // 1. sending_health: GlobalConfig serverSendingHealth. A project's own: `project_senders_pg`.
     sqlx::query(
         r#"INSERT INTO "GlobalConfig" ("_id", "version") VALUES ($1, 1) ON CONFLICT ("_id") DO NOTHING"#,
     )
@@ -1970,15 +1886,10 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
     record_server_sending_outcome(&pool, &rec_ref).await?;
     rec_ref.succeeded = true;
     record_server_sending_outcome(&pool, &rec_ref).await?;
-    let _ = merge_server_sending_health(
-        None,
-        &ServerSendingOutcome::success(ServerSendingChannel::Call),
-    );
 
     let proj_id = Uuid::new_v4();
     let owner_id = Uuid::new_v4();
     let team_id = Uuid::new_v4();
-    let smtp_id = Uuid::new_v4();
     sqlx::query(
         r#"INSERT INTO "Project" ("_id", "version", "name", "slug") VALUES ($1, 1, 'HealthP', $2)"#,
     )
@@ -2016,54 +1927,6 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
     .bind(team_id)
     .execute(&pool)
     .await?;
-    sqlx::query(
-        r#"INSERT INTO "ProjectSMTPConfig" ("_id", "version", "projectId", "name", "slug", "fromEmail", "fromName", "hostname", "port", "secure")
-           VALUES ($1, 1, $2, 'Main SMTP', $3, 'no-reply@hp.test', 'HP', 'smtp.hp.test', 587, FALSE)"#,
-    )
-    .bind(smtp_id)
-    .bind(proj_id)
-    .bind(format!("smtp-{}", smtp_id.simple()))
-    .execute(&pool)
-    .await?;
-
-    let base_svc = Arc::new(PgService::new(
-        Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
-        PgServiceConfig::default(),
-    ));
-    let sent_to = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mail = Arc::new(MailService::new(
-        Arc::new(PgEmailStore::new(base_svc)),
-        Arc::new(CapturingTransports(Arc::clone(&sent_to))),
-        ServerEmailEnvironmentReading::default(),
-        EmailRenderSettings::default(),
-        "https://ou.test/admin".into(),
-    ));
-    let fail_proj = ProjectSendingOutcome {
-        project_id: proj_id,
-        sender_type: ProjectSenderType::SmtpConfig,
-        sender_id: smtp_id,
-        part: ProjectSendingPart::Email,
-        succeeded: false,
-        failure_reason: Some("535 Auth failed".into()),
-        error_code: Some("535".into()),
-        at: Utc::now(),
-    };
-    record_project_sending_outcome(&pool, &fail_proj, Some(&mail)).await?;
-    // Second failure does not re-send owner notice.
-    record_project_sending_outcome(&pool, &fail_proj, Some(&mail)).await?;
-    // Recovery rearms failingNoticeSentToOwners = FALSE!
-    let mut ok_proj = fail_proj.clone();
-    ok_proj.succeeded = true;
-    ok_proj.failure_reason = None;
-    record_project_sending_outcome(&pool, &ok_proj, Some(&mail)).await?;
-    let notice_flag: bool = sqlx::query_scalar(
-        r#"SELECT COALESCE("failingNoticeSentToOwners", FALSE) FROM "ProjectSMTPConfig" WHERE "_id" = $1"#,
-    )
-    .bind(smtp_id)
-    .fetch_one(&pool)
-    .await?;
-    assert!(!notice_flag);
-    let _ = merge_project_sending_health(None, &ok_proj);
 
     // 2. model_hooks: register all crate hooks + mock Zoom/Google revocation server!
     let revoke_st = Arc::new(Mutex::new(VideoMockState {
@@ -2194,26 +2057,43 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
             obj(json!({
                 "projectId": proj_id,
                 "name": "Bad Repeat",
-                "repeatPolicyIfNoOneAnswersTimes": 9
+                "repeatPolicyIfNoOneAnswers": true,
+                "repeatPolicyIfNoOneAnswersTimes": 0
             })),
             &InteractionProps::root(),
             Vec::new(),
         )
         .await
         .is_err());
-    assert!(service
-        .create(
-            icp,
-            obj(json!({
-                "projectId": proj_id,
-                "name": "Bad Lang",
-                "greetingLanguage": "en; DROP TABLE"
-            })),
-            &InteractionProps::root(),
-            Vec::new(),
-        )
-        .await
-        .is_err());
+    // A greeting is spoken in a language a voice speaks, which is kept as the voices name it.
+    let greeted_in = |language: Value| {
+        let name = format!("Greeting {language}");
+        obj(json!({ "projectId": proj_id, "name": name, "greetingLanguage": language }))
+    };
+    let root = InteractionProps::root();
+    for language in [json!("en-US"), json!(" tlh "), json!(12_345)] {
+        let refused = service
+            .create(icp, greeted_in(language.clone()), &root, Vec::new())
+            .await;
+        let named = language
+            .as_str()
+            .map_or(language.to_string(), str::to_string);
+        let why = format!("The greeting language \"{named}\" is not one an incoming call can be spoken in. Choose one of en, de, fr, es, it, pt, nl, da, no, sv, ru, ja, ko, zh-CN, zh-TW, hi, ar, or leave it empty for English.");
+        assert!(
+            matches!(&refused, Err(DbError::BadData(answer)) if *answer == why),
+            "{refused:?}"
+        );
+    }
+    for (written, stored) in [
+        (json!(" zh-CN "), json!("zh-CN")),
+        (json!("  "), Value::Null),
+        (Value::Null, Value::Null),
+    ] {
+        let policy = service
+            .create(icp, greeted_in(written), &root, Vec::new())
+            .await?;
+        assert_eq!(policy.record["greetingLanguage"], stored);
+    }
     let created_icp = service
         .create(
             icp,
@@ -2221,7 +2101,7 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
                 "projectId": proj_id,
                 "name": "Hotline",
                 "repeatPolicyIfNoOneAnswersTimes": 2,
-                "greetingLanguage": "en-US"
+                "greetingLanguage": "en"
             })),
             &InteractionProps::root(),
             Vec::new(),
@@ -2263,7 +2143,7 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
     .bind(format!("s-{}", sched_id.simple()))
     .execute(&pool)
     .await?;
-    // Neither user nor schedule -> rejected; both -> rejected; user only -> ok; update adding schedule -> rejected!
+    // Neither user nor schedule -> rejected; both -> rejected; user only -> ok; an update naming both -> rejected.
     assert!(service
         .create(
             icp_er,
@@ -2299,7 +2179,7 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
             icp_er,
             UpdateBy::new(
                 obj(json!({ "_id": er_id })),
-                obj(json!({ "onCallDutyPolicyScheduleId": sched_id })),
+                obj(json!({ "userId": owner_id, "onCallDutyPolicyScheduleId": sched_id })),
                 InteractionProps::root(),
             ),
         )
@@ -2433,7 +2313,7 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
                 "workspaceType": "Slack",
                 "channelNames": ["ops"],
                 "summaryItems": ["TotalIncidents"],
-                "recurringInterval": { "intervalType": "Day", "intervalCount": 1 },
+                "recurringInterval": { "_type": "Recurring", "value": { "intervalType": "Day" } },
                 "sendFirstReportAt": Utc::now().to_rfc3339(),
                 "numberOfDaysOfData": 7,
                 "isEnabled": true
@@ -2471,39 +2351,6 @@ async fn sending_health_and_all_model_hooks_pg() -> TestResult {
             .map(str::len),
         Some(64)
     );
-
-    // ProjectSmtpConfigSesRoleHooks: rejects bad ARN, accepts valid ARN, resets sendingHealth on credential change.
-    let psc = find_table(PROJECT_SMTP_CONFIG_TABLE).ok_or("missing psc")?;
-    assert!(service
-        .update_by(
-            psc,
-            UpdateBy::new(
-                obj(json!({ "_id": smtp_id })),
-                obj(json!({ "amazonSesRoleArn": "not-an-arn" })),
-                InteractionProps::root(),
-            ),
-        )
-        .await
-        .is_err());
-    service
-        .update_by(
-            psc,
-            UpdateBy::new(
-                obj(json!({ "_id": smtp_id })),
-                obj(json!({
-                    "amazonSesRoleArn": "arn:aws:iam::123456789012:role/oneuptime-ses",
-                    "hostname": "smtp2.hp.test"
-                })),
-                InteractionProps::root(),
-            ),
-        )
-        .await?;
-    let cleared_health: Option<Value> =
-        sqlx::query_scalar(r#"SELECT "sendingHealth" FROM "ProjectSMTPConfig" WHERE "_id" = $1"#)
-            .bind(smtp_id)
-            .fetch_one(&pool)
-            .await?;
-    assert!(cleared_health.is_none());
 
     // VideoCallConnectionOAuthRevocationHooks: shared account keeps token on 1st delete, revokes on last!
     let vcc = find_table(VIDEO_CALL_CONNECTION_TABLE).ok_or("missing vcc")?;

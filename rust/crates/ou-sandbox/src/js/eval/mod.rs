@@ -32,25 +32,27 @@ use crate::crypto_host::{
 use crate::error::SandboxError;
 use crate::host::{HostRuntime, MemoryTracker, MAX_LOG_MESSAGE_CHARACTERS};
 use crate::http_bridge::{
-    json_is_truthy, refusal_of, resolve_request_target, validate_and_strip_config,
+    json_is_truthy, query_of_config, refusal_of, resolve_request_target, validate_and_strip_config,
     HttpBridgeAnswer, HttpBridgeRequest, HttpBridgeResponse, HttpCallSize, SanitizedAxiosConfig,
 };
 use crate::js::ast::{
     ArrayItem, ArrayPatternItem, AssignOp, BinOp, BindingPattern, ClassDef, Expr, FnDef,
-    MemberKind, ObjEntry, ObjectPatternItem, PropertyKey, Stmt, TemplatePart, UnaryOp, VarKind,
+    FunctionCode, MemberKind, ObjEntry, ObjectPatternItem, PropertyKey, Stmt, TemplatePart,
+    UnaryOp, VarKind,
 };
 use crate::js::axios;
 use crate::js::builtins;
 use crate::js::date;
 use crate::js::heap::{
-    self, bump_nesting_epoch, ArrayBufferCell, Charged, Footprint, JsArrayData, JsObjectData,
-    MapCell, ObjectProto, SetCell, Shared, SharedCell, Tracked, OBJECT_ENTRY_BYTES,
+    self, bump_nesting_epoch, AccessorPair, ArrayBufferCell, Charged, Footprint, JsArrayData,
+    JsObjectData, MapCell, ObjectProto, SetCell, Shared, SharedCell, Tracked, OBJECT_ENTRY_BYTES,
 };
 use crate::js::json;
-use crate::js::parser::{parse_body, parse_generator_body, parse_param_list_str};
+use crate::js::parser::{parse_engine_function, parse_function};
 use crate::js::regexp::{expand_replacement_into, JsRegExp, RegExpMatch};
+use crate::js::source::Source;
 use crate::js::utf16::{
-    char_string_at, code_point_at, code_unit_at, utf16_ends_with, utf16_index_of,
+    char_string_at, code_point_at, code_unit_at, utf16_cmp, utf16_ends_with, utf16_index_of,
     utf16_last_index_of, utf16_len, utf16_slice, utf16_starts_with, utf16_units_as_strings,
 };
 use crate::js::value::{
@@ -64,13 +66,14 @@ use crate::js::value::{
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use chrono::Utc;
+use ou_config::js_json;
 use parking_lot::Mutex;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize};
@@ -239,13 +242,11 @@ impl Evaluator {
         let prototype_obj = (!def.is_arrow).then(|| SharedCell::new_object(JsObjectData::new()));
         Arc::new(JsFunction {
             name: def.name.clone(),
-            params: Arc::clone(&def.params),
-            body: Arc::clone(&def.body),
+            code: Arc::clone(&def.code),
             closure: self.closure_over(env),
             is_arrow: def.is_arrow,
             is_async: def.is_async,
             is_generator: def.is_generator,
-            source: def.source.clone(),
             bound_this: None,
             bound_args: Vec::new(),
             super_class,
@@ -256,7 +257,10 @@ impl Evaluator {
     }
 
     /// Populates the root lexical environment with allowed host globals and `args`.
-    pub fn create_root_env(&self, args: &Value) -> Result<Arc<Mutex<EnvFrame>>, SandboxError> {
+    pub fn create_root_env(
+        &self,
+        args: &js_json::JsValue,
+    ) -> Result<Arc<Mutex<EnvFrame>>, SandboxError> {
         let env = EnvFrame::root();
         *self.root_env.lock() = Some(Arc::downgrade(&env));
         let js_args = JsValue::from_json(args);
@@ -613,9 +617,9 @@ mod tests {
              return kept.length;",
         )?;
         let evaluator = evaluator();
-        let root = evaluator.create_root_env(&Value::Null)?;
+        let root = evaluator.create_root_env(&js_json::JsValue::Null)?;
         let watched = Arc::downgrade(&root);
-        let returned = evaluator.run_program(&program, root).await?;
+        let returned = evaluator.run_program(&program.body, root).await?;
         assert!(returned.strict_eq(&JsValue::Number(4.0)));
         assert!(
             watched.upgrade().is_some(),

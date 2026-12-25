@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct StepExecCtx<'a> {
     pub(super) monitor_type: &'a str,
+    pub(super) project_id: &'a str,
     pub(super) monitor_id: &'a str,
     pub(super) step: &'a Value,
     pub(super) default_monitor_status_id: Option<&'a str>,
@@ -166,7 +167,8 @@ impl MonitorExecutor {
             port,
             ctx.request_timeout,
             ctx.retries,
-            self.smtp_egress_of(port),
+            self.smtp_egress_of(port)
+                .map_or(AlsoAnswers::Nothing, AlsoAnswers::BlockedMail),
         )
         .await;
         // A probe that cannot connect anywhere says nothing about the port.
@@ -243,7 +245,7 @@ impl MonitorExecutor {
                 self.icmp.fallback_port(),
                 ping_timeout,
                 ctx.retries,
-                None,
+                AlsoAnswers::Refusal,
             )
             .await;
             if !out.is_online && !self.online_check.can_probe_port_monitors().await {
@@ -876,6 +878,7 @@ impl MonitorExecutor {
             trusted_cas: self.trusted_cas.clone(),
             totp_secrets: ctx.totp_secrets,
             private_network_hint: Some(self.private_network_hint.clone()),
+            project_id: Some(ctx.project_id.to_string()),
             ..CustomCodeOptions::default()
         })
         .await;

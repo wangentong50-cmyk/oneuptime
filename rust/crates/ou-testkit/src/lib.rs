@@ -13,14 +13,24 @@
 //! the fixture is, so suites run side by side against one server.
 
 mod captured_log;
+mod dashboard_routes;
+mod failing_listener;
+mod fresh_mysql;
+mod late_server;
 mod login_role;
+mod mail_server;
 mod silent_relay;
 mod tls_database;
 pub mod tool_schemas;
 mod transaction_pooler;
 
 pub use captured_log::CapturedLog;
+pub use dashboard_routes::DashboardRoutes;
+pub use failing_listener::FailingListener;
+pub use fresh_mysql::{FreshMySql, MySqlLogin};
+pub use late_server::LateServer;
 pub use login_role::TestPgRole;
+pub use mail_server::TestMailServer;
 pub use silent_relay::SilentRelay;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection, PgPool};
@@ -350,6 +360,13 @@ where
             .build()?;
         Ok(runtime.block_on(make()))
     })?
+}
+
+/// Many more different ids than a request names.
+pub fn very_many_ids() -> Vec<String> {
+    (0..300_000)
+        .map(|n| format!("00000000-0000-4000-8000-{n:012x}"))
+        .collect()
 }
 
 /// The most memory this process held at any time until now, in kB: for input of a few bytes that

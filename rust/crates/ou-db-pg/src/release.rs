@@ -12,6 +12,7 @@ use crate::schema_migrations::{
     run_schema_migrations_with, BeforeApplying, MigrationOptions, SendFuture, SqlMigration,
 };
 use crate::{PgError, SCHEMA_MIGRATION_ADVISORY_LOCK_ID};
+use chrono::{DateTime, Utc};
 use sqlx::{Connection, PgConnection, PgPool};
 use std::collections::BTreeSet;
 
@@ -143,6 +144,13 @@ pub fn rust_schema_migrations() -> Vec<SqlMigration> {
             non_transactional: false,
         },
         SqlMigration {
+            timestamp: 1_809_357_650_000,
+            name: "AddThreatsWaitingForTheirCase".to_string(),
+            sql: include_str!("../migrations/1809357650000-AddThreatsWaitingForTheirCase.sql")
+                .to_string(),
+            non_transactional: false,
+        },
+        SqlMigration {
             timestamp: 1_809_357_700_000,
             name: "AddIncomingRequestLists".to_string(),
             sql: include_str!("../migrations/1809357700000-AddIncomingRequestLists.sql")
@@ -156,10 +164,29 @@ pub fn rust_schema_migrations() -> Vec<SqlMigration> {
             non_transactional: false,
         },
         SqlMigration {
+            timestamp: 1_809_357_715_000,
+            name: "EndOnCallTimeOfArchivedPolicies".to_string(),
+            sql: include_str!("../migrations/1809357715000-EndOnCallTimeOfArchivedPolicies.sql")
+                .to_string(),
+            non_transactional: false,
+        },
+        SqlMigration {
             timestamp: 1_809_357_720_000,
             name: "AddWorkflowApprovalsTable".to_string(),
             sql: include_str!("../migrations/1809357720000-AddWorkflowApprovalsTable.sql")
                 .to_string(),
+            non_transactional: false,
+        },
+        SqlMigration {
+            timestamp: 1_809_357_730_000,
+            name: "AddCopiedValues".to_string(),
+            sql: include_str!("../migrations/1809357730000-AddCopiedValues.sql").to_string(),
+            non_transactional: false,
+        },
+        SqlMigration {
+            timestamp: 1_809_357_740_000,
+            name: "AddKeptMembers".to_string(),
+            sql: include_str!("../migrations/1809357740000-AddKeptMembers.sql").to_string(),
             non_transactional: false,
         },
         SqlMigration {
@@ -171,16 +198,53 @@ pub fn rust_schema_migrations() -> Vec<SqlMigration> {
             .to_string(),
             non_transactional: false,
         },
+        SqlMigration {
+            timestamp: 1_809_358_100_000,
+            name: "NewRumApplicationsSendProductAnalyticsEvents".to_string(),
+            sql: include_str!(
+                "../migrations/1809358100000-NewRumApplicationsSendProductAnalyticsEvents.sql"
+            )
+            .to_string(),
+            non_transactional: false,
+        },
+        SqlMigration {
+            timestamp: 1_809_358_200_000,
+            name: "KeepPullRequestsOfConversationsPrivate".to_string(),
+            sql: include_str!(
+                "../migrations/1809358200000-KeepPullRequestsOfConversationsPrivate.sql"
+            )
+            .to_string(),
+            non_transactional: false,
+        },
     ]
+}
+
+/// Whether the database keeps which of this server's own migrations it has.
+async fn has_rust_migrations(conn: &mut PgConnection) -> Result<bool, PgError> {
+    Ok(
+        sqlx::query_scalar("SELECT to_regclass('public.ou_schema_migrations') IS NOT NULL")
+            .fetch_one(conn)
+            .await?,
+    )
+}
+
+/// Since when this server, and no longer Node's, has written to the database: when the first of
+/// its own migrations was applied. None where none was.
+pub async fn first_rust_migration_at(pool: &PgPool) -> Result<Option<DateTime<Utc>>, PgError> {
+    let mut conn = pool.acquire().await?;
+    if !has_rust_migrations(&mut conn).await? {
+        return Ok(None);
+    }
+    Ok(
+        sqlx::query_scalar(r#"SELECT min("appliedAt") FROM public.ou_schema_migrations"#)
+            .fetch_one(&mut *conn)
+            .await?,
+    )
 }
 
 /// The names of this release's own migrations the database has.
 pub async fn applied_rust_migrations(conn: &mut PgConnection) -> Result<BTreeSet<String>, PgError> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.ou_schema_migrations') IS NOT NULL")
-            .fetch_one(&mut *conn)
-            .await?;
-    if !exists {
+    if !has_rust_migrations(conn).await? {
         return Ok(BTreeSet::new());
     }
     let names: Vec<String> =

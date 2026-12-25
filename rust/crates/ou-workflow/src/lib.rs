@@ -38,7 +38,9 @@ mod openstack_fix;
 pub mod principal;
 pub mod private_records;
 pub mod production_verify;
+mod record_attachments;
 pub mod record_events;
+mod record_fields;
 mod record_files;
 pub mod redaction;
 pub mod run_as;
@@ -48,6 +50,7 @@ pub mod scheduler;
 mod send_email;
 mod slack_channel;
 mod sleep;
+mod step_log;
 pub mod step_trace;
 pub mod template;
 #[cfg(test)]
@@ -60,9 +63,9 @@ pub mod workflow_store;
 mod zabbix;
 
 pub use api::{
-    build_router, recognize_webhook_handshake, start_run_by_hand, strip_cluster_key_headers,
-    AuthenticatedMember, HuntressDeliveryStore, RunByHandAsk, WebhookHandshakeAnswer,
-    WorkflowState, HUNTRESS_MAX_BODY_BYTES, PUBLIC_WEBHOOK_MAX_BODY_BYTES,
+    build_router, recognize_webhook_handshake, refused_approvals, start_run_by_hand,
+    strip_cluster_key_headers, AuthenticatedMember, HuntressDeliveryStore, RunByHandAsk,
+    WebhookHandshakeAnswer, WorkflowState, HUNTRESS_MAX_BODY_BYTES, PUBLIC_WEBHOOK_MAX_BODY_BYTES,
     SIGNED_WEBHOOK_TRIGGER_IDS,
 };
 pub use approval_cards::{
@@ -80,9 +83,9 @@ pub use components::{
     static_builtin_descriptors, workflow_private_record_refusal, ApprovalDecision, ApprovalRecord,
     ApprovalStatus, ApprovalStore, BaseModelStore, ChildWorkflowInvoker, ComponentCategory,
     ComponentDescriptor, ComponentRegistry, ComponentRunContext, ComponentRunOutcome,
-    CustomFieldMergeUpdate, IntegrationBackend, StoredWorkflowFile,
-    API_COMPONENT_MAX_RESPONSE_BYTES, FOREACH_DEFAULT_MAX_ITEMS, FOREACH_HARD_MAX_ITEMS,
-    PRIVATE_RECORD_TABLES, WORKFLOW_PRIVATE_RECORDS_SENTENCE,
+    CustomFieldMergeUpdate, IntegrationBackend, API_COMPONENT_MAX_RESPONSE_BYTES,
+    FOREACH_DEFAULT_MAX_ITEMS, FOREACH_HARD_MAX_ITEMS, PRIVATE_RECORD_TABLES,
+    WORKFLOW_PRIVATE_RECORDS_SENTENCE,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use components::{InMemoryBaseModelStore, RecordingIntegrationBackend};
@@ -101,7 +104,7 @@ pub use engine::{
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use engine::{InMemoryWorkflowQueue, InMemoryWorkflowStore, NoopOAuth2Refresher};
-pub use irc::{IrcAsyncStream, IrcTlsConnector, RustlsIrcTlsConnector};
+pub use irc::{IrcAsyncStream, IrcTlsConnector, KitIrcTlsConnector};
 pub use live_integration::{
     build_teams_workflow_adaptive_card, fit_text_to_length, LiveIntegrationBackend,
     PgWorkspaceAuthLoader, WorkspaceAuthLoader, WorkspaceAuthRecord, DISCORD_MAX_MESSAGE_CHARS,
@@ -116,6 +119,9 @@ pub use production_verify::{
     ComparedVersions, MonitorObservation, ObservedRequests, ProductionHealthQuery,
     ProductionHealthReader, ProductionHealthSnapshot, ReleaseComparison, ReleaseTraffic,
     ReleaseVerdict, ServiceRequests, SloObservation, WorseMetric,
+};
+pub use record_attachments::{
+    RecordAttachment, RecordAttachmentLeftOut, RecordAttachmentLeftOutReason, RecordAttachments,
 };
 pub use record_events::PgWorkflowTriggerEmitter;
 pub use redaction::{
@@ -133,7 +139,11 @@ pub use run_queue::{
 pub use scheduler::{
     ScheduleTickReport, WorkflowScheduler, WORKFLOW_SCHEDULE_JOB_NAME, WORKFLOW_TIMEOUT_JOB_NAME,
 };
-pub use step_trace::{deserialize_step_trace, serialize_step_trace};
+pub use step_log::StepLog;
+pub use step_trace::{
+    deserialize_step_trace, serialize_step_trace, WorkflowStepTrace, WorkflowStepTraceEntry,
+    WorkflowStepTraceFieldName, WorkflowStepTraceNextStep, WorkflowStepTraceWarning,
+};
 pub use template::{
     extract_referenced_variables, refresh_referenced_oauth_variables,
     serialize_value_for_json_string, EmptyValueOptions, OAuth2TokenRefresher, OAuth2TokenUpdate,
@@ -144,10 +154,10 @@ pub use template::{
 pub use types::{
     ExecuteWorkflowRequest, IncidentSeveritySummary, ResumeState, UnhandledStepFailure,
     WorkflowDefinition, WorkflowEdge, WorkflowError, WorkflowGraph, WorkflowLogRecord,
-    WorkflowNode, WorkflowRunAs, WorkflowRunAsAuthority, WorkflowStatus, WorkflowStepTraceEntry,
-    WorkflowStepTraceWarning, WorkflowVariable, WorkflowVariableType, WorkflowWebhookState,
-    DEFAULT_SCRIPT_TIMEOUT_MS, DEFAULT_WORKFLOW_TIMEOUT_MS, MAX_SLEEP_IN_MS,
-    MAX_WORKFLOW_CALL_DEPTH, WORKFLOW_MAX_RESUME_DATA_BYTES,
+    WorkflowNode, WorkflowRunAs, WorkflowRunAsAuthority, WorkflowStatus, WorkflowVariable,
+    WorkflowVariableType, WorkflowWebhookState, DEFAULT_SCRIPT_TIMEOUT_MS,
+    DEFAULT_WORKFLOW_TIMEOUT_MS, MAX_SLEEP_IN_MS, MAX_WORKFLOW_CALL_DEPTH,
+    WORKFLOW_MAX_RESUME_DATA_BYTES,
 };
 pub use worker_executor::WorkflowJobExecutor;
 pub use workflow_store::PgWorkflowStore;

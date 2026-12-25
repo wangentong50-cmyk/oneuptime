@@ -5,9 +5,14 @@ mod common;
 
 mod asterisk;
 mod gateway;
+mod in_call;
 mod inbound;
+mod lossy_udp;
 mod node_vectors;
+mod oneuptime_away;
 mod registrar;
+mod ring_time;
 mod security_and_hardening;
 mod srtp;
+mod stopping;
 mod trusted_ca;

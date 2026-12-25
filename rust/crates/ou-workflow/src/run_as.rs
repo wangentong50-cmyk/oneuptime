@@ -9,6 +9,7 @@
 //! becomes its giver.
 
 use chrono::{DateTime, SubsecRound, Utc};
+use ou_config::each_once;
 use ou_db_pg::grant_ceiling;
 use ou_db_pg::{
     find_table, DbError, InteractionProps, PermissionScope, PgService, UserGlobalAccessPermission,
@@ -18,7 +19,8 @@ use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::principal::{RunAsGrant, RunAsKind};
+use crate::js::js_trim;
+use crate::principal::{RunAsAudit, RunAsGrant, RunAsKind};
 use crate::types::WorkflowError;
 
 /// `WORKFLOW_RUN_AS_GIVER_ONLY_MESSAGE`.
@@ -56,26 +58,20 @@ pub fn find_global_variable_references(graph: Option<&Value>) -> Vec<String> {
         return Vec::new();
     };
     let needle = "global.variables";
-    let mut names = Vec::new();
-    for (idx, _) in text.match_indices(needle) {
+    each_once(text.match_indices(needle).map(|(idx, _)| {
         let rest = &text[idx + needle.len()..];
-        let name = if let Some(after_dot) = rest.strip_prefix('.') {
+        if let Some(after_dot) = rest.strip_prefix('.') {
             let end = after_dot
                 .find(|c: char| {
                     c.is_whitespace()
                         || matches!(c, '.' | '{' | '}' | '"' | '\'' | '\\' | '[' | ']')
                 })
                 .unwrap_or(after_dot.len());
-            &after_dot[..end]
+            after_dot[..end].to_string()
         } else {
-            ""
-        };
-        let owned = name.to_string();
-        if !names.contains(&owned) {
-            names.push(owned);
+            String::new()
         }
-    }
-    names
+    }))
 }
 
 /// Refuses a graph of a raised workflow that references the project's global variables
@@ -119,6 +115,8 @@ pub enum RunAsAction {
     Change,
     /// Runs it by hand.
     Run,
+    /// Decides what a run of it asks for approval.
+    Decide,
     /// Changes one of its variables.
     ChangeVariable,
 }
@@ -200,6 +198,20 @@ pub fn describe(run_as: RunAsKind, role_name: Option<&str>) -> String {
     }
 }
 
+/// The line the log of a run says as what it acts, when that is more than the default, and whose
+/// permissions those are (`getWorkflowRunAsRunLogLine`).
+pub(crate) fn run_line(run_as: RunAsKind, audit: &RunAsAudit) -> String {
+    let runs_as = describe(run_as, audit.custom_role_name.as_deref());
+    let name = js_trim(audit.given_by_name.as_deref().unwrap_or_default());
+    let giver = match (audit.given_by_api_key_id.is_some(), name) {
+        (true, "") => "an API key".to_string(),
+        (true, name) => format!("the API key \"{name}\""),
+        (false, "") => "a person".to_string(),
+        (false, name) => name.to_string(),
+    };
+    format!("Running as {runs_as}, with the permissions {giver} gave this workflow.")
+}
+
 /// Who holds what a workflow runs as (`describeWorkflowRunAsHolders`).
 fn describe_holders(run_as: RunAsKind, role_name: Option<&str>) -> String {
     match (run_as, role_name.filter(|name| !name.is_empty())) {
@@ -225,6 +237,9 @@ pub fn act_refusal(action: RunAsAction, run_as: RunAsKind, role_name: Option<&st
         RunAsAction::Run => {
             format!("This workflow runs as {runs_as}, so only {holders} can run it by hand.")
         }
+        RunAsAction::Decide => format!(
+            "This workflow runs as {runs_as}, so only {holders} can approve or reject its requests."
+        ),
         RunAsAction::ChangeVariable => format!(
             "This variable belongs to a workflow that runs as {runs_as}, so only {holders} can change it."
         ),
@@ -978,6 +993,51 @@ mod tests {
             assert!(!p.is_block_permission);
             assert_eq!(p.scope, Some(PermissionScope::Labels));
             assert_eq!(p.label_ids, vec!["lbl-1".to_string(), "lbl-2".to_string()]);
+        }
+    }
+
+    #[test]
+    fn many_variables_are_named_in_a_time_in_line_with_their_number() {
+        const MANY: usize = 300_000;
+        let names = (0..MANY).map(|n| format!("{{{{global.variables.v{n}}}}}"));
+        let graph = json!({ "nodes": [names.collect::<String>()] });
+        let found = find_global_variable_references(Some(&graph));
+        assert_eq!(found.len(), MANY);
+        assert_eq!(found.first().map(String::as_str), Some("v0"));
+    }
+
+    #[test]
+    fn a_runs_line_names_what_it_runs_as_and_whose_permissions_those_are() {
+        let audit = |role: Option<&str>, key: Option<&str>, name: Option<&str>| RunAsAudit {
+            custom_role_name: role.map(str::to_string),
+            given_by_api_key_id: key.map(str::to_string),
+            given_by_name: name.map(str::to_string),
+            ..RunAsAudit::default()
+        };
+        let role = Some("Incident Bot");
+        for (run_as, audit, line) in [
+            (
+                RunAsKind::ProjectOwner,
+                audit(None, None, Some(" Ann Fox ")),
+                "Running as Project Owner, with the permissions Ann Fox gave this workflow.",
+            ),
+            (
+                RunAsKind::CustomRole,
+                audit(role, None, None),
+                "Running as the custom role \"Incident Bot\", with the permissions a person gave this workflow.",
+            ),
+            (
+                RunAsKind::CustomRole,
+                audit(role, Some("key-1"), Some("Terraform")),
+                "Running as the custom role \"Incident Bot\", with the permissions the API key \"Terraform\" gave this workflow.",
+            ),
+            (
+                RunAsKind::ProjectOwner,
+                audit(None, Some("key-1"), None),
+                "Running as Project Owner, with the permissions an API key gave this workflow.",
+            ),
+        ] {
+            assert_eq!(run_line(run_as, &audit), line);
         }
     }
 

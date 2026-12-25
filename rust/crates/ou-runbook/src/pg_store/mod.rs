@@ -12,6 +12,7 @@ use crate::engine::{
 use crate::governance::{
     RunbookStepType, RunnerJob, RunnerJobOrigin, RunnerJobResult, RunnerJobStatus, JOB_LEASE_MS,
 };
+use crate::runner_choice::RunnerChoiceRefusal;
 use crate::server_api::{
     ExternalMcpServerConfig, RegisteredKubernetesAiAgent, RegisteredResourceAiAgent,
     RegisteredRunner, RunbookServerState, RunnerCapabilitySet, ServerSecurityConfig,
@@ -27,6 +28,7 @@ use ou_model_hooks::code_repository::does_runner_work_in_a_repository;
 use ou_model_hooks::resource_feeds::write_discovered_line_in;
 use ou_model_hooks::resource_rules::apply_rules_to_discovered_resource;
 use ou_model_hooks::runner::is_kubernetes_agent_runner_row;
+use ou_model_hooks::DashboardUrl;
 use ou_security::RateLimitStore;
 use ou_telemetry::OwnChanges;
 use serde_json::{json, Map, Value};
@@ -68,8 +70,6 @@ pub fn sha256_hex(secret: &str) -> String {
 pub const CLOUD_AI_AGENT_KEY_MAX_LENGTH: usize = 128;
 /// Required hex length of the random secret portion of a Cloud AI Agent key.
 const CLOUD_AI_AGENT_KEY_SECRET_LENGTH: usize = 64;
-/// Lifetime of a pending Cloud AI Agent key before it expires (24 hours).
-const CLOUD_AI_AGENT_PENDING_KEY_LIFETIME_HOURS: i64 = 24;
 
 /// Successful authentication of a `ouca_<cloudAccountId>_<64-hex>` Cloud AI Agent key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +82,9 @@ pub struct CloudAiAgentAuthResult {
     pub provider: String,
     /// Cloud provider's native account identifier.
     pub account_id: String,
+    /// The SHA-256 the account keeps of the key; none for a key only this server's memory knows
+    /// ([`RunbookServerState::add_cloud_ai_agent_key`]).
+    pub key_hash: Option<String>,
 }
 
 /// Parses a `ouca_<cloudAccountId>_<64-lowercase-hex>` Cloud AI Agent key (`CloudAiAgentKey.ts`).
@@ -141,8 +144,9 @@ pub fn deterministic_resource_uuid(
 pub const DATABASE_SERVER_RESOURCE_TYPE: &str = "DatabaseServer";
 
 /// How the row of each type of resource an AI agent serves is found by what the agent calls it
-/// (Node's `findOrCreateByIdentity`): the name or identifier its telemetry reports, and a cloud
-/// account by its cloud and id.
+/// (Node's `findOrCreateByIdentity`): the name or identifier its telemetry reports. A cloud
+/// account is not among them: its agent registers for an account that is there, or not at all
+/// ([`crate::cloud_account_agent`]).
 const AGENT_RESOURCE_STATEMENTS: &[(&str, &str)] = &[
     (
         "Host",
@@ -179,18 +183,6 @@ const AGENT_RESOURCE_STATEMENTS: &[(&str, &str)] = &[
     (
         "XcpNgPool",
         r#"SELECT "_id" FROM "XcpNgPool" WHERE "projectId" = $1 AND "deletedAt" IS NULL AND (LOWER("poolIdentifier") = LOWER($2) OR LOWER("name") = LOWER($2)) ORDER BY (LOWER("poolIdentifier") = LOWER($2)) DESC NULLS LAST, "createdAt" ASC LIMIT 1"#,
-    ),
-    (
-        "AwsAccount",
-        r#"SELECT "_id" FROM "CloudAccount" WHERE "projectId" = $1 AND "deletedAt" IS NULL AND "provider" = 'aws' AND "accountId" = $2 ORDER BY "createdAt" ASC LIMIT 1"#,
-    ),
-    (
-        "AzureSubscription",
-        r#"SELECT "_id" FROM "CloudAccount" WHERE "projectId" = $1 AND "deletedAt" IS NULL AND "provider" = 'azure' AND LOWER("accountId") = LOWER($2) ORDER BY "createdAt" ASC LIMIT 1"#,
-    ),
-    (
-        "GoogleCloudProject",
-        r#"SELECT "_id" FROM "CloudAccount" WHERE "projectId" = $1 AND "deletedAt" IS NULL AND "provider" = 'gcp' AND "accountId" = $2 ORDER BY "createdAt" ASC LIMIT 1"#,
     ),
 ];
 
@@ -394,6 +386,13 @@ pub enum AiAgentTable {
 }
 
 impl AiAgentTable {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Kubernetes => "KubernetesAiAgent",
+            Self::Resource => "ResourceAiAgent",
+        }
+    }
+
     fn counts_sql(self) -> &'static str {
         match self {
             Self::Kubernetes => {
@@ -416,6 +415,8 @@ pub struct PgRunbookStore {
     pool: PgPool,
     encryption_secret: Option<String>,
     previous_encryption_secret: Option<String>,
+    /// Where the people a feed names are linked to.
+    dashboard: DashboardUrl,
     own_changes: Option<OwnChanges>,
 }
 
@@ -457,6 +458,7 @@ impl PgRunbookStore {
             pool,
             encryption_secret,
             previous_encryption_secret,
+            dashboard: DashboardUrl::from_env(&env),
             own_changes: None,
         }
     }
@@ -894,52 +896,43 @@ impl PgRunbookStore {
         Ok(usize::try_from(count.max(0)).unwrap_or(0))
     }
 
-    /// Verifies that any provided linked incident, alert, or scheduled maintenance
-    /// belongs to `project_id` and is not soft-deleted.
-    pub async fn verify_linked_records_in_project(
+    /// The kind of the first of the linked records that is not `project_id`'s: another project's,
+    /// a deleted one, or none there is.
+    pub async fn linked_record_of_another_project(
         &self,
         project_id: Uuid,
         incident_id: Option<Uuid>,
         alert_id: Option<Uuid>,
         scheduled_maintenance_id: Option<Uuid>,
-    ) -> Result<bool, PgRunbookStoreError> {
-        if let Some(id) = incident_id {
-            let ok: bool = sqlx::query_scalar(
+    ) -> Result<Option<&'static str>, PgRunbookStoreError> {
+        for (kind, id, sql) in [
+            (
+                "Incident",
+                incident_id,
                 r#"SELECT EXISTS(SELECT 1 FROM "Incident" WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL)"#,
-            )
-            .bind(id)
-            .bind(project_id)
-            .fetch_one(&self.pool)
-            .await?;
-            if !ok {
-                return Ok(false);
-            }
-        }
-        if let Some(id) = alert_id {
-            let ok: bool = sqlx::query_scalar(
+            ),
+            (
+                "Alert",
+                alert_id,
                 r#"SELECT EXISTS(SELECT 1 FROM "Alert" WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL)"#,
-            )
-            .bind(id)
-            .bind(project_id)
-            .fetch_one(&self.pool)
-            .await?;
-            if !ok {
-                return Ok(false);
-            }
-        }
-        if let Some(id) = scheduled_maintenance_id {
-            let ok: bool = sqlx::query_scalar(
+            ),
+            (
+                "Scheduled Maintenance",
+                scheduled_maintenance_id,
                 r#"SELECT EXISTS(SELECT 1 FROM "ScheduledMaintenance" WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL)"#,
-            )
-            .bind(id)
-            .bind(project_id)
-            .fetch_one(&self.pool)
-            .await?;
-            if !ok {
-                return Ok(false);
+            ),
+        ] {
+            let Some(id) = id else { continue };
+            let is_the_projects: bool = sqlx::query_scalar(sql)
+                .bind(id)
+                .bind(project_id)
+                .fetch_one(&self.pool)
+                .await?;
+            if !is_the_projects {
+                return Ok(Some(kind));
             }
         }
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -1056,6 +1049,8 @@ impl PgRunbookServerState {
 }
 
 mod agents_and_secrets;
+mod ai_agent_place;
 mod ai_agent_settings;
+mod cloud_account_agents;
 mod in_cluster_runners;
 mod runners_and_jobs;

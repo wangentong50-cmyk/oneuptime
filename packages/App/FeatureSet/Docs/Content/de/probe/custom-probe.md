@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## Eine Sonde aktualisieren
 
 Eine Sonde betreibt das Release des Images, aus dem sie gestartet wurde. Um sie zu aktualisieren, starten Sie sie mit derselben Sonden-ID und demselben Schlüssel erneut aus dem Image des Releases, das OneUptime betreibt, `oneuptime/probe:{{PROBE_IMAGE_TAG}}`. Das Image `oneuptime/probe:release` ist immer das neueste Release, das neuer sein kann als ein selbst gehostetes OneUptime.
@@ -636,7 +647,7 @@ Eine Sonde baut nur ausgehende Verbindungen auf, es sei denn, Sie schalten einen
 
 In einem Container ist ein Port von anderen Maschinen aus nur mit Host-Networking erreichbar oder wenn Sie ihn veröffentlichen.
 
-Der Syslog-Empfänger leitet höchstens `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` Nachrichten pro Minute weiter, standardmäßig `600`. Darüber hinaus leitet er weiterhin die Nachrichten weiter, die er als Netzwerkereignisse liest, noch einmal so viele, verwirft den Rest und schreibt ins Log, wie viele er verworfen hat.
+Der Syslog-Empfänger leitet höchstens `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` Nachrichten pro Minute weiter, standardmäßig `600`. Darüber hinaus leitet er weiterhin die Nachrichten eines Geräts weiter, das weniger als ein Zehntel davon gesendet hat, noch einmal so viele, und die Nachrichten, die er als Netzwerkereignisse liest, noch einmal so viele. Den Rest verwirft er und schreibt ins Log, wie viele er verworfen hat und welche Adresse am meisten gesendet hat.
 
 Solange OneUptime nicht erreichbar ist, auch wenn die Sonde vor OneUptime startet, behält die Sonde die SNMP-Traps, Syslog-Nachrichten und Flow-Datensätze, die hereinkommen, und sendet sie, sobald OneUptime antwortet, die ältesten zuerst. Sie behält bis zu 2.000 Traps, 5.000 Nachrichten und 15.000 Flow-Datensätze, weniger, wenn sie groß sind; darüber hinaus verwirft sie die ältesten und schreibt ins Log, wie viele es waren. Sie liegen nur im Speicher der Sonde, gehen also verloren, wenn die Sonde neu gestartet wird.
 
@@ -653,11 +664,11 @@ Sobald die Sonde OneUptime wieder erreicht, können Sie dasselbe auf ihrer Seite
 :::steps
 #### Den beim Start ausgegebenen Umgebungsblock lesen
 
-Jede Sonde gibt beim Start einen JSON-Block aus, mit der verwendeten OneUptime-URL, ihrer Anfragefrist, ihren Proxy-Einstellungen, den geerbten DNS-Resolvern, der Node- und OS-Version und der Angabe, ob die TLS-Prüfung abgeschaltet wurde. Die Seite der Sonde zeigt ihn unter **Starteinstellungen**. Fügen Sie diesen Block jeder Problemmeldung bei.
+Jede Sonde gibt beim Start ihre Einstellungen aus, in einer Zeile, die mit `Settings of this probe` beginnt: die verwendete OneUptime-URL, ihre Anfragefrist, ihre Proxy-Einstellungen, die geerbten DNS-Resolver, ihre Version und das Betriebssystem, auf dem sie läuft. Die Seite der Sonde zeigt sie unter **Starteinstellungen**. Fügen Sie sie jeder Problemmeldung bei.
 
 #### Den Fehlerbericht finden
 
-Jede fehlgeschlagene Anfrage an OneUptime protokolliert einen Block mit `stalledAt` und `whatThisMeans`. `stalledAt` ist die Phase, über die die Anfrage nie hinauskam:
+Jede fehlgeschlagene Anfrage an OneUptime protokolliert eine Zeile mit `stalledAt` und dem, was das bedeutet. `stalledAt` ist die Phase, über die die Anfrage nie hinauskam:
 
 | `stalledAt` | Was es bedeutet |
 | --- | --- |
@@ -668,8 +679,6 @@ Jede fehlgeschlagene Anfrage an OneUptime protokolliert einen Block mit `stalled
 | `WaitingForServerResponse` | Die Anfrage wurde zugestellt, und der Server hat nichts zurückgeschickt. **Das Netzwerk der Sonde ist in Ordnung** – prüfen Sie den OneUptime-Server, seinen Load Balancer und seinen Reverse Proxy. |
 | `ResponseBody` | Der Server hat zu antworten begonnen und ist mittendrin stehen geblieben. |
 | `Unknown` | Die Sonde konnte nicht feststellen, wo die Anfrage stehen geblieben ist. Als Nächstes lesen Sie den Konnektivitäts-Selbsttest unten. |
-
-Derselbe Block meldet auch `deadlineOverrunInMs`. Hat eine Frist von 45000ms deutlich länger als 45000ms Echtzeit gedauert, war der Prozess der Sonde selbst blockiert – prüfen Sie `probeProcess.eventLoopMaxDriftInMs` im Block, bevor Sie das Netzwerk untersuchen.
 
 #### Den Konnektivitäts-Selbsttest lesen
 

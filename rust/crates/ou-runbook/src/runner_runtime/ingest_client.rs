@@ -6,7 +6,11 @@ use crate::governance::{RunbookStepType, RunnerJobOrigin, RunnerJobResult};
 use crate::server_api::RunnerCapabilitySet;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use ou_http_kit::{node_tls_config_with, parse_retry_after, CertificateCheck, TrustRoots};
+use ou_http_kit::{
+    node_tls_config_with, parse_retry_after, through_the_outbound_proxy, CertificateCheck,
+    TrustRoots,
+};
+use ou_runtime::fleet_logs::CHECK_IN_LINES_FIELD;
 use ou_runtime::log_level::RaisedLogLevel;
 use ou_runtime::own_telemetry::{
     otlp_logs_request, otlp_spans_request, DeltaTemporality, OtlpLogRecord, OtlpResourceAttribute,
@@ -328,12 +332,11 @@ impl RunnerOtlpExporter {
         }
         let endpoint = config.otlp_endpoint.clone()?;
         let export_timeout = Duration::from_millis(config.otlp_metric_export_timeout_ms);
-        let tls = node_tls_config_with(CertificateCheck::Required, roots).ok();
-        let http = tls
+        let tls = node_tls_config_with(CertificateCheck::of_process(), roots).ok();
+        let builder = tls
             .into_iter()
-            .fold(reqwest::Client::builder(), |builder, tls| {
-                builder.use_preconfigured_tls(tls)
-            })
+            .fold(reqwest::Client::builder(), |builder, tls| tls.onto(builder));
+        let http = through_the_outbound_proxy(builder)
             .timeout(export_timeout)
             .build()
             .ok()?;
@@ -764,12 +767,12 @@ pub(super) fn build_runner_http_client(
         }
     });
     // reqwest's own TLS if the Runner's could not be set up.
-    let tls = roots.and_then(|roots| node_tls_config_with(CertificateCheck::Required, roots).ok());
-    let http = tls
+    let check = CertificateCheck::of_process();
+    let tls = roots.and_then(|roots| node_tls_config_with(check, roots).ok());
+    let builder = tls
         .into_iter()
-        .fold(reqwest::Client::builder(), |builder, tls| {
-            builder.use_preconfigured_tls(tls)
-        })
+        .fold(reqwest::Client::builder(), |builder, tls| tls.onto(builder));
+    let http = through_the_outbound_proxy(builder)
         .redirect(redirect_policy)
         .timeout(Duration::from_secs(30))
         .build()
@@ -1045,14 +1048,16 @@ impl RunnerIngestClient {
     }
 
     /// `POST /runner-ingest/heartbeat`: the Runner's version as
-    /// `agentVersion` (left out when empty), as Node's `AgentClient.heartbeat`.
+    /// `agentVersion` (left out when empty), as Node's `AgentClient.heartbeat`, and what a global
+    /// Runner logged since its last one ([`ou_runtime::fleet_logs::CheckInLines`]).
     pub fn heartbeat<'a>(
         &'a self,
         version: &'a str,
         host_info: Value,
         takes_code_fixes: bool,
+        log_lines: Option<Value>,
     ) -> BoxedFuture<'a, Result<RunnerHeartbeatReply, RunnerRuntimeError>> {
-        Box::pin(self.send_heartbeat(version, host_info, takes_code_fixes))
+        Box::pin(self.send_heartbeat(version, host_info, takes_code_fixes, log_lines))
     }
 
     async fn send_heartbeat(
@@ -1060,6 +1065,7 @@ impl RunnerIngestClient {
         version: &str,
         host_info: Value,
         takes_code_fixes: bool,
+        log_lines: Option<Value>,
     ) -> Result<RunnerHeartbeatReply, RunnerRuntimeError> {
         let url = self.endpoint("/heartbeat");
         let mut body = json!({
@@ -1068,6 +1074,9 @@ impl RunnerIngestClient {
         });
         if !version.is_empty() {
             body["agentVersion"] = json!(version);
+        }
+        if let Some(log_lines) = log_lines {
+            body[CHECK_IN_LINES_FIELD] = log_lines;
         }
         let resp = self
             .http

@@ -18,7 +18,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64_URL;
 use base64::Engine as _;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use crypto::{AcmeAccountKey, AcmeAuthorizationResponse, AcmeDirectory, AcmeOrderResponse};
-use ou_http_kit::{node_tls_config, unanswered_code, unanswered_reason, CertificateCheck};
+use ou_http_kit::{
+    node_tls_config, through_the_outbound_proxy, unanswered_code, unanswered_reason,
+    CertificateCheck,
+};
 use serde::Serialize;
 use std::fmt;
 use std::sync::Arc;
@@ -72,7 +75,7 @@ impl UnansweredRequest {
             .to_string();
         Self {
             url: url.to_string(),
-            code: unanswered_code(error).map(ToString::to_string),
+            code: unanswered_code(error),
             message,
         }
     }
@@ -172,10 +175,9 @@ impl AcmeOrderExecutor {
     ) -> Result<Self, TlsError> {
         config.validate()?;
         // Trusting this process's roots, a certificate it refuses told in Node's words.
-        let tls = node_tls_config(CertificateCheck::Required)
+        let tls = node_tls_config(CertificateCheck::of_process())
             .map_err(|e| TlsError::Acme(format!("ACME HTTP client setup failed: {e}")))?;
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
+        let http = through_the_outbound_proxy(tls.onto(reqwest::Client::builder()))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| TlsError::Acme(format!("ACME HTTP client setup failed: {e}")))?;

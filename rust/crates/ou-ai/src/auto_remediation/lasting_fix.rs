@@ -32,10 +32,10 @@ use ou_code_host::allowance::{
 };
 use ou_code_host::declared_code::{DeclaredCodeOwnerCandidate, DeclaredCodeOwnerReason};
 use ou_db_pg::server_products::ProductKey;
+use ou_jobs::lock::SharedLock;
 use ou_markdown::{FeedMarkdown, MarkdownArg};
 use serde_json::{json, Value};
-use sqlx::pool::PoolConnection;
-use sqlx::{PgPool, Postgres, Row};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use super::command_plan::{
@@ -65,8 +65,6 @@ use crate::code_task::{CodeTaskApiState, DECLARED_CODE_ROLLED_BACK_MESSAGE};
 const LOCK_NAMESPACE: &str = "GitOpsLastingFixTrigger";
 /// How long the lock is waited for before going on without it (`LOCK_ACQUIRE_TIMEOUT_MS`).
 const LOCK_ACQUIRE_TIMEOUT: StdDuration = StdDuration::from_secs(5);
-/// How often the lock is asked for while waiting.
-const LOCK_RETRY: StdDuration = StdDuration::from_millis(100);
 /// The most of a fix's Code tasks read for one on its way (`MAX_EXISTING_TASKS_CHECKED`).
 const MAX_EXISTING_TASKS_CHECKED: i64 = 25;
 /// What a GitOps step's task keeps as the kind of what it changes.
@@ -359,51 +357,21 @@ async fn read_stored(pool: &PgPool, suggestion: &Suggestion) -> Stored {
     }
 }
 
-/// The lock a fix's lasting pull request is decided under, held on its own connection until
-/// [`Lock::release`]; none when it could not be had in time, and the trigger goes on without
-/// it (`lockSuggestion`).
-struct Lock {
-    connection: PoolConnection<Postgres>,
-    key: String,
-}
-
-impl Lock {
-    async fn take(pool: &PgPool, suggestion_id: Uuid) -> Option<Self> {
-        let key = format!("{LOCK_NAMESPACE}:{suggestion_id}");
-        let started = std::time::Instant::now();
-        let mut connection = pool.acquire().await.ok()?;
-        loop {
-            let locked: Result<bool, sqlx::Error> =
-                sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
-                    .bind(&key)
-                    .fetch_one(&mut *connection)
-                    .await;
-            match locked {
-                Ok(true) => return Some(Self { connection, key }),
-                Ok(false) if started.elapsed() < LOCK_ACQUIRE_TIMEOUT => {
-                    tokio::time::sleep(LOCK_RETRY).await;
-                }
-                Ok(false) | Err(_) => {
-                    tracing::debug!(
-                        %suggestion_id,
-                        "a fix's lasting pull request is decided without its lock"
-                    );
-                    return None;
-                }
-            }
-        }
+/// The lock a fix's lasting pull request is decided under; none when it could not be had in time,
+/// and the trigger goes on without it (`lockSuggestion`).
+async fn lock_suggestion(pool: &PgPool, suggestion_id: Uuid) -> Option<SharedLock> {
+    let name = format!("{LOCK_NAMESPACE}:{suggestion_id}");
+    let lock = SharedLock::wait_for(pool, &name, LOCK_ACQUIRE_TIMEOUT)
+        .await
+        .ok()
+        .flatten();
+    if lock.is_none() {
+        tracing::debug!(
+            %suggestion_id,
+            "a fix's lasting pull request is decided without its lock"
+        );
     }
-
-    async fn release(mut self) {
-        let unlocked = sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
-            .bind(&self.key)
-            .execute(&mut *self.connection)
-            .await;
-        if unlocked.is_err() {
-            // The lock goes with its connection.
-            self.connection.detach();
-        }
-    }
+    lock
 }
 
 /// `triggerAfterVerification`: once the verification of the kubectl fix `suggestion` ended -
@@ -534,7 +502,7 @@ async fn trigger(
         );
         return Ok(LastingFixOutcome::Skipped(LastingFixSkip::CodeNotServed));
     };
-    let lock = Lock::take(&services.pool, suggestion.id).await;
+    let lock = lock_suggestion(&services.pool, suggestion.id).await;
     let decided = decide_under_lock(services, code, suggestion, command, &change, reason).await;
     if let Some(lock) = lock {
         lock.release().await;
@@ -615,10 +583,7 @@ async fn decide_under_lock(
     };
     let allowance = match &policy {
         Some(policy) if policy.blocker.is_none() => policy.repositories.clone(),
-        _ => match suggestion.auto_remediation_rule_id {
-            Some(rule_id) => repositories_of_rule(pool, project_id, rule_id).await,
-            None => EVERY_CODE_REPOSITORY,
-        },
+        _ => repositories_of_rule(pool, project_id, suggestion.auto_remediation_rule_id).await,
     };
     let allowed = allowed_ids(&allowance);
     if allowed.as_ref().is_some_and(HashSet::is_empty) {
@@ -836,7 +801,7 @@ async fn withdraw_proposal(
     services: &RemediationServices,
     suggestion: &Suggestion,
 ) -> LastingFixOutcome {
-    let lock = Lock::take(&services.pool, suggestion.id).await;
+    let lock = lock_suggestion(&services.pool, suggestion.id).await;
     let withdrawn = withdraw_under_lock(services, suggestion).await;
     if let Some(lock) = lock {
         lock.release().await;
@@ -997,12 +962,16 @@ async fn is_ai_on(pool: &PgPool, project_id: Uuid) -> Result<Option<bool>, sqlx:
 }
 
 /// `RemediationCodeRepositories.forRule`: the repositories the fix's rule names - every one when
-/// it names none - failing closed to none when the rule is gone or cannot be read.
-async fn repositories_of_rule(
+/// it names none, or no rule made the fix - failing closed to none when the rule is gone or
+/// cannot be read.
+pub(super) async fn repositories_of_rule(
     pool: &PgPool,
     project_id: Uuid,
-    rule_id: Uuid,
+    rule_id: Option<Uuid>,
 ) -> CodeRepositoryAllowance {
+    let Some(rule_id) = rule_id else {
+        return EVERY_CODE_REPOSITORY;
+    };
     let read: Result<Option<Vec<Uuid>>, sqlx::Error> = sqlx::query_scalar(
         r#"SELECT ARRAY(SELECT c."_id" FROM "AutoRemediationRuleCodeRepository" j
                           JOIN "CodeRepository" c ON c."_id" = j."codeRepositoryId"

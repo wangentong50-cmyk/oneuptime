@@ -7,10 +7,14 @@ use ou_notifications::email_log::clip_text;
 // which the Notification service's internal send routes and the workflows check too.
 use super::*;
 use ou_db_pg::workspace_messaging::WorkspaceType;
+use ou_markdown::FeedMarkdown;
+use ou_notifications::notification_line;
 use ou_notifications::slack::{
     build_slack_blocks, slack_failure_reason, BuiltSlackBlocks, SlackBlockInput, SlackError,
 };
 use ou_notifications::teams::TeamsError;
+use ou_notifications::tries::{NotDone, WayOut};
+use ou_notifications::webhook_target::RefusedTarget;
 use ou_notifications::workspace_bot_posts::{cannot_post_as_bot_reason, CheckedMattermostServer};
 use ou_notifications::workspace_connection::ProjectAuth;
 use ou_notifications::workspace_refusal::{
@@ -27,6 +31,14 @@ use uuid::Uuid;
 /// Why Microsoft Teams takes no message for somebody who has not added the OneUptime app: the
 /// bot is then not part of a chat with them (`sendDirectMessageToUserAsBot`).
 const TEAMS_APP_NOT_ADDED: &str = "The OneUptime app is not installed for this Microsoft Teams user. Ask them to add the OneUptime app in Microsoft Teams (personal scope) so the bot can message them directly.";
+
+/// A direct message that was not sent for `error`: `why` is what a person reads of it.
+fn not_sent_to_teams(error: &TeamsError, why: String) -> NotSent {
+    NotSent {
+        why,
+        another_try: error.another_try(),
+    }
+}
 
 /// What a person reads of a direct message Slack did not take, worded as for a post in a channel.
 /// Slack calls somebody it does not know a channel it did not find.
@@ -110,10 +122,9 @@ impl ChannelDispatcher {
         .await
     }
 
-    /// [`Self::send_workspace_dm`], sending pre-built Slack Block Kit / Microsoft Teams Adaptive
-    /// Card payloads (such as approval buttons) when `dm_blocks` is provided, and keeping the sent
-    /// message in `"WorkspaceLiveMessage"` when `dm_blocks.live_message_key` is set so later
-    /// refreshes edit it in place.
+    /// [`Self::send_workspace_dm`], sending the message `dm_blocks` holds for the workspace (such
+    /// as one with approval buttons), and keeping where it landed in `"WorkspaceLiveMessage"` when
+    /// `dm_blocks.live_message_key` is set so later refreshes edit it in place.
     pub async fn send_workspace_dm_with_blocks(
         &self,
         workspace_type: &str,
@@ -147,6 +158,7 @@ impl ChannelDispatcher {
         if channel.is_some() {
             delivery.end_as_sent(outcome.sent);
         }
+        self.tell_page(about, &outcome).await;
         outcome
     }
 
@@ -164,14 +176,8 @@ impl ChannelDispatcher {
             ..
         } = *payload;
         let Some(project_id) = about.project_id else {
-            let msg = "Project ID is required for workspace messages.".to_string();
-            return ChannelDeliveryOutcome {
-                sent: false,
-                log_status: "Error".to_string(),
-                status_message: msg,
-                provider_id: None,
-                cost_cents: 0,
-            };
+            let refused = NotSent::for_good("Project ID is required for workspace messages.");
+            return ChannelDeliveryOutcome::unsent("Error", refused);
         };
 
         let mut kept_dm_target: Option<(String, String, Option<String>, Option<String>)> = None;
@@ -185,11 +191,12 @@ impl ChannelDispatcher {
         }
 
         let workspace = WorkspaceType::from_value(workspace_type);
-        let send_res: Result<(Option<String>, String), String> = match workspace_type {
-            _ if blocked.is_some() => Err(blocked.unwrap_or_default()),
-            _ if target_channel_or_user.trim().is_empty() => Err(account_not_connected_line(
-                workspace.map_or(workspace_type, |known| workspace_display_name(known)),
-            )),
+        let name = workspace.map_or(workspace_type, |known| workspace_display_name(known));
+        let send_res: Result<Option<String>, NotSent> = match workspace_type {
+            _ if blocked.is_some() => Err(NotSent::for_good(blocked.unwrap_or_default())),
+            _ if target_channel_or_user.trim().is_empty() => {
+                Err(NotSent::for_good(account_not_connected_line(name)))
+            }
             "Slack" => {
                 self.dispatch_slack_dm(
                     project_id,
@@ -206,22 +213,25 @@ impl ChannelDispatcher {
                     .await
             }
             "Mattermost" => {
-                self.dispatch_mattermost_dm(project_id, target_channel_or_user, markdown_message)
+                self.dispatch_mattermost_dm(project_id, payload, &mut kept_dm_target)
                     .await
             }
-            other => Err(format!(
+            other => Err(NotSent::for_good(format!(
                 "Direct messages are not supported for workspace type {other}."
-            )),
+            ))),
         };
 
-        let (sent, log_status, thread_id, status_message) = match send_res {
-            Ok((tid, msg)) => (true, "Success", tid, msg),
-            Err(err) => (false, "Error", None, clip_text(&err, MAX_STATUS_MSG_LEN)),
+        let sent = send_res.is_ok();
+        let log_status = if sent { "Success" } else { "Error" };
+        let (thread_id, status_message, another_try) = match send_res {
+            Ok(tid) => (tid, sent_on_line(name), AnotherTry::Never),
+            Err(NotSent { why, another_try }) => {
+                (None, clip_text(&why, MAX_STATUS_MSG_LEN), another_try)
+            }
         };
 
-        // Keep sent interactive Slack / Microsoft Teams DMs in `WorkspaceLiveMessage` so
-        // `refresh_playbook_approvals` edits every DM copy in place once someone decides
-        // (`WorkspaceSecurityPlaybookApprovalMessages.keepDirectMessage`).
+        // A sent message with buttons is kept, so that every copy can be edited in place once
+        // someone decides (`WorkspaceSecurityPlaybookApprovalMessages.keepDirectMessage`).
         if sent {
             if let (Some(custom), Some(target)) = (dm_blocks, kept_dm_target) {
                 self.record_kept_live_dm(project_id, workspace_type, custom, target, about)
@@ -229,6 +239,12 @@ impl ChannelDispatcher {
             }
         }
 
+        // The project's log is of messages to channels too.
+        let log_message = if sent {
+            format!("Direct message sent on {name}.")
+        } else {
+            status_message.clone()
+        };
         let log_id = Uuid::new_v4();
         let written = sqlx::query(
             r#"INSERT INTO "WorkspaceNotificationLog" (
@@ -257,7 +273,7 @@ impl ChannelDispatcher {
         .bind(thread_id.as_deref())
         .bind(logged_text(markdown_message, about))
         .bind(log_status)
-        .bind(clip_text(&status_message, MAX_STATUS_MSG_LEN))
+        .bind(log_message)
         .bind(about.incident_id)
         .bind(about.alert_id)
         .bind(about.alert_episode_id)
@@ -277,19 +293,13 @@ impl ChannelDispatcher {
             announce_insert("WorkspaceNotificationLog", &[log_id]).await;
         }
 
-        if let Some(tid) = about.user_on_call_log_timeline_id {
-            let tl_status = if sent { "Sent" } else { "Error" };
-            let _ = self
-                .record_send_result(tid, tl_status, &status_message)
-                .await;
-        }
-
         ChannelDeliveryOutcome {
             sent,
             log_status: log_status.to_string(),
             status_message,
             provider_id: thread_id,
             cost_cents: 0,
+            another_try,
         }
     }
 
@@ -299,7 +309,7 @@ impl ChannelDispatcher {
         &self,
         project_id: Uuid,
         workspace: WorkspaceType,
-    ) -> Result<ProjectAuth, String> {
+    ) -> Result<ProjectAuth, NotSent> {
         let name = workspace_display_name(workspace);
         let row: Option<(String, String, Value)> = sqlx::query_as(
             r#"SELECT "authToken", "workspaceProjectId", "miscData" FROM "WorkspaceProjectAuthToken"
@@ -313,7 +323,7 @@ impl ChannelDispatcher {
         .await
         .map_err(|error| {
             tracing::error!(%project_id, %error, "Could not read a project's connection to {name}.");
-            format!("OneUptime could not read this project's connection to {name}. Try again in a few minutes.")
+            NotSent::for_now(format!("OneUptime could not read this project's connection to {name}."))
         })?;
         row.and_then(|(auth_token, workspace_project_id, misc_data)| {
             Some(ProjectAuth {
@@ -325,7 +335,7 @@ impl ChannelDispatcher {
                 misc_data,
             })
         })
-        .ok_or_else(|| project_not_connected_line(name))
+        .ok_or_else(|| NotSent::for_good(project_not_connected_line(name)))
     }
 
     async fn dispatch_slack_dm(
@@ -336,21 +346,21 @@ impl ChannelDispatcher {
         dm_blocks: Option<&WorkspaceDirectMessageBlocks>,
         delivery: &mut DeliveryDispatch,
         kept_dm_target: &mut Option<(String, String, Option<String>, Option<String>)>,
-    ) -> Result<(Option<String>, String), String> {
+    ) -> Result<Option<String>, NotSent> {
         let auth = self
             .project_connection(project_id, WorkspaceType::Slack)
             .await?;
         let empty_uploads = HashMap::new();
-        let (fallback_text, built) = match dm_blocks {
+        let (notification_text, built) = match dm_blocks {
             Some(custom) => (
-                custom.notification_text.as_str(),
+                custom.notification_text.clone(),
                 BuiltSlackBlocks {
                     blocks: custom.slack_blocks.clone(),
                     blocks_without_images: custom.slack_blocks.clone(),
                 },
             ),
             None => (
-                markdown_message,
+                notification_line(markdown_message),
                 build_slack_blocks(
                     &[SlackBlockInput::Markdown(markdown_message.to_string())],
                     &empty_uploads,
@@ -363,7 +373,7 @@ impl ChannelDispatcher {
             .chat_post_message(
                 &auth.auth_token,
                 target_channel_or_user,
-                fallback_text,
+                &notification_text,
                 &built,
                 None,
             )
@@ -377,14 +387,14 @@ impl ChannelDispatcher {
                     Some(auth.workspace_project_id),
                     None,
                 ));
-                Ok((
-                    Some(res.ts.clone()),
-                    format!("Slack message sent ({}).", res.ts),
-                ))
+                Ok(Some(res.ts))
             }
             Err(error) => {
                 delivery.set_failure_reason(slack_failure_reason(&error));
-                Err(slack_refusal(&error))
+                Err(NotSent {
+                    why: slack_refusal(&error),
+                    another_try: error.another_try(),
+                })
             }
         }
     }
@@ -395,7 +405,7 @@ impl ChannelDispatcher {
         payload: &WorkspaceDmPayload<'_>,
         about: &NotificationAbout,
         kept_dm_target: &mut Option<(String, String, Option<String>, Option<String>)>,
-    ) -> Result<(Option<String>, String), String> {
+    ) -> Result<Option<String>, NotSent> {
         let WorkspaceDmPayload {
             target_channel_or_user,
             title,
@@ -409,7 +419,7 @@ impl ChannelDispatcher {
         let misc = &auth.misc_data;
         let stored_url = misc.get("serviceUrl").and_then(Value::as_str);
         let service_url = trusted_service_url(&self.teams_client, stored_url)
-            .map_err(|error| describe_teams_error(&error))?;
+            .map_err(|error| not_sent_to_teams(&error, describe_teams_error(&error)))?;
         let tenant_id = misc
             .get("tenantId")
             .or_else(|| misc.get("microsoftTeamsTenantId"))
@@ -437,10 +447,11 @@ impl ChannelDispatcher {
                 .get_bot_access_token(tid, cid, csec)
                 .outside()
                 .await
-                .map_err(|error| describe_teams_error(&error))?,
+                .map_err(|error| not_sent_to_teams(&error, describe_teams_error(&error)))?,
             _ => auth.auth_token.clone(),
         };
-        let refused = |error: TeamsError| teams_refusal(&error, &bot_token);
+        let refused =
+            |error: TeamsError| not_sent_to_teams(&error, teams_refusal(&error, &bot_token));
 
         // Check for a captured personal chat conversationId on the user's
         // WorkspaceUserAuthToken first; otherwise open one with createConversation.
@@ -457,8 +468,12 @@ impl ChannelDispatcher {
             .bind(uid)
             .fetch_optional(&self.pool)
             .await
-            .ok()
-            .flatten()
+            .map_err(|error| {
+                tracing::error!(%project_id, %error, "Could not read somebody's connection to Microsoft Teams.");
+                NotSent::for_now(
+                    "OneUptime could not read this person's connection to Microsoft Teams.",
+                )
+            })?
             .flatten()
             .and_then(|um| {
                 um.get("personalConversationId")
@@ -515,10 +530,7 @@ impl ChannelDispatcher {
                     Some(auth.workspace_project_id),
                     Some(service_url),
                 ));
-                Ok((
-                    Some(activity_id.clone()),
-                    format!("Microsoft Teams message sent ({activity_id})."),
-                ))
+                Ok(Some(activity_id))
             }
             None => self
                 .teams_client
@@ -526,46 +538,55 @@ impl ChannelDispatcher {
                     Some(&service_url),
                     &conv_id,
                     &bot_token,
-                    title,
+                    // The card draws its title as Markdown too.
+                    FeedMarkdown::builder().text(title).build().as_str(),
                     markdown_message,
                     &[],
                 )
                 .outside()
                 .await
-                .map(|res| {
-                    (
-                        Some(res.activity_id.clone()),
-                        format!("Microsoft Teams message sent ({}).", res.activity_id),
-                    )
-                })
+                .map(|res| Some(res.activity_id))
                 .map_err(refused),
         }
     }
 
     /// The addresses of the server at `url`, which the outbound policy lets OneUptime call: every
     /// request of a message goes to these, wherever the server's name leads meanwhile.
-    pub(super) async fn checked_addresses(&self, url: &str) -> Result<Vec<IpAddr>, String> {
-        let checked = allowed_webhook_target(
-            &self.webhook_ssrf_policy,
-            self.host_resolver.as_ref(),
-            MATTERMOST_SERVER_ADDRESS,
-            url,
-        );
-        checked.outside().await.map(|(_, addresses)| addresses)
+    pub(super) async fn checked_addresses(&self, url: &str) -> Result<Vec<IpAddr>, RefusedTarget> {
+        let look_up = || async {
+            let checked = allowed_webhook_target(
+                &self.webhook_ssrf_policy,
+                self.host_resolver.as_ref(),
+                MATTERMOST_SERVER_ADDRESS,
+                url,
+            );
+            let (_, addresses) = checked.outside().await.map_err(NotDone::from)?;
+            Ok(addresses)
+        };
+        let looked_up = WayOut::OwnChatRequest.tries().run(look_up).await;
+        looked_up.map_err(|not_done| not_done.error)
     }
 
     async fn dispatch_mattermost_dm(
         &self,
         project_id: Uuid,
-        person: &str,
-        markdown_message: &str,
-    ) -> Result<(Option<String>, String), String> {
+        payload: &WorkspaceDmPayload<'_>,
+        kept_dm_target: &mut Option<(String, String, Option<String>, Option<String>)>,
+    ) -> Result<Option<String>, NotSent> {
+        let WorkspaceDmPayload {
+            target_channel_or_user,
+            markdown_message,
+            dm_blocks,
+            ..
+        } = *payload;
+        let with_buttons = dm_blocks.and_then(|blocks| blocks.mattermost.as_ref());
         let auth = self
             .project_connection(project_id, WorkspaceType::Mattermost)
             .await?;
-        let (url, token, _) = auth
+        let (url, token, team) = auth
             .mattermost_credentials()
-            .ok_or_else(|| cannot_post_as_bot_reason(WorkspaceType::Mattermost, true))?;
+            .ok_or_else(|| cannot_post_as_bot_reason(WorkspaceType::Mattermost, true))
+            .map_err(NotSent::for_good)?;
         let addresses = self.checked_addresses(&url).await?;
         let server = CheckedMattermostServer {
             url,
@@ -573,8 +594,11 @@ impl ChannelDispatcher {
             addresses,
         };
         let policy = &self.webhook_ssrf_policy;
-        let not_readable =
-            |what: &str| format!("Mattermost answered with a {what} OneUptime could not read.");
+        let not_readable = |what: &str| {
+            NotSent::for_now(format!(
+                "Mattermost answered with a {what} OneUptime could not read."
+            ))
+        };
         let bot = match auth.connection_value("botUserId") {
             Some(bot) => bot,
             None => {
@@ -582,7 +606,7 @@ impl ChannelDispatcher {
                 id_in(&me.outside().await?).ok_or_else(|| not_readable("bot account"))?
             }
         };
-        let members = json!([bot, person]);
+        let members = json!([bot, target_channel_or_user]);
         let direct = server.call(
             policy,
             Method::POST,
@@ -591,12 +615,21 @@ impl ChannelDispatcher {
         );
         let channel = id_in(&direct.outside().await?)
             .ok_or_else(|| not_readable("direct message channel"))?;
-        let post = json!({ "channel_id": channel, "message": markdown_message });
+        let post = match with_buttons {
+            Some(message) => message.post_in(&channel, team.as_deref().unwrap_or_default()),
+            None => json!({ "channel_id": channel, "message": markdown_message }),
+        };
         let posted = server.call(policy, Method::POST, "/api/v4/posts", Some(&post));
-        Ok((
-            id_in(&posted.outside().await?),
-            "Mattermost message sent.".to_string(),
-        ))
+        let post_id = id_in(&posted.outside().await?);
+        if let (Some(_), Some(post_id)) = (with_buttons, &post_id) {
+            *kept_dm_target = Some((
+                channel,
+                post_id.clone(),
+                Some(auth.workspace_project_id),
+                None,
+            ));
+        }
+        Ok(post_id)
     }
 
     async fn record_kept_live_dm(

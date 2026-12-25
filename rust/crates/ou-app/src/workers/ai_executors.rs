@@ -11,6 +11,7 @@ use ou_ai::code_fix::github_deliveries::GitHubDeliveries;
 use ou_ai::code_fix::github_run_outcome_sweep::GitHubRunOutcomeSweep;
 use ou_ai::code_fix::pull_request_opener::CodeHosts;
 use ou_ai::code_fix::pull_request_sync::PullRequestSync;
+use ou_ai::governance::MAX_AI_RUN_TIME_LIMIT_IN_MINUTES;
 use ou_ai::llm_connections::chat_import::ChatSpanImporter;
 use ou_ai::llm_connections::read::LLM_CONNECTION_PULL_DUE_JOB;
 use ou_ai::{execute_queued_ai_run, ProjectLlm, QueuedRunServices};
@@ -20,8 +21,7 @@ use ou_db_pg::PgService;
 use ou_domain_incidents::postmortem_drafts::PostmortemDrafter;
 use ou_workers::catalog::{DomainJobExecutor, JobExecutionResult, JobSpec};
 use ou_workers::consumers::ai_investigation::{
-    hand_back_ai_run, is_hand_back_allowed, AI_INVESTIGATION_HANDLER_NAME,
-    RUN_AI_INVESTIGATION_JOB_NAME,
+    hand_back_ai_run, AI_INVESTIGATION_HANDLER_NAME, RUN_AI_INVESTIGATION_JOB_NAME,
 };
 use ou_workers::cron::{HandlerError, WorkerJobContext, WorkerJobHandler};
 use ou_workers::queues::QueueName;
@@ -532,6 +532,11 @@ impl DomainJobExecutor for SyncPullRequestStatesExecutor {
     }
 }
 
+/// The longest one job may be at a run. A run ends by its own time limit, which a project may set
+/// to a day, and then posts what it found: this only ends a job that would never end by itself.
+/// The queue's lock is no such limit, as the worker renews it for as long as it works.
+const RUN_JOB_TIMEOUT_MS: u64 = 2 * MAX_AI_RUN_TIME_LIMIT_IN_MINUTES * 60 * 1_000;
+
 /// Registers the live `ou-ai`-backed `AIInvestigation` / `RunAIInvestigation`
 /// queue consumer on `runtime.dictionary()`, overriding `ou-workers`'s
 /// placeholder stub while preserving atomic claim, subject-lane exclusion,
@@ -541,13 +546,6 @@ pub fn register_live_ai_investigation_consumer(
     services: QueuedRunServices,
     server_products: Option<ServerProducts>,
 ) {
-    let ai_timeout = u64::try_from(
-        QueueName::AIInvestigation
-            .policy()
-            .lock_duration
-            .as_millis(),
-    )
-    .ok();
     let consumer: Arc<dyn WorkerJobHandler> = Arc::new(LiveAiInvestigationConsumer {
         pool: services.pool.clone(),
         services,
@@ -555,12 +553,9 @@ pub fn register_live_ai_investigation_consumer(
         shutdown_begun: runtime.shutdown_begun(),
     });
     let dict = runtime.dictionary();
-    dict.register_handler(
-        AI_INVESTIGATION_HANDLER_NAME,
-        ai_timeout,
-        Arc::clone(&consumer),
-    );
-    dict.register_handler(RUN_AI_INVESTIGATION_JOB_NAME, ai_timeout, consumer);
+    for name in [AI_INVESTIGATION_HANDLER_NAME, RUN_AI_INVESTIGATION_JOB_NAME] {
+        dict.register_handler(name, Some(RUN_JOB_TIMEOUT_MS), Arc::clone(&consumer));
+    }
     runtime.also_work(QueueName::AIInvestigation);
 }
 
@@ -572,6 +567,26 @@ struct LiveAiInvestigationConsumer {
     /// The products switched off on this server: a run that works on one waits.
     server_products: Option<ServerProducts>,
     shutdown_begun: watch::Receiver<bool>,
+}
+
+impl LiveAiInvestigationConsumer {
+    /// Ends once the server shuts down and has handed the run back, for another server to begin it
+    /// anew. It never ends for a run that is no longer at work then: nobody else takes that one
+    /// up, so its last steps go on beside this (its report is posted, the rules that waited for it
+    /// are asked), for as long as the shutdown waits for the jobs that run. Nor does it for one
+    /// that is not handed back.
+    async fn handed_back_on_shutdown(&self, run_id: Uuid, attempt: i32, run_type: &str) {
+        let mut shutdown_begun = self.shutdown_begun.clone();
+        let _ = shutdown_begun.wait_for(|has_begun| *has_begun).await;
+        match hand_back_ai_run(&self.pool, run_id, attempt, run_type).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => {
+                tracing::error!(%run_id, "AI: could not hand a run back as the server shuts down: {error}");
+            }
+        }
+        std::future::pending().await
+    }
 }
 
 impl std::fmt::Debug for LiveAiInvestigationConsumer {
@@ -716,7 +731,7 @@ impl WorkerJobHandler for LiveAiInvestigationConsumer {
             let claimed = sqlx::query(
                 r#"UPDATE "AIRun"
                    SET "status" = 'Running',
-                       "startedAt" = COALESCE("startedAt", $2),
+                       "startedAt" = $2,
                        "lastHeartbeatAt" = $2,
                        "attemptCount" = COALESCE("attemptCount", 0) + 1,
                        "updatedAt" = $2
@@ -771,33 +786,18 @@ impl WorkerJobHandler for LiveAiInvestigationConsumer {
                 return Ok(());
             }
 
-            if is_hand_back_allowed(&run_type) {
-                let mut shutdown_rx = self.shutdown_begun.clone();
-                let wait_shutdown = async move {
-                    let _ = shutdown_rx.wait_for(|shutting_down| *shutting_down).await;
-                };
-                let interrupted_by_shutdown = tokio::select! {
-                    res = execute_queued_ai_run(
-                        &self.services,
-                        Some(rid),
-                        security_case_id,
-                        project_id_hint,
-                    ) => {
-                        if let Err(err) = res {
-                            tracing::warn!(%rid, error = %err, "AIInvestigation execution failed");
-                        }
-                        false
+            tokio::select! {
+                ended = execute_queued_ai_run(
+                    &self.services,
+                    Some(rid),
+                    security_case_id,
+                    project_id_hint,
+                ) => {
+                    if let Err(err) = ended {
+                        tracing::warn!(%rid, error = %err, "AIInvestigation execution failed");
                     }
-                    () = wait_shutdown => true,
-                };
-                if interrupted_by_shutdown {
-                    let _ = hand_back_ai_run(&self.pool, rid, attempt, &run_type).await?;
                 }
-            } else if let Err(err) =
-                execute_queued_ai_run(&self.services, Some(rid), security_case_id, project_id_hint)
-                    .await
-            {
-                tracing::warn!(%rid, error = %err, "AIInvestigation execution failed");
+                () = self.handed_back_on_shutdown(rid, attempt, &run_type) => {}
             }
             return Ok(());
         }
@@ -1061,18 +1061,31 @@ mod tests {
             .bind(run_active)
             .execute(&pool)
             .await?;
-        let tx_clone = tx.clone();
-        let hold_ctx = WorkerJobContext::new(
-            "RunAIInvestigation",
-            QueueName::AIInvestigation,
-            json!({ "runId": run_queued.to_string(), "holdUntilShutdown": true }),
-            JobDeadline::with_timeout(std::time::Duration::from_secs(10)),
-        );
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            let _ = tx_clone.send(true);
-        });
-        consumer.run(hold_ctx).await?;
+        // Handed back and claimed again, its start is that of the new claim: it reads all anew.
+        let mut starts = Vec::new();
+        for _ in 0..2 {
+            let _ = tx.send(false);
+            let tx_clone = tx.clone();
+            let hold_ctx = WorkerJobContext::new(
+                "RunAIInvestigation",
+                QueueName::AIInvestigation,
+                json!({ "runId": run_queued.to_string(), "holdUntilShutdown": true }),
+                JobDeadline::with_timeout(std::time::Duration::from_secs(10)),
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let _ = tx_clone.send(true);
+            });
+            consumer.run(hold_ctx).await?;
+            let started: chrono::DateTime<Utc> = sqlx::query_scalar(
+                r#"SELECT "startedAt" FROM "AIRun" WHERE "_id" = $1 AND "status" = 'Queued'"#,
+            )
+            .bind(run_queued)
+            .fetch_one(&pool)
+            .await?;
+            starts.push(started);
+        }
+        assert!(starts[0] < starts[1], "{starts:?}");
         // Shutdown active skips claiming immediately
         let shut_ctx = WorkerJobContext::new(
             "RunAIInvestigation",
@@ -1132,3 +1145,7 @@ mod tests {
 #[cfg(test)]
 #[path = "ai_executors_error_tests.rs"]
 mod ai_executors_error_tests;
+
+#[cfg(test)]
+#[path = "ai_run_time_tests.rs"]
+mod ai_run_time_tests;

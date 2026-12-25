@@ -4,6 +4,7 @@
 mod keypad_links_and_timeline;
 mod pass_on_and_escalation;
 mod reads_keypad_and_links;
+mod schedule_reach;
 mod schedules_and_engine;
 mod test_pages_and_permissions;
 
@@ -31,6 +32,7 @@ use ou_domain_incidents::escalation::{
     UserOnCallLogRecord, UserOnCallLogTimelineRecord,
 };
 use ou_domain_incidents::page_links::{is_valid_page_link_token, sign_page_link_token};
+use ou_domain_incidents::readiness::PersonReadiness;
 use ou_domain_incidents::schedule_layers_save::unchanged_request;
 use ou_domain_incidents::schedule_math::ScheduleLayersState;
 use ou_domain_incidents::schedule_math::{
@@ -477,6 +479,36 @@ impl World {
         Ok(())
     }
 
+    /// A person with a method, and a rule of theirs for each kind of page and each severity.
+    async fn ready(&self, user_id: &str) -> TestResult {
+        self.readiness(user_id).await?;
+        let mut profile = self
+            .store
+            .get_user_readiness(PROJ, user_id)
+            .await?
+            .ok_or("the person's readiness")?;
+        for page in &mut profile.coverage {
+            page.has_rule = true;
+        }
+        self.store.upsert_user_readiness(profile).await?;
+        Ok(())
+    }
+
+    /// A person whose one method was never verified: nothing can page them.
+    async fn unreachable(&self, user_id: &str) -> TestResult {
+        self.readiness(user_id).await?;
+        let mut profile = self
+            .store
+            .get_user_readiness(PROJ, user_id)
+            .await?
+            .ok_or("the person's readiness")?;
+        for method in &mut profile.methods {
+            method.is_verified = false;
+        }
+        self.store.upsert_user_readiness(profile).await?;
+        Ok(())
+    }
+
     /// A holiday calendar read from `url`, never read yet.
     async fn calendar(&self, url: Option<&str>) -> TestResult {
         self.store
@@ -821,11 +853,11 @@ async fn lines_of(
         .collect())
 }
 
-/// A level none of whose pages was delivered, ten minutes of its wait left.
-fn undelivered(rule_id: &str) -> NotDeliveredLevel {
+/// The level that `run` is on, none of whose pages was delivered.
+fn undelivered(run: &ExecutionLogRecord) -> NotDeliveredLevel {
     NotDeliveredLevel {
-        rule_id: rule_id.to_string(),
-        wait_ends_at: Utc::now() + Duration::minutes(10),
+        place: run.place(),
+        is_escalated: false,
     }
 }
 

@@ -1,10 +1,9 @@
 //! In-memory [`BaseModelStore`] implementation for workflow tests and testkit fixtures.
 
 use super::*;
-use base64::Engine as _;
+use ou_base_api::record_not_found;
 use parking_lot::Mutex;
 use std::collections::BTreeSet;
-use uuid::Uuid;
 
 /// Thread-safe in-memory `BaseModelStore` enforcing project isolation and private-record refusal
 /// (for tests).
@@ -14,6 +13,10 @@ pub struct InMemoryBaseModelStore {
     records: Mutex<BTreeMap<(String, String), Map<String, Value>>>,
     /// Set of `(table_name, id)` explicitly flagged as private (or linked to private records).
     private_ids: Mutex<BTreeSet<(String, String)>>,
+    /// What a read of the files the Markdown of a record shows answers, by the record's ID.
+    markdown_files: Mutex<BTreeMap<Uuid, MarkdownFiles>>,
+    /// What a read of the files a record holds answers, by the record's ID.
+    attachments: Mutex<BTreeMap<Uuid, RecordAttachments>>,
 }
 
 impl InMemoryBaseModelStore {
@@ -40,6 +43,17 @@ impl InMemoryBaseModelStore {
         self.records
             .lock()
             .insert((table_name.to_string(), id.to_string()), fields);
+    }
+
+    /// Has a read of the files the Markdown of the record `id` shows answer `files`. How they are
+    /// read and chosen is the database's to test.
+    pub fn seed_markdown_files(&self, id: Uuid, files: MarkdownFiles) {
+        self.markdown_files.lock().insert(id, files);
+    }
+
+    /// Has a read of the files the record `id` holds answer `files`.
+    pub fn seed_attachments(&self, id: Uuid, files: RecordAttachments) {
+        self.attachments.lock().insert(id, files);
     }
 
     fn matches_query(record: &Map<String, Value>, query: &Map<String, Value>) -> bool {
@@ -88,6 +102,58 @@ impl InMemoryBaseModelStore {
     }
 }
 
+/// Moves the record that `row`, a new row of a state timeline, is about to the row's state,
+/// as the database's hooks do.
+fn move_record(
+    records: &mut BTreeMap<(String, String), Map<String, Value>>,
+    table_name: &str,
+    row: &Map<String, Value>,
+) {
+    let (table, record_id, state_id, current) = match table_name {
+        "IncidentStateTimeline" => (
+            "Incident",
+            "incidentId",
+            "incidentStateId",
+            "currentIncidentStateId",
+        ),
+        "AlertStateTimeline" => ("Alert", "alertId", "alertStateId", "currentAlertStateId"),
+        _ => return,
+    };
+    let id = row.get(record_id).and_then(Value::as_str);
+    let key = (table.to_string(), id.unwrap_or_default().to_string());
+    if let (Some(record), Some(state)) = (records.get_mut(&key), row.get(state_id)) {
+        record.insert(current.to_string(), state.clone());
+    }
+}
+
+/// `record` with the related records whose fields `select` names, as a database joins them.
+fn joined(
+    records: &BTreeMap<(String, String), Map<String, Value>>,
+    table_name: &str,
+    record: &Map<String, Value>,
+    select: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let mut joined = record.clone();
+    let relations = ou_db_pg::find_table(table_name).map(PgTableDescriptor::relations);
+    for relation in relations.unwrap_or_default() {
+        let name = relation.property_name;
+        if !select.is_some_and(|select| select.get(name).is_some_and(Value::is_object)) {
+            continue;
+        }
+        let id = relation
+            .join_column
+            .and_then(|column| record.get(column)?.as_str());
+        let related = id.and_then(|id| {
+            let key = (relation.target_table.to_string(), id.to_string());
+            records.get(&key)
+        });
+        if let Some(related) = related {
+            joined.insert(name.to_string(), Value::Object(related.clone()));
+        }
+    }
+    joined
+}
+
 #[async_trait]
 impl BaseModelStore for InMemoryBaseModelStore {
     async fn is_private_record(&self, table_name: &str, record_id: &str) -> bool {
@@ -130,9 +196,9 @@ impl BaseModelStore for InMemoryBaseModelStore {
             "projectId".to_string(),
             Value::String(project_id.to_string()),
         );
-        self.records
-            .lock()
-            .insert((table_name.to_string(), id), data.clone());
+        let mut records = self.records.lock();
+        records.insert((table_name.to_string(), id), data.clone());
+        move_record(&mut records, table_name, &data);
         Ok(Value::Object(data))
     }
 
@@ -141,7 +207,7 @@ impl BaseModelStore for InMemoryBaseModelStore {
         table_name: &str,
         principal: &RunPrincipal,
         query: &Map<String, Value>,
-        _select: Option<&Map<String, Value>>,
+        select: Option<&Map<String, Value>>,
         limit: usize,
     ) -> Result<Vec<Value>, WorkflowError> {
         let project_id = principal.project_id.as_str();
@@ -161,7 +227,8 @@ impl BaseModelStore for InMemoryBaseModelStore {
                 continue;
             }
             if Self::matches_query(rec, query) {
-                results.push(Value::Object(rec.clone()));
+                let joined = joined(&records, table_name, rec, select);
+                results.push(Value::Object(joined));
                 if results.len() >= limit {
                     break;
                 }
@@ -176,35 +243,27 @@ impl BaseModelStore for InMemoryBaseModelStore {
         principal: &RunPrincipal,
         query: &Map<String, Value>,
         data: &Map<String, Value>,
+        skip: usize,
         limit: usize,
     ) -> Result<usize, WorkflowError> {
         let project_id = principal.project_id.as_str();
         let priv_set = self.private_ids.lock().clone();
         let mut records = self.records.lock();
+        let matching = records.iter_mut().filter(|((tbl, id), rec)| {
+            tbl == table_name
+                && rec.get("projectId").and_then(Value::as_str) == Some(project_id)
+                && !priv_set.contains(&(tbl.clone(), id.clone()))
+                && rec.get("isPrivate").and_then(Value::as_bool) != Some(true)
+                && Self::matches_query(rec, query)
+        });
         let mut updated = 0;
-        for ((tbl, id), rec) in records.iter_mut() {
-            if tbl != table_name {
-                continue;
-            }
-            if rec.get("projectId").and_then(Value::as_str) != Some(project_id) {
-                continue;
-            }
-            if priv_set.contains(&(tbl.clone(), id.clone()))
-                || rec.get("isPrivate").and_then(Value::as_bool) == Some(true)
-            {
-                continue;
-            }
-            if Self::matches_query(rec, query) {
-                for (k, v) in data {
-                    if k != "_id" && k != "projectId" {
-                        rec.insert(k.clone(), v.clone());
-                    }
-                }
-                updated += 1;
-                if updated >= limit {
-                    break;
+        for (_, rec) in matching.skip(skip).take(limit) {
+            for (k, v) in data {
+                if k != "_id" && k != "projectId" {
+                    rec.insert(k.clone(), v.clone());
                 }
             }
+            updated += 1;
         }
         Ok(updated)
     }
@@ -214,6 +273,7 @@ impl BaseModelStore for InMemoryBaseModelStore {
         table_name: &str,
         principal: &RunPrincipal,
         query: &Map<String, Value>,
+        skip: usize,
         limit: usize,
     ) -> Result<usize, WorkflowError> {
         let project_id = principal.project_id.as_str();
@@ -228,6 +288,7 @@ impl BaseModelStore for InMemoryBaseModelStore {
                     && rec.get("isPrivate").and_then(Value::as_bool) != Some(true)
                     && Self::matches_query(rec, query)
             })
+            .skip(skip)
             .take(limit)
             .map(|(k, _)| k.clone())
             .collect();
@@ -387,47 +448,24 @@ impl BaseModelStore for InMemoryBaseModelStore {
         Ok(found)
     }
 
-    async fn load_file_by_id(
+    async fn markdown_files(
         &self,
-        project_id: &str,
-        file_id: &str,
-    ) -> Result<Option<StoredWorkflowFile>, WorkflowError> {
-        let records = self.records.lock();
-        for ((tbl, id), rec) in records.iter() {
-            if tbl == "File" && id.eq_ignore_ascii_case(file_id) {
-                if let Some(file_proj) = rec.get("projectId").and_then(Value::as_str) {
-                    if !file_proj.eq_ignore_ascii_case(project_id) {
-                        return Ok(None);
-                    }
-                }
-                return Ok(Some(stored_file_from_record(id, rec)));
-            }
-        }
-        Ok(None)
+        table: &'static PgTableDescriptor,
+        _principal: &RunPrincipal,
+        record_id: Uuid,
+    ) -> Result<MarkdownFiles, WorkflowError> {
+        let seeded = self.markdown_files.lock().get(&record_id).cloned();
+        seeded.ok_or_else(|| WorkflowError::NotFound(record_not_found(table).to_string()))
     }
 
-    async fn load_file_by_access_token(
+    async fn attachments(
         &self,
-        project_id: &str,
-        access_token: &str,
-    ) -> Result<Option<StoredWorkflowFile>, WorkflowError> {
-        let records = self.records.lock();
-        for ((tbl, id), rec) in records.iter() {
-            if tbl == "File"
-                && rec
-                    .get("accessToken")
-                    .and_then(Value::as_str)
-                    .is_some_and(|tok| tok == access_token)
-            {
-                if let Some(file_proj) = rec.get("projectId").and_then(Value::as_str) {
-                    if !file_proj.eq_ignore_ascii_case(project_id) {
-                        return Ok(None);
-                    }
-                }
-                return Ok(Some(stored_file_from_record(id, rec)));
-            }
-        }
-        Ok(None)
+        table: &'static PgTableDescriptor,
+        _principal: &RunPrincipal,
+        record_id: Uuid,
+    ) -> Result<RecordAttachments, WorkflowError> {
+        let seeded = self.attachments.lock().get(&record_id).cloned();
+        seeded.ok_or_else(|| WorkflowError::NotFound(record_not_found(table).to_string()))
     }
 
     async fn find_or_create_project_label(
@@ -466,33 +504,5 @@ impl BaseModelStore for InMemoryBaseModelStore {
         );
         records.insert(("Label".to_string(), id.clone()), rec);
         Ok(Some(id))
-    }
-}
-
-fn stored_file_from_record(id: &str, rec: &Map<String, Value>) -> StoredWorkflowFile {
-    let name = rec
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or("file")
-        .to_string();
-    let mime_type = rec
-        .get("fileType")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let bytes = rec
-        .get("file")
-        .and_then(Value::as_str)
-        .map(|s| {
-            base64::engine::general_purpose::STANDARD
-                .decode(s)
-                .unwrap_or_else(|_| s.as_bytes().to_vec())
-        })
-        .unwrap_or_default();
-    StoredWorkflowFile {
-        id: id.to_string(),
-        name,
-        mime_type,
-        bytes,
     }
 }

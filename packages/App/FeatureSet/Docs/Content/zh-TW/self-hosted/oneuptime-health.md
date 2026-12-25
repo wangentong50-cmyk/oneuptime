@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse 沒有回應
 
-ClickHouse 保存日誌、指標、追蹤和監測器結果。在它沒有回應期間，這些都不會被儲存。常見的原因：它的容器或 Pod 已停止、它的磁碟已滿，或它的記憶體不足。
+ClickHouse 保存日誌、指標、追蹤和監測器結果。在它沒有回應期間，這些都不會被儲存。日誌、指標和追蹤的監測器會等待它恢復。其他所有監測器、事件和待命呼叫會繼續執行。OneUptime 在沒有它時也能啟動，並在它一回應時就開始使用。常見的原因：它的容器或 Pod 已停止、它的磁碟已滿，或它的記憶體不足。
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey 沒有回應
 
-Valkey 存放 OneUptime 的快取、速率限制計數器和鎖定，並傳遞即時更新。在它沒有回應期間，即時更新會停止，而且由於無法計算嘗試次數，任何人都無法登入。監測器、待命呼叫和其他背景工作會繼續執行。常見的原因：它的容器或 Pod 已停止、它的記憶體不足，或 OneUptime 連線時使用的密碼不是 Valkey 的密碼。
+Valkey 存放 OneUptime 的快取、速率限制計數器和鎖定，並傳遞即時更新。在它沒有回應期間，即時更新會停止，而且由於無法計算嘗試次數，任何人都無法登入。監測器、待命呼叫和其他背景工作會繼續執行。OneUptime 在沒有它時也能啟動，並在它一回應時就開始使用。常見的原因：它的容器或 Pod 已停止、它的記憶體不足，或 OneUptime 連線時使用的密碼不是 Valkey 的密碼。
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 設定 `DATABASE_SSL_REJECT_UNAUTHORIZED=true`，除非 PostgreSQL 的憑證由公開 CA 簽署，否則請把簽署它的 CA 放在 `DATABASE_SSL_CA` 中，然後執行 `npm start`。當憑證未通過時，OneUptime 不會連線，而應用程式的日誌會說明原因：
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 查看應用程式從你的 values 得到什麼：
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 設定 `externalPostgres.ssl.verify: true`，除非 PostgreSQL 的憑證由公開 CA 簽署，否則請把簽署它的 CA 放在 `externalPostgres.ssl.ca` 中，然後執行 `helm upgrade`。當憑證未通過時，OneUptime 不會連線，而應用程式和 migrate Job 的日誌會說明原因：
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ kubectl exec my-oneuptime-valkey-0 -c valkey -- date -u
 
 探測器無法傳送原生 ICMP ping，因此 Ping 監測器會改用備援方式或失敗。探測器需要 `NET_RAW` 功能，或包含其使用者的 `net.ipv4.ping_group_range`。
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-OneUptime 的探測器 `probe-1` 和 `probe-2` 已獲得 `NET_RAW`。你自己執行的探測器：在它的 `docker run` 中加上 `--cap-add NET_RAW`，或在它的 Compose 服務中加上 `cap_add: [NET_RAW]`。
+OneUptime 的探測器 `probe-1` 和 `probe-2` 已獲得 `NET_RAW`。如果該結果提到 `no-new-privileges`，表示你的 Compose 檔案比探測器的映像檔舊：執行 `npm run update`，它會把兩者更新到同一版本。你自己執行的探測器：在它的 `docker run` 中加上 `--cap-add NET_RAW`，或在它的 Compose 服務中加上 `cap_add: [NET_RAW]`。
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-chart 會給它的探測器 `NET_RAW`。丟棄它的 Pod Security 准入層級或原則會讓 ping 無法運作：請為探測器的 Pod 允許它，或在 Pod 的安全性內容中把 sysctl `net.ipv4.ping_group_range` 設為 `0 2147483647`。
+chart 會給它的探測器 `NET_RAW`，並把其 Pod 的 sysctl `net.ipv4.ping_group_range` 設為 `0 2147483647`，因此即使原則移除了該功能，它們也能傳送 ping。如果探測器仍然無法傳送 ping，請在 Helm 值的 `probes.<name>.podSecurityContext.sysctls` 中加入這個 sysctl：在那裡設定的清單會取代 chart 的清單。
 :::
 
 ### 探測器合成瀏覽器

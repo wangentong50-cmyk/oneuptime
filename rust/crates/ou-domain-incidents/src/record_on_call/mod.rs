@@ -4,8 +4,9 @@
 //! Mirrors Node's `IncidentService` / `AlertService` / `IncidentEpisodeService` /
 //! `AlertEpisodeService` on-call rule evaluation and `executeOnCallDutyPoliciesAsync`:
 //!
-//! 1. Verifies the record starts `Open` (already acknowledged, resolved, or deleted records do not
-//!    page on call, matching `StartingStageUtil.pagesOnCall`).
+//! 1. Verifies the record starts `Open` (`StartingStageUtil.pagesOnCall`). One that is created
+//!    already acknowledged or resolved pages nobody and says so in its feed; one that somebody
+//!    took since, or that is gone, is left alone.
 //! 2. Collects all `onCallDutyPolicies` already attached to the record via its M2M join table.
 //! 3. Evaluates enabled project on-call rules (`IncidentOnCallRule`, `AlertOnCallRule`,
 //!    `IncidentEpisodeOnCallRule`, `AlertEpisodeOnCallRule`) — supporting both structured
@@ -32,20 +33,24 @@ use crate::paging_feed::runs::{tell_run, tell_runs_created};
 use crate::paging_feed::{PagingFeedDeps, RunFeedNews};
 use crate::pg::pg_err;
 use crate::pg::PgOnCallStore;
-use crate::policy_runs::acknowledgement_clocks::start_clocks_of_record;
+use crate::policy_runs::acknowledgement_clocks::{start_clocks_of_record, stop_clocks_of_record};
 use crate::policy_runs::ai_holds::{
     release_ai_holds_now, AiHeldRecordKind, AI_HOLD_HANDED_OFF, AI_HOLD_HOLDING,
 };
 use crate::policy_runs::execute_pending::{
     read_record_lifecycle_state, PendingRecordKind, RecordLifecycleState,
 };
-use crate::rules::{load_state_definitions, AskedRecord, MonitorRuleInfo};
+use crate::policy_runs::page_endings::{page_ended_message, ENDS_ONLY_BY_ANSWER_SQL};
+use crate::policy_runs::run_starter::RunStarterRelay;
+use crate::rule_entries::{tell_policies_paged, RuleOccasion, RulesThatRan};
+use crate::rules::{load_state_definitions, AskedRecord, MonitorRuleInfo, RuleRecordKind};
 use crate::state::{
     is_acknowledged_among, is_resolved_among, DomainClock, DomainError, ManualClock,
     NotificationDispatcher, OnCallRuleKind, OnCallRuleRecord, OnCallStore,
     RecordingNotificationDispatcher, SystemClock,
 };
 use chrono::{DateTime, Utc};
+use ou_db_pg::PgService;
 use ou_runtime::app_metrics::notification::TriggerType;
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -53,20 +58,29 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod changes;
+mod created_handled;
 mod follow_up;
+mod incident_changes;
 mod owner_changes;
 mod quiet_alerts;
+mod reopened_episodes;
 mod rules;
 #[cfg(test)]
 mod tests;
 
+use changes::one_run_of_rules_at_a_time;
+pub(crate) use changes::{queue_pages_of_new_texts, Changed, RecordChange};
+use created_handled::created_handled_as;
+pub(crate) use created_handled::tell_that_no_one_was_paged;
 pub use follow_up::FollowUpPaging;
-pub(crate) use owner_changes::{alert_owners_changed, NewAlert};
+pub(crate) use owner_changes::{is_being_created, is_noted_in_create, NewAlert};
 pub(crate) use quiet_alerts::{is_paged_by_episode, leave_paging_to_episode};
+pub(crate) use reopened_episodes::schedule_on_call_policies_of_reopened_episode;
 use rules::{
     attach_rule_responder_policies, load_already_started_policy_ids, load_attached_policy_ids,
-    load_enabled_on_call_rules, load_policy_archive_flags, load_record_snapshot,
-    rule_matches_record, stamp_on_call_policies_started,
+    load_enabled_on_call_rules, load_grouping_rule_policy_ids, load_policy_archive_flags,
+    load_record_snapshot, rule_matches_record, stamp_on_call_policies_started,
 };
 /// Prefix written on a waiting run that reached nobody and is waiting for a schedule's on-call
 /// hours to begin (`ON_CALL_POLICY_RUN_WAITING_FOR_ON_CALL_HOURS_MESSAGE_START`, `#12654`).
@@ -91,6 +105,75 @@ pub struct ScheduledRecordPolicies {
     pub immediate_execution_log_ids: Vec<Uuid>,
     /// How many of the policies are still to be started: their runs could not be written.
     pub not_started: usize,
+    /// What the record's on-call rules did, for its feed ([`tell_on_call_rules`]).
+    pub rules_did: OnCallRulesDid,
+    /// The record was created already acknowledged or resolved, so that none of its policies
+    /// runs. Its feed says so ([`tell_that_no_one_was_paged`]).
+    pub(crate) created_handled_as: Option<RecordLifecycleState>,
+}
+
+/// What a record's on-call rules did to it (`createRuleExecutedFeedItem` of Node's engines).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OnCallRulesDid {
+    /// The rules that did it, newest first: each that names a policy no newer one does.
+    rule_names: Vec<String>,
+    /// The policies they put on the record.
+    attached_policy_ids: Vec<Uuid>,
+    /// The policies they page as observers, which are not on the record.
+    observer_policy_ids: Vec<Uuid>,
+}
+
+/// Of the rules `matched`, newest first, the names of those that did something about the policies
+/// that `are_paged` now: each that names one of them and no newer one does.
+fn rules_that_did<'a>(
+    matched: impl IntoIterator<Item = &'a LoadedOnCallRule>,
+    are_paged: impl Fn(&Uuid) -> bool,
+) -> Vec<String> {
+    let mut named: HashSet<Uuid> = HashSet::new();
+    let mut rule_names: Vec<String> = Vec::new();
+    for rule in matched {
+        let named_before = named.len();
+        named.extend(rule.policy_ids.iter().filter(|id| are_paged(id)));
+        if named.len() > named_before {
+            rule_names.push(rule.name.clone());
+        }
+    }
+    rule_names
+}
+
+/// Says in a record's feed what its on-call rules did, before its runs say that they started.
+pub(crate) async fn tell_on_call_rules(
+    pool: &PgPool,
+    service: &PgService,
+    kind: TriggeredRecordKind,
+    record: (Uuid, Uuid),
+    did: &OnCallRulesDid,
+) {
+    tell_rules_of(pool, service, kind, record, RuleOccasion::Asked, did).await;
+}
+
+async fn tell_rules_of(
+    pool: &PgPool,
+    service: &PgService,
+    kind: TriggeredRecordKind,
+    record: (Uuid, Uuid),
+    occasion: RuleOccasion,
+    did: &OnCallRulesDid,
+) {
+    let kind = match kind {
+        TriggeredRecordKind::Incident => RuleRecordKind::Incident,
+        TriggeredRecordKind::Alert => RuleRecordKind::Alert,
+        TriggeredRecordKind::IncidentEpisode => RuleRecordKind::IncidentEpisode,
+        TriggeredRecordKind::AlertEpisode => RuleRecordKind::AlertEpisode,
+        TriggeredRecordKind::TestPage => return,
+    };
+    let oldest_first = did.rule_names.iter().rev().cloned().collect();
+    let ran = RulesThatRan::new(kind, record, occasion, oldest_first);
+    let policies = (
+        did.attached_policy_ids.as_slice(),
+        did.observer_policy_ids.as_slice(),
+    );
+    tell_policies_paged(pool, service, &ran, policies).await;
 }
 
 /// The kind of record a policy run pages about, as `notification.trigger.type` names it. A test
@@ -333,7 +416,8 @@ pub(crate) async fn schedule_on_call_policies_for_new_record(
 ) -> Result<ScheduledRecordPolicies, DomainError> {
     let clock: Arc<dyn DomainClock> = Arc::new(SystemClock);
     let record = (project_id, record_id);
-    schedule_on_call_policies_with_clock(pool, kind, record, creator, clock, false).await
+    schedule_on_call_policies_with_clock(pool, kind, record, creator, clock, Occasion::Created)
+        .await
 }
 
 /// Same as [`schedule_on_call_policies_for_record`], pinned to `now` for deterministic tests
@@ -347,7 +431,19 @@ pub async fn schedule_on_call_policies_for_record_at(
 ) -> Result<ScheduledRecordPolicies, DomainError> {
     let clock: Arc<dyn DomainClock> = Arc::new(ManualClock::new(now));
     let record = (project_id, record_id);
-    schedule_on_call_policies_with_clock(pool, kind, record, None, clock, false).await
+    schedule_on_call_policies_with_clock(pool, kind, record, None, clock, Occasion::Created).await
+}
+
+/// What has a record's policies start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Occasion {
+    /// It was created.
+    Created,
+    /// It was created, and pages nobody: its episode pages for it, or somebody had it in hand
+    /// already. Its policies are found and count as started, and none of them runs.
+    PagesNobody,
+    /// Its grouping rule opened it again at this moment. What ran before does not count.
+    Reopened(DateTime<Utc>),
 }
 
 struct RecordScheduleContext<'a> {
@@ -362,7 +458,8 @@ struct RecordScheduleContext<'a> {
 }
 
 struct CollectedRecordPolicies {
-    matched_rule_ids: Vec<Uuid>,
+    /// The rules that match it, newest first.
+    matched_rules: Vec<LoadedOnCallRule>,
     /// Those of the responder policies that only a rule adds, not on the record yet.
     rule_added_responders: Vec<Uuid>,
     responder_policy_ids: Vec<Uuid>,
@@ -370,11 +467,37 @@ struct CollectedRecordPolicies {
     hold_by_policy: HashMap<Uuid, PolicyHoldState>,
 }
 
+/// The policies that are the record's own: they always page right away. The ones that on-call
+/// rules added when an episode opened are on it too by the time it is opened again, and wait as
+/// their rules, `matched`, say, unless its grouping rule names them itself.
+async fn direct_policies_of_record(
+    ctx: &RecordScheduleContext<'_>,
+    occasion: Occasion,
+    matched: &[LoadedOnCallRule],
+) -> Result<Vec<Uuid>, DomainError> {
+    let mut attached = load_attached_policy_ids(ctx.pool, ctx.spec, ctx.record_id).await?;
+    if matches!(occasion, Occasion::Reopened(_)) {
+        let own = load_grouping_rule_policy_ids(ctx.pool, ctx.spec, ctx.record_id).await?;
+        let is_added = |policy: &Uuid| {
+            matched
+                .iter()
+                .any(|rule| !rule.page_as_observers && rule.policy_ids.contains(policy))
+        };
+        attached.retain(|policy| own.contains(policy) || !is_added(policy));
+    }
+    Ok(attached)
+}
+
 async fn collect_policies_for_record(
     ctx: &RecordScheduleContext<'_>,
+    occasion: Occasion,
 ) -> Result<CollectedRecordPolicies, DomainError> {
-    // 1. Direct policies already attached via M2M join table (direct policies always page right away).
-    let direct_policies = load_attached_policy_ids(ctx.pool, ctx.spec, ctx.record_id).await?;
+    let mut matched_rules = load_enabled_on_call_rules(ctx.pool, ctx.spec, ctx.project_id).await?;
+    matched_rules
+        .retain(|rule| !rule.policy_ids.is_empty() && rule_matches_record(rule, ctx.snapshot));
+
+    // 1. The record's own policies.
+    let direct_policies = direct_policies_of_record(ctx, occasion, &matched_rules).await?;
     let mut responder_seen: HashSet<Uuid> = HashSet::new();
     let mut responder_policy_ids: Vec<Uuid> = Vec::new();
     let mut hold_by_policy: HashMap<Uuid, PolicyHoldState> = HashMap::new();
@@ -385,9 +508,8 @@ async fn collect_policies_for_record(
         hold_by_policy.insert(pid, PolicyHoldState::RightAway);
     }
 
-    // 2. Evaluate enabled project on-call rules and collect matching responder/observer policies.
-    let loaded_rules = load_enabled_on_call_rules(ctx.pool, ctx.spec, ctx.project_id).await?;
-    let rule_records_by_id: HashMap<Uuid, OnCallRuleRecord> = if loaded_rules.is_empty() {
+    // 2. The responder and observer policies of the on-call rules that match it.
+    let rule_records_by_id: HashMap<Uuid, OnCallRuleRecord> = if matched_rules.is_empty() {
         HashMap::new()
     } else {
         ctx.oncall_store
@@ -398,20 +520,11 @@ async fn collect_policies_for_record(
             .collect()
     };
 
-    let mut matched_rule_ids: Vec<Uuid> = Vec::new();
     let mut rule_added_responders: Vec<Uuid> = Vec::new();
     let mut observer_seen: HashSet<Uuid> = HashSet::new();
     let mut observer_policy_ids: Vec<Uuid> = Vec::new();
 
-    for rule in &loaded_rules {
-        if rule.policy_ids.is_empty() {
-            continue;
-        }
-        if !rule_matches_record(rule, ctx.snapshot) {
-            continue;
-        }
-        matched_rule_ids.push(rule.id);
-
+    for rule in &matched_rules {
         let working_hours_hold = match rule_records_by_id.get(&rule.id) {
             Some(rule_rec) => {
                 ctx.engine
@@ -449,7 +562,7 @@ async fn collect_policies_for_record(
                         project_id = %ctx.project_id,
                         record_id = %ctx.record_id,
                         rule_id = %rule.id,
-                        code = %code,
+                        reason_code = %code,
                         reason = %reason,
                         "AI first-responder hold skipped; paging immediately"
                     );
@@ -500,7 +613,7 @@ async fn collect_policies_for_record(
     observer_policy_ids.retain(|pid| !responder_seen.contains(pid));
 
     Ok(CollectedRecordPolicies {
-        matched_rule_ids,
+        matched_rules,
         rule_added_responders,
         responder_policy_ids,
         observer_policy_ids,
@@ -522,7 +635,7 @@ async fn schedule_single_candidate_policy(
     is_observer_page: bool,
     is_archived: bool,
     hold_state: PolicyHoldState,
-) -> Result<PolicyScheduled, DomainError> {
+) -> PolicyScheduled {
     let project_id_str = ctx.project_id.to_string();
     let record_id_str = ctx.record_id.to_string();
 
@@ -556,12 +669,24 @@ async fn schedule_single_candidate_policy(
             is_observer_page,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         };
-        ctx.oncall_store.upsert_execution_log(archived_log).await?;
-        return Ok(PolicyScheduled::Run {
-            id: log_id,
-            is_immediate: false,
-        });
+        return match ctx.oncall_store.upsert_execution_log(archived_log).await {
+            Ok(_) => PolicyScheduled::Run {
+                id: log_id,
+                is_immediate: false,
+            },
+            Err(error) => {
+                tracing::error!(
+                    record_id = %ctx.record_id,
+                    policy_id = %pid,
+                    %error,
+                    "The run that says a policy is archived could not be written"
+                );
+                PolicyScheduled::NotStarted
+            }
+        };
     }
 
     let hold_pair = hold_state.as_hold_until();
@@ -607,12 +732,12 @@ async fn schedule_single_candidate_policy(
                         );
                     }
                 }
-                return Ok(PolicyScheduled::Run {
+                return PolicyScheduled::Run {
                     id: log_uuid,
                     is_immediate: hold_until.is_none(),
-                });
+                };
             }
-            Ok(PolicyScheduled::NotStarted)
+            PolicyScheduled::NotStarted
         }
         Err(err) => {
             tracing::error!(
@@ -630,30 +755,44 @@ async fn schedule_single_candidate_policy(
                 is_observer_page,
                 trigger_type_of(ctx.spec.kind),
             );
-            Ok(PolicyScheduled::NotStarted)
+            PolicyScheduled::NotStarted
         }
     }
 }
 
-/// `is_left_to_episode`: the policies are found and count as started, and none of them runs.
 async fn schedule_on_call_policies_with_clock(
     pool: &PgPool,
     kind: TriggeredRecordKind,
     (project_id, record_id): (Uuid, Uuid),
     creator: Option<Uuid>,
     clock: Arc<dyn DomainClock>,
-    is_left_to_episode: bool,
+    occasion: Occasion,
 ) -> Result<ScheduledRecordPolicies, DomainError> {
     let Some(spec) = RecordOnCallSpec::for_kind(kind) else {
         return Ok(ScheduledRecordPolicies::default());
     };
+    let _until_all_is_written = one_run_of_rules_at_a_time(kind, record_id).await;
 
-    // Only records starting Open page on call (`StartingStageUtil.pagesOnCall`).
-    let lifecycle =
-        read_record_lifecycle_state(pool, project_id, spec.pending_kind, record_id).await?;
-    if lifecycle != RecordLifecycleState::Open {
+    // Only a record that starts open pages on call (`StartingStageUtil.pagesOnCall`).
+    let state = read_record_lifecycle_state(pool, project_id, spec.pending_kind, record_id).await?;
+    if state == RecordLifecycleState::Deleted {
         return Ok(ScheduledRecordPolicies::default());
     }
+    let created_handled_as = match occasion {
+        // How it was created is over.
+        Occasion::Reopened(_) => None,
+        Occasion::Created | Occasion::PagesNobody => {
+            created_handled_as(pool, spec, project_id, record_id, state).await?
+        }
+    };
+    let occasion = if created_handled_as.is_some() {
+        Occasion::PagesNobody
+    } else if state == RecordLifecycleState::Open {
+        occasion
+    } else {
+        // Somebody took it since.
+        return Ok(ScheduledRecordPolicies::default());
+    };
 
     let Some(mut snapshot) = load_record_snapshot(pool, spec, project_id, record_id).await? else {
         return Ok(ScheduledRecordPolicies::default());
@@ -679,11 +818,12 @@ async fn schedule_on_call_policies_with_clock(
         oncall_store: &oncall_store,
         engine: &engine,
     };
-    let collected = collect_policies_for_record(&ctx).await?;
+    let collected = collect_policies_for_record(&ctx, occasion).await?;
+    let matched_rule_ids = collected.matched_rules.iter().map(|rule| rule.id).collect();
 
     if collected.responder_policy_ids.is_empty() && collected.observer_policy_ids.is_empty() {
         return Ok(ScheduledRecordPolicies {
-            matched_rule_ids: collected.matched_rule_ids,
+            matched_rule_ids,
             ..ScheduledRecordPolicies::default()
         });
     }
@@ -699,21 +839,33 @@ async fn schedule_on_call_policies_with_clock(
 
     // 4. Stamp `onCallPoliciesStartedAt` (and `isOnCallPolicyExecuted` on episodes).
     let claimed_start = stamp_on_call_policies_started(pool, spec, record_id, now).await?;
-    if is_left_to_episode {
-        attach_rule_responder_policies(pool, spec, record_id, &collected.rule_added_responders)
-            .await;
+    if occasion == Occasion::PagesNobody {
+        let attached_policy_ids =
+            attach_rule_responder_policies(pool, spec, record_id, &collected.rule_added_responders)
+                .await;
+        let is_attached = |policy: &Uuid| attached_policy_ids.contains(policy);
+        let rules_did = OnCallRulesDid {
+            rule_names: rules_that_did(&collected.matched_rules, is_attached),
+            attached_policy_ids,
+            observer_policy_ids: Vec::new(),
+        };
         return Ok(ScheduledRecordPolicies {
             claimed_start,
-            matched_rule_ids: collected.matched_rule_ids,
+            matched_rule_ids,
             responder_policy_ids: collected.responder_policy_ids,
             observer_policy_ids: collected.observer_policy_ids,
+            rules_did,
+            created_handled_as,
             ..ScheduledRecordPolicies::default()
         });
     }
 
     // 5. Deduplicate per policy against existing execution logs for this record.
-    let already_started = load_already_started_policy_ids(pool, spec, record_id).await?;
-
+    let since = match occasion {
+        Occasion::Reopened(at) => Some(at),
+        Occasion::Created | Occasion::PagesNobody => None,
+    };
+    let already_started = load_already_started_policy_ids(pool, spec, record_id, since).await?;
     let mut execution_log_ids: Vec<Uuid> = Vec::new();
     let mut immediate_execution_log_ids: Vec<Uuid> = Vec::new();
     let mut not_started: Vec<Uuid> = Vec::new();
@@ -736,9 +888,8 @@ async fn schedule_on_call_policies_with_clock(
             .copied()
             .unwrap_or(PolicyHoldState::RightAway);
         let scheduled =
-            schedule_single_candidate_policy(&ctx, pid, is_observer_page, is_archived, hold_state)
-                .await?;
-        match scheduled {
+            schedule_single_candidate_policy(&ctx, pid, is_observer_page, is_archived, hold_state);
+        match scheduled.await {
             PolicyScheduled::Run { id, is_immediate } => {
                 execution_log_ids.push(id);
                 if is_immediate {
@@ -754,16 +905,32 @@ async fn schedule_on_call_policies_with_clock(
     // a policy of the record's own, which pages right away.
     let mut with_run = collected.rule_added_responders;
     with_run.retain(|pid| !not_started.contains(pid));
-    attach_rule_responder_policies(pool, spec, record_id, &with_run).await;
+    let attached_policy_ids =
+        attach_rule_responder_policies(pool, spec, record_id, &with_run).await;
+
+    // The feed was told of what had started before, and is told of the rest once it starts.
+    let has_started_now =
+        |policy: &Uuid| !already_started.contains(policy) && !not_started.contains(policy);
+    let rule_names = rules_that_did(&collected.matched_rules, |policy| {
+        has_started_now(policy) || attached_policy_ids.contains(policy)
+    });
+    let observers = collected.observer_policy_ids.iter().copied();
+    let rules_did = OnCallRulesDid {
+        rule_names,
+        attached_policy_ids,
+        observer_policy_ids: observers.filter(has_started_now).collect(),
+    };
 
     Ok(ScheduledRecordPolicies {
         claimed_start,
-        matched_rule_ids: collected.matched_rule_ids,
+        matched_rule_ids,
         responder_policy_ids: collected.responder_policy_ids,
         observer_policy_ids: collected.observer_policy_ids,
         execution_log_ids,
         immediate_execution_log_ids,
         not_started: not_started.len(),
+        rules_did,
+        created_handled_as: None,
     })
 }
 
@@ -780,181 +947,275 @@ pub struct RecordStateChange {
     pub state_id: Uuid,
     /// The state it was in before; none for its first.
     pub previous_state_id: Option<Uuid>,
+    /// Who changed it; none when OneUptime, an API key or a workflow did.
+    pub changed_by_user_id: Option<Uuid>,
 }
 
-/// Updates on-call acknowledgement timeout clocks and answers open person pages when an
-/// Incident, Alert, IncidentEpisode, or AlertEpisode changes state (`#14414` Finding 6).
+/// Starts or stops the acknowledgement timeouts of an incident, an alert or an episode whose
+/// state changed, and ends the runs and the pages about it that its new state ends
+/// (`#14414` Finding 6).
 ///
 /// The runs it ends say why in the words Node's worker gives them, and each tells its record's
 /// feed how it ended through `feed`, when given ([`crate::paging_feed::runs`]).
+///
+/// Whether the record is acknowledged now and not resolved: whoever changed it then answers
+/// their own pages about it that somebody else's acknowledgement does not end
+/// (`RunStarterRelay::answer_pages`).
 pub async fn on_record_state_changed(
     pool: &PgPool,
     feed: Option<PagingFeedDeps<'_>>,
     change: RecordStateChange,
     now: DateTime<Utc>,
-) -> Result<(), DomainError> {
+) -> Result<bool, DomainError> {
     let RecordStateChange {
         kind,
         project_id,
         record_id,
         state_id,
         previous_state_id,
+        ..
     } = change;
     let Some(spec) = RecordOnCallSpec::for_kind(kind) else {
-        return Ok(());
+        return Ok(false);
     };
     let states = load_state_definitions(pool, spec.pending_kind.state_table(), project_id).await?;
     let state_str = state_id.to_string();
     if !states.iter().any(|s| s.id.eq_ignore_ascii_case(&state_str)) {
-        return Ok(());
+        return Ok(false);
     }
     let is_resolved = is_resolved_among(&states, &state_str);
-    let is_ack = is_acknowledged_among(&states, &state_str);
-
+    let is_acknowledged = is_acknowledged_among(&states, &state_str);
     if is_resolved {
-        // Record resolved: stop any acknowledgement timeout clocks, stop pending/active
-        // execution logs, and answer open person pages.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "OnCallDutyPolicyExecutionLog"
-               SET "acknowledgementTimeoutStartedAt" = NULL,
-                   "updatedAt" = NOW()
-               WHERE "projectId" = $1
-                 AND "{col}" = $2
-                 AND "acknowledgementTimeoutStartedAt" IS NOT NULL
-                 AND "deletedAt" IS NULL"#,
-            col = spec.triggered_by_col
-        )))
-        .bind(project_id)
-        .bind(record_id)
-        .execute(pool)
-        .await
-        .map_err(pg_err("record_on_call"))?;
-
-        // A run that waited never paged; one only its answer ends (a page again, an observer's
-        // page, a page started by hand) ended because its record is resolved
-        // (`ExecutePendingExecutions`).
-        let ended: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "OnCallDutyPolicyExecutionLog"
-               SET "status" = 'Execution Completed',
-                   "statusMessage" = CASE
-                       WHEN "status" = 'Waiting' THEN $3
-                       WHEN COALESCE("pageAgainNumber", 0) > 0
-                           OR COALESCE("isObserverPage", FALSE)
-                           OR "triggeredByUserId" IS NOT NULL THEN $4
-                       ELSE $5
-                   END,
-                   "updatedAt" = NOW()
-               WHERE "projectId" = $1
-                 AND "{col}" = $2
-                 AND "status" IN ('Waiting', 'Scheduled', 'Started', 'Executing')
-                 AND COALESCE("userNotificationEventType", '') <> 'Test Page'
-                 AND COALESCE("aiHoldOutcome", '') <> 'Holding'
-                 AND "deletedAt" IS NULL
-               RETURNING "_id""#,
-            col = spec.triggered_by_col
-        )))
-        .bind(project_id)
-        .bind(record_id)
-        .bind(run_ended_while_waiting_message(spec.pending_kind.noun()))
-        .bind(run_record_resolved_message(spec.pending_kind.noun()))
-        .bind(run_record_handled_message(spec.pending_kind.noun()))
-        .fetch_all(pool)
-        .await
-        .map_err(pg_err("record_on_call"))?;
-        tell_runs_ended(feed, &ended).await;
-
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "UserOnCallLog"
-               SET "status" = 'Completed',
-                   "acknowledgedAt" = COALESCE("acknowledgedAt", $3),
-                   "statusMessage" = 'Record resolved.',
-                   "updatedAt" = NOW()
-               WHERE "projectId" = $1
-                 AND "{col}" = $2
-                 AND "status" IN ('Scheduled', 'Started', 'Executing', 'Already Paged')
-                 AND "deletedAt" IS NULL"#,
-            col = spec.triggered_by_col
-        )))
-        .bind(project_id)
-        .bind(record_id)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(pg_err("record_on_call"))?;
-    } else if is_ack {
-        // Record acknowledged: start the clocks of the policies that page again
-        // (`OnCallAcknowledgementTimeout.onRecordStateChanged`, `#14414` Finding 6), stop
-        // responder policy runs, and answer open person pages (`OnCallPersonPageAnswer`).
+        stop_clocks_of_record(pool, project_id, spec.pending_kind, record_id).await?;
+    } else if !is_acknowledged {
+        stop_clocks_of_record(pool, project_id, spec.pending_kind, record_id).await?;
+        return Ok(false);
+    } else if !previous_state_id
+        .is_some_and(|previous| is_acknowledged_among(&states, &previous.to_string()))
+    {
         // Moving on from an acknowledged state is no new acknowledgement: the clocks run on.
-        let was_acknowledged = previous_state_id
-            .is_some_and(|previous| is_acknowledged_among(&states, &previous.to_string()));
-        if !was_acknowledged {
-            start_clocks_of_record(pool, project_id, spec.pending_kind, record_id, now).await?;
-        }
-
-        let ended: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "OnCallDutyPolicyExecutionLog"
-               SET "status" = 'Execution Completed',
-                   "statusMessage" = CASE WHEN "status" = 'Waiting' THEN $3 ELSE $4 END,
-                   "updatedAt" = NOW()
-               WHERE "projectId" = $1
-                 AND "{col}" = $2
-                 AND "status" IN ('Waiting', 'Scheduled', 'Started', 'Executing')
-                 AND COALESCE("userNotificationEventType", '') <> 'Test Page'
-                 AND COALESCE("isObserverPage", FALSE) = FALSE
-                 AND COALESCE("pageAgainNumber", 0) = 0
-                 AND "triggeredByUserId" IS NULL
-                 AND COALESCE("aiHoldOutcome", '') <> 'Holding'
-                 AND "deletedAt" IS NULL
-               RETURNING "_id""#,
-            col = spec.triggered_by_col
-        )))
-        .bind(project_id)
-        .bind(record_id)
-        .bind(run_ended_while_waiting_message(spec.pending_kind.noun()))
-        .bind(run_record_handled_message(spec.pending_kind.noun()))
-        .fetch_all(pool)
-        .await
-        .map_err(pg_err("record_on_call"))?;
-        tell_runs_ended(feed, &ended).await;
-
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "UserOnCallLog"
-               SET "status" = 'Completed',
-                   "acknowledgedAt" = COALESCE("acknowledgedAt", $3),
-                   "statusMessage" = 'Record acknowledged.',
-                   "updatedAt" = NOW()
-               WHERE "projectId" = $1
-                 AND "{col}" = $2
-                 AND "status" IN ('Scheduled', 'Started', 'Executing', 'Already Paged')
-                 AND "deletedAt" IS NULL"#,
-            col = spec.triggered_by_col
-        )))
-        .bind(project_id)
-        .bind(record_id)
-        .bind(now)
-        .execute(pool)
-        .await
-        .map_err(pg_err("record_on_call"))?;
-    } else {
-        // Record reopened / moved back before acknowledged: clear any armed ack timeout clock.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "OnCallDutyPolicyExecutionLog"
-               SET "acknowledgementTimeoutStartedAt" = NULL,
-                   "updatedAt" = NOW()
-               WHERE "projectId" = $1
-                 AND "{col}" = $2
-                 AND "acknowledgementTimeoutStartedAt" IS NOT NULL
-                 AND "deletedAt" IS NULL"#,
-            col = spec.triggered_by_col
-        )))
-        .bind(project_id)
-        .bind(record_id)
-        .execute(pool)
-        .await
-        .map_err(pg_err("record_on_call"))?;
+        start_clocks_of_record(pool, project_id, spec.pending_kind, record_id, now).await?;
     }
+    let ended = end_runs(pool, spec, &change, is_resolved).await?;
+    tell_runs_ended(feed, &ended).await;
+    end_pages(pool, spec, &change, is_resolved, now).await?;
+    Ok(!is_resolved)
+}
 
+/// A record, and a member who acknowledged it, or pressed Acknowledge on it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AcknowledgedBy {
+    pub(crate) kind: TriggeredRecordKind,
+    pub(crate) project_id: Uuid,
+    pub(crate) record_id: Uuid,
+    pub(crate) user_id: Uuid,
+}
+
+/// Whoever acknowledged a record answers with it their own pages about it that somebody else's
+/// acknowledgement does not end, as with the page's own Acknowledge
+/// (`OnCallPersonPageAnswer.onRecordStateChanged`). How many runs they answered. One that cannot
+/// be answered is logged: the record is acknowledged all the same, and they can still answer
+/// their page.
+pub(crate) async fn answer_own_pages(
+    pool: &PgPool,
+    engine: &EscalationEngine,
+    acknowledged: AcknowledgedBy,
+) -> usize {
+    let AcknowledgedBy {
+        kind,
+        project_id,
+        record_id,
+        user_id,
+    } = acknowledged;
+    let runs = match unanswered_runs_of(pool, acknowledged).await {
+        Ok(runs) => runs,
+        Err(error) => {
+            tracing::error!(%record_id, %error, "Could not read the pages about a record of whoever acknowledged it");
+            return 0;
+        }
+    };
+    let user_id = user_id.to_string();
+    let (observed, paged): (Vec<_>, Vec<_>) = runs
+        .into_iter()
+        .partition(|(_, is_observer_page)| *is_observer_page);
+    let mut answered = 0;
+    for (run_id, _) in paged {
+        match engine
+            .acknowledge_execution(&run_id.to_string(), &user_id)
+            .await
+        {
+            Ok(_) => answered += 1,
+            Err(error) => {
+                tracing::error!(%run_id, %error, "Could not answer a page of whoever acknowledged its record");
+            }
+        }
+    }
+    if !observed.is_empty() {
+        match engine
+            .mark_observer_seen(
+                &project_id.to_string(),
+                kind,
+                &record_id.to_string(),
+                &user_id,
+            )
+            .await
+        {
+            Ok(_) => answered += observed.len(),
+            Err(error) => {
+                tracing::error!(%record_id, %error, "Could not note that an observer saw the record they acknowledged");
+            }
+        }
+    }
+    answered
+}
+
+/// Acknowledge pressed on a record that somebody acknowledged already answers the pages of
+/// whoever pressed it too (`OnCallPersonPageAnswer.onAcknowledgePressed`): it is the same "I'm on
+/// it". On a record nobody acknowledged, and on one that is resolved or gone, the press answers
+/// nothing.
+pub(crate) async fn answer_late_acknowledgement(
+    pool: &PgPool,
+    engine: &EscalationEngine,
+    pressed: AcknowledgedBy,
+) -> Result<usize, DomainError> {
+    let Some(spec) = RecordOnCallSpec::for_kind(pressed.kind) else {
+        return Ok(0);
+    };
+    let standing = read_record_lifecycle_state(
+        pool,
+        pressed.project_id,
+        spec.pending_kind,
+        pressed.record_id,
+    )
+    .await?;
+    if standing != RecordLifecycleState::Acknowledged {
+        return Ok(0);
+    }
+    Ok(answer_own_pages(pool, engine, pressed).await)
+}
+
+/// The runs that go on until they are answered, nobody answered yet, and still page whoever
+/// acknowledged their record: a page a person asked for, a policy a person started, an
+/// observer's page, for which it says `true`. Not a page again, which asks whether they still
+/// work on what they acknowledged before.
+async fn unanswered_runs_of(
+    pool: &PgPool,
+    acknowledged: AcknowledgedBy,
+) -> Result<Vec<(Uuid, bool)>, DomainError> {
+    let Some(spec) = RecordOnCallSpec::for_kind(acknowledged.kind) else {
+        return Ok(Vec::new());
+    };
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        r#"SELECT DISTINCT run."_id", COALESCE(run."isObserverPage", FALSE)
+           FROM "UserOnCallLog" AS page
+           JOIN "OnCallDutyPolicyExecutionLog" AS run
+             ON run."_id" = page."onCallDutyPolicyExecutionLogId" AND run."deletedAt" IS NULL
+           WHERE page."projectId" = $1
+             AND page."{col}" = $2
+             AND page."userId" = $3
+             AND page."status" IN ('Scheduled', 'Started', 'Executing')
+             AND page."deletedAt" IS NULL
+             AND run."acknowledgedAt" IS NULL
+             AND COALESCE(run."pageAgainNumber", 0) = 0
+             AND COALESCE(run."userNotificationEventType", '') <> 'Test Page'
+             AND {ENDS_ONLY_BY_ANSWER_SQL}"#,
+        col = spec.triggered_by_col
+    )))
+    .bind(acknowledged.project_id)
+    .bind(acknowledged.record_id)
+    .bind(acknowledged.user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(pg_err("record_on_call"))
+}
+
+/// Ends the runs about the record that its new state ends, and answers them, each with whether it
+/// only waited: resolved it ends all of them, acknowledged those that do not go on until they are
+/// answered (`ExecutePendingExecutions`). A run that waited never paged. One that OneUptime AI
+/// holds is ended by whatever reviews the holds.
+async fn end_runs(
+    pool: &PgPool,
+    spec: RecordOnCallSpec,
+    change: &RecordStateChange,
+    is_resolved: bool,
+) -> Result<Vec<(Uuid, bool)>, DomainError> {
+    let noun = spec.pending_kind.noun();
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        r#"UPDATE "OnCallDutyPolicyExecutionLog" AS run
+           SET "status" = 'Execution Completed',
+               "statusMessage" = CASE
+                   WHEN run."status" = 'Waiting' THEN $3
+                   WHEN {ENDS_ONLY_BY_ANSWER_SQL} THEN $4
+                   ELSE $5
+               END,
+               "updatedAt" = NOW()
+           WHERE run."projectId" = $1
+             AND run."{col}" = $2
+             AND run."status" IN ('Waiting', 'Scheduled', 'Started', 'Executing')
+             AND ($6 OR NOT {ENDS_ONLY_BY_ANSWER_SQL})
+             AND COALESCE(run."userNotificationEventType", '') <> 'Test Page'
+             AND COALESCE(run."aiHoldOutcome", '') <> 'Holding'
+             AND run."deletedAt" IS NULL
+           RETURNING run."_id", run."statusMessage" = $3"#,
+        col = spec.triggered_by_col
+    )))
+    .bind(change.project_id)
+    .bind(change.record_id)
+    .bind(run_ended_while_waiting_message(noun))
+    .bind(run_record_resolved_message(noun))
+    .bind(run_record_handled_message(noun))
+    .bind(is_resolved)
+    .fetch_all(pool)
+    .await
+    .map_err(pg_err("record_on_call"))
+}
+
+/// Ends the open pages of the people those runs paged: nobody is notified any more. Only the
+/// pages of whoever acknowledged the record are answered by it; the others say why they are
+/// over (`UserOnCallLog:ExecutePendingExecutions`).
+async fn end_pages(
+    pool: &PgPool,
+    spec: RecordOnCallSpec,
+    change: &RecordStateChange,
+    is_resolved: bool,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let handled = if is_resolved {
+        "resolved"
+    } else {
+        "acknowledged"
+    };
+    let why = format!("{} is {handled}", spec.pending_kind.noun());
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"UPDATE "UserOnCallLog" AS page
+           SET "status" = 'Completed',
+               "statusMessage" = $3,
+               "acknowledgedAt" = CASE WHEN page."userId" = $4
+                   THEN COALESCE(page."acknowledgedAt", $5) ELSE page."acknowledgedAt" END,
+               "acknowledgedByUserId" = CASE WHEN page."userId" = $4
+                   THEN COALESCE(page."acknowledgedByUserId", $4)
+                   ELSE page."acknowledgedByUserId" END,
+               "updatedAt" = NOW()
+           WHERE page."projectId" = $1
+             AND page."{col}" = $2
+             AND page."status" IN ('Scheduled', 'Started', 'Executing', 'Already Paged')
+             AND page."deletedAt" IS NULL
+             AND ($6 OR NOT EXISTS (
+                 SELECT 1 FROM "OnCallDutyPolicyExecutionLog" AS run
+                 WHERE run."_id" = page."onCallDutyPolicyExecutionLogId"
+                   AND {ENDS_ONLY_BY_ANSWER_SQL}
+             ))"#,
+        col = spec.triggered_by_col
+    )))
+    .bind(change.project_id)
+    .bind(change.record_id)
+    .bind(page_ended_message(&why))
+    .bind(change.changed_by_user_id.filter(|_| !is_resolved))
+    .bind(now)
+    .bind(is_resolved)
+    .execute(pool)
+    .await
+    .map_err(pg_err("record_on_call"))?;
     Ok(())
 }
 
@@ -1136,59 +1397,66 @@ pub async fn reevaluate_waiting_runs_on_record_change_with_feed(
     Ok(started)
 }
 
-/// Each of the runs `ended` tells its record's feed how it ended (`addRunStatusToFeed`).
-async fn tell_runs_ended(feed: Option<PagingFeedDeps<'_>>, ended: &[Uuid]) {
+/// Each of the runs `ended`, and whether it only waited, tells its record's feed how it ended
+/// (`addRunStatusToFeed`), and the workflows that wait for it: but for one that only waited,
+/// which ends unheard (`endWaitingRun`).
+async fn tell_runs_ended(feed: Option<PagingFeedDeps<'_>>, ended: &[(Uuid, bool)]) {
+    let paged: Vec<Uuid> = (ended.iter())
+        .filter(|(_, only_waited)| !only_waited)
+        .map(|(run_id, _)| *run_id)
+        .collect();
+    let written = ["status", "statusMessage"];
+    ou_db_pg::announce_update("OnCallDutyPolicyExecutionLog", &paged, &written).await;
     if let Some(feed) = feed {
-        for run_id in ended {
+        for (run_id, _) in ended {
             tell_run(feed, *run_id, RunFeedNews::StatusWritten).await;
         }
     }
 }
 
-/// Evaluates enabled `IncidentOnCallRule`s when an ongoing incident's severity or labels change
-/// (Node `IncidentRulesOnChange.ts:154-249`, `A4-T2-05`):
-/// - skips resolved incidents;
-/// - attaches newly matching responder policies not already attached on `IncidentOnCallDutyPolicy`
-///   and schedules responder execution logs for them (including policies that previously only
-///   paged as observers);
-/// - schedules observer execution logs for newly matching observer policies not already paged;
-/// - treats `"After OneUptime AI"` rules as paging right away (AI first responder applies to new
-///   incidents only, matching `IncidentRulesOnChange.ts:33-34`).
-pub async fn apply_incident_on_call_rules_on_change(
-    pool: &PgPool,
-    feed: Option<PagingFeedDeps<'_>>,
-    project_id: Uuid,
-    incident_id: Uuid,
-    now: DateTime<Utc>,
-) -> Result<Vec<Uuid>, DomainError> {
-    let Some(spec) = RecordOnCallSpec::for_kind(TriggeredRecordKind::Incident) else {
-        return Ok(Vec::new());
-    };
-    let mut rules = load_enabled_on_call_rules(pool, spec, project_id).await?;
-    rules.reverse();
-    let ran = run_rules_on_change(pool, spec, (project_id, incident_id), &rules, now).await?;
-    if let Some(feed) = feed.filter(|_| !ran.execution_log_ids.is_empty()) {
-        tell_runs_created(feed, &ran.execution_log_ids).await;
-    }
-    Ok(ran.execution_log_ids)
-}
-
 /// What a record's on-call rules did when they ran again, because it changed.
 #[derive(Debug, Default)]
 struct RanOnChange {
-    /// The rules that did it, newest first: each that names one of these policies no newer one does.
-    rule_names: Vec<String>,
-    /// The policies this run put on the record, which page.
-    attached_policy_ids: Vec<Uuid>,
-    /// The policies that page as observers now, which are not on the record.
-    observer_policy_ids: Vec<Uuid>,
-    /// The runs of both.
+    did: OnCallRulesDid,
+    /// The runs of the policies that page now.
     execution_log_ids: Vec<Uuid>,
+    /// How many policies are still to page: their runs could not be written.
+    not_started: usize,
+}
+
+impl RanOnChange {
+    /// Says in the record's feed which rules did something, and that it matches them now because of
+    /// `what_changed`, then that their runs started.
+    async fn tell(
+        &self,
+        feed: PagingFeedDeps<'_>,
+        kind: TriggeredRecordKind,
+        record: (Uuid, Uuid),
+        what_changed: &'static str,
+    ) {
+        let occasion = RuleOccasion::Changed(what_changed);
+        tell_rules_of(feed.pool, feed.service, kind, record, occasion, &self.did).await;
+        if !self.execution_log_ids.is_empty() {
+            tell_runs_created(feed, &self.execution_log_ids).await;
+        }
+    }
+
+    /// Hands the runs to `run_starter`. An error where a policy has none yet.
+    fn start(self, run_starter: &RunStarterRelay) -> Result<(), DomainError> {
+        run_starter.start_in_background(self.execution_log_ids);
+        match self.not_started {
+            0 => Ok(()),
+            count => Err(DomainError::ServiceUnavailable(format!(
+                "{count} on-call policies of a record that changed could not be started"
+            ))),
+        }
+    }
 }
 
 /// Runs `rules`, newest first, on a record that changed and is not resolved. The responder policies
-/// of those it matches now go on the record and page, and their observer policies page unless they
+/// of those it matches now page and go on the record, and their observer policies page unless they
 /// have. A rule that waits for OneUptime AI pages right away: it responds first to new records only.
+/// Whoever calls it keeps to [`one_run_of_rules_at_a_time`].
 async fn run_rules_on_change(
     pool: &PgPool,
     spec: RecordOnCallSpec,
@@ -1275,27 +1543,19 @@ async fn run_rules_on_change(
         }
     }
 
-    // Only the project's own policies page. Responders take precedence over observers, and who was
-    // paged about the record before knows about it.
+    // Responders take precedence over observers, and who was paged about the record before knows
+    // about it.
+    let already_started = load_already_started_policy_ids(pool, spec, record_id, None).await?;
+    observer_ids.retain(|pid| !new_responder_seen.contains(pid) && !already_started.contains(pid));
+    if new_responder_ids.is_empty() && observer_ids.is_empty() {
+        return Ok(RanOnChange::default());
+    }
     let candidates: Vec<Uuid> = new_responder_ids
         .iter()
         .chain(&observer_ids)
         .copied()
         .collect();
     let policy_archived_map = load_policy_archive_flags(pool, project_id, &candidates).await?;
-    let already_started = load_already_started_policy_ids(pool, spec, record_id).await?;
-    new_responder_ids.retain(|pid| policy_archived_map.contains_key(pid));
-    observer_ids.retain(|pid| {
-        policy_archived_map.contains_key(pid)
-            && !new_responder_seen.contains(pid)
-            && !already_started.contains(pid)
-    });
-
-    // One that another run put on the record meanwhile is that run's to page.
-    let attached = attach_rule_responder_policies(pool, spec, record_id, &new_responder_ids).await;
-    if attached.is_empty() && observer_ids.is_empty() {
-        return Ok(RanOnChange::default());
-    }
     let already_responder_paged: HashSet<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         r#"SELECT DISTINCT "onCallDutyPolicyId"
                FROM "OnCallDutyPolicyExecutionLog"
@@ -1324,7 +1584,8 @@ async fn run_rules_on_change(
     };
 
     let mut execution_log_ids = Vec::new();
-    let responders = attached
+    let mut not_started: HashSet<Uuid> = HashSet::new();
+    let responders = new_responder_ids
         .iter()
         .filter(|pid| !already_responder_paged.contains(*pid))
         .map(|&pid| (pid, false));
@@ -1336,36 +1597,32 @@ async fn run_rules_on_change(
             .get(&pid)
             .copied()
             .unwrap_or(PolicyHoldState::RightAway);
-        if let PolicyScheduled::Run { id, .. } =
-            schedule_single_candidate_policy(&ctx, pid, is_observer_page, is_archived, hold_state)
-                .await?
-        {
-            execution_log_ids.push(id);
+        let scheduled =
+            schedule_single_candidate_policy(&ctx, pid, is_observer_page, is_archived, hold_state);
+        match scheduled.await {
+            PolicyScheduled::Run { id, .. } => execution_log_ids.push(id),
+            PolicyScheduled::NotStarted => {
+                not_started.insert(pid);
+            }
         }
     }
 
+    // A rule's policy goes on the record once it has its run: whoever runs the rules again finds
+    // one without a run missing there, and pages it.
+    new_responder_ids.retain(|pid| !not_started.contains(pid));
+    observer_ids.retain(|pid| !not_started.contains(pid));
+    let attached = attach_rule_responder_policies(pool, spec, record_id, &new_responder_ids).await;
     let page_now: HashSet<Uuid> = attached.iter().chain(&observer_ids).copied().collect();
     Ok(RanOnChange {
-        rule_names: names_of_rules_that_did(&matched, &page_now),
-        attached_policy_ids: attached,
-        observer_policy_ids: observer_ids,
+        did: OnCallRulesDid {
+            // One that matched before did nothing now.
+            rule_names: rules_that_did(matched, |policy| page_now.contains(policy)),
+            attached_policy_ids: attached,
+            observer_policy_ids: observer_ids,
+        },
         execution_log_ids,
+        not_started: not_started.len(),
     })
-}
-
-/// Of the rules `matched`, newest first, the names a record's feed gives: of each that names one of
-/// the policies that `page_now` no newer one does. One that matched before did nothing now.
-fn names_of_rules_that_did(matched: &[&LoadedOnCallRule], page_now: &HashSet<Uuid>) -> Vec<String> {
-    let mut named: HashSet<Uuid> = HashSet::new();
-    let mut names = Vec::new();
-    for rule in matched {
-        let named_before = named.len();
-        named.extend(rule.policy_ids.iter().filter(|id| page_now.contains(id)));
-        if named.len() > named_before {
-            names.push(rule.name.clone());
-        }
-    }
-    names
 }
 
 /// Releases active AI first-responder holds (`status = 'Waiting' AND aiHoldOutcome = 'Holding'`)

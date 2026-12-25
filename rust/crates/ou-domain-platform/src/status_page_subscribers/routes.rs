@@ -3,6 +3,7 @@
 use super::validation::*;
 use super::*;
 use crate::caller::RequestHeaders;
+use crate::dashboards_integrations::map_db_error;
 use crate::data_observability::js::js_trim;
 use crate::state::{
     PlatformDomainState, StatusPageRecord, StatusPageSubscriberFull, StatusPageSubscriberPolicy,
@@ -19,7 +20,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
+use ou_db_pg::hooks::create_limit::CreateLimit;
 use ou_markdown::safe_html_escape;
+use ou_model_hooks::resource_defaults::{
+    domain_not_allowed_message, free_plan_subscriber_limit, is_email_at_allowed_domain,
+    subscriber_phone, SubscriberContactLimit,
+};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -156,26 +162,20 @@ pub(crate) async fn subscribe(
 
     // Channel enablement & contact format / SSRF checks.
     match &contact {
-        SubscriberContact::Email(addr) => {
+        SubscriberContact::Email(_) => {
             if !policy.enable_email_subscribers {
                 return Err(PlatformError::BadData(
                     "Email subscribers are not enabled for this status page.".to_string(),
                 ));
             }
-            if !is_valid_email(addr) {
-                return Err(PlatformError::BadData("Invalid email address.".to_string()));
-            }
         }
-        SubscriberContact::Phone(num) => {
+        SubscriberContact::Phone(_) => {
             // A4-T3-09 (`StatusPageSubscriberService.ts:865-895`): enforce both page
             // `enableSmsSubscribers` and project `enableSmsNotifications` with a visitor-safe refusal.
             if !policy.enable_sms_subscribers || !policy.enable_project_sms_notifications {
                 return Err(PlatformError::BadData(
                     "SMS subscribers not enabled for this status page.".to_string(),
                 ));
-            }
-            if !is_valid_phone(num) {
-                return Err(PlatformError::BadData("Invalid phone number.".to_string()));
             }
         }
         SubscriberContact::Slack { url, .. } => {
@@ -211,6 +211,7 @@ pub(crate) async fn subscribe(
         }
     }
 
+    let contact = contact.into_kept()?;
     create_from_sign_up(&state, &headers, page, policy, contact, language, body).await
 }
 
@@ -273,11 +274,37 @@ fn assert_status_page_subscriber_page_open(
     Ok(())
 }
 
-/// The subscription a visitor's sign-up makes (`createFromStatusPageSignUp`), and what it is
-/// sent.
-pub(super) async fn create_from_sign_up(
+/// A visitor's sign-up, counted before anything is looked up for it: against the network it comes
+/// from, and against the contact it names (`PublicMessageRateLimit`). One that is refused has sent
+/// nothing, so its contact gets its count back; the network's stays spent, as a refusal tells who
+/// is subscribed.
+async fn create_from_sign_up(
     state: &Arc<PlatformDomainState>,
     headers: &RequestHeaders,
+    page: StatusPageRecord,
+    policy: StatusPageSubscriberPolicy,
+    contact: SubscriberContact,
+    language: Option<String>,
+    body: &Value,
+) -> Result<Json<Value>, PlatformError> {
+    let permit = enforce_subscriber_rate_limit(
+        state,
+        SubscriberMessageKind::SignUp,
+        headers.client_ip(),
+        &contact.counted_as()?,
+    )
+    .await?;
+    let made = make_subscription(state, page, policy, contact, language, body).await;
+    if made.is_err() {
+        permit.give_back(&*state.rate_limit_store).await;
+    }
+    made
+}
+
+/// The subscription a visitor's sign-up makes (`createFromStatusPageSignUp`), and what it is
+/// sent. An error means that nothing was sent.
+async fn make_subscription(
+    state: &Arc<PlatformDomainState>,
     page: StatusPageRecord,
     policy: StatusPageSubscriberPolicy,
     contact: SubscriberContact,
@@ -288,13 +315,9 @@ pub(super) async fn create_from_sign_up(
         validate_public_subscriber_webhook(url).await?;
     }
     if let SubscriberContact::Email(ref addr) = contact {
-        if !policy.allowed_subscriber_email_domains.is_empty()
-            && !is_email_at_allowed_domain(addr, &policy.allowed_subscriber_email_domains)
-        {
-            return Err(PlatformError::BadData(format!(
-                "Only email addresses from allowed domains ({}) can subscribe to this status page.",
-                policy.allowed_subscriber_email_domains.join(", ")
-            )));
+        let domains = &policy.allowed_subscriber_email_domains;
+        if !is_email_at_allowed_domain(addr, domains) {
+            return Err(PlatformError::BadData(domain_not_allowed_message(domains)));
         }
     }
 
@@ -336,34 +359,54 @@ pub(super) async fn create_from_sign_up(
     }
 
     // Billing checks when enabled: unpaid subscription & Free plan subscriber limit.
+    let project_id = Uuid::parse_str(&page.project_id).ok();
+    let mut limits: Vec<Arc<dyn CreateLimit>> = Vec::new();
     if state.config.is_billing_enabled {
         if policy.is_subscription_unpaid {
             return Err(PlatformError::BadData(
                 UNPAID_SUBSCRIPTION_MESSAGE.to_string(),
             ));
         }
-        if policy.is_free_plan
-            && policy.project_subscriber_count >= ALLOWED_SUBSCRIBERS_IN_FREE_PLAN
-        {
-            return Err(PlatformError::BadData(
-                FREE_PLAN_SUBSCRIBER_LIMIT_MESSAGE.to_string(),
-            ));
+        if policy.is_free_plan {
+            if policy.project_subscriber_count >= ALLOWED_SUBSCRIBERS_IN_FREE_PLAN {
+                return Err(PlatformError::BadData(
+                    FREE_PLAN_SUBSCRIBER_LIMIT_MESSAGE.to_string(),
+                ));
+            }
+            // Asked again as it is saved: of visitors who sign up together, each is counted here
+            // before any of the others is there.
+            if let Some(project_id) = project_id {
+                let limit =
+                    free_plan_subscriber_limit(project_id, ALLOWED_SUBSCRIBERS_IN_FREE_PLAN)
+                        .map_err(map_db_error)?;
+                limits.push(Arc::new(limit));
+            }
         }
     }
 
-    // Duplicate contact detection (`holdsItsContact`) + collect expired/unsubscribed replacements.
+    // The contact is subscribed to the page once: a subscription of it that was cancelled, or
+    // whose link to confirm has run out, is replaced, and any other refuses this one.
     let now = state.config.now();
-    let existing = state.store.list_subscribers_full(&page.id).await?;
-    let mut replaced_ids: Vec<String> = Vec::new();
-    for row in &existing {
-        if contact.matches_existing(row) {
-            if holds_its_contact(row, now) {
-                return Err(PlatformError::BadData(
-                    ALREADY_SUBSCRIBED_MESSAGE.to_string(),
-                ));
-            }
-            replaced_ids.push(row.record.id.clone());
-        }
+    let subscribers = state
+        .store
+        .list_subscribers_with(&page.id, contact.column(), contact.text())
+        .await?;
+    let of_contact: Vec<&StatusPageSubscriberFull> = subscribers
+        .iter()
+        .filter(|sub| contact.matches_existing(sub))
+        .collect();
+    contact.assert_free(&of_contact, now)?;
+    let replaced_ids: Vec<String> = of_contact.iter().map(|sub| sub.record.id.clone()).collect();
+    // Asked again as it is saved: of sign-ups sent together, each finds the contact free here
+    // before any of the others is there.
+    if let (Some(project_id), Ok(page_id)) = (project_id, Uuid::parse_str(&page.id)) {
+        let secrets = (
+            state.config.encryption_secret.as_str(),
+            state.config.previous_encryption_secret.as_deref(),
+        );
+        let contacts = vec![(contact.column(), contact.text().to_string())];
+        let limit = SubscriberContactLimit::new(project_id, page_id, contacts, now, secrets);
+        limits.push(Arc::new(limit.of_a_sign_up()));
     }
 
     // Confirmation rule: Email and visitor SMS sign-ups require confirmation;
@@ -386,29 +429,6 @@ pub(super) async fn create_from_sign_up(
         .get("isSubscribedToAllEventTypes")
         .and_then(Value::as_bool)
         .unwrap_or(event_types.is_empty());
-
-    // Enforce per-IP & per-contact rate limits after validation/duplicate checks so
-    // rejected inputs never burn a contact's allowance (`PublicMessageRateLimit`).
-    let rate_limit_contact = match &contact {
-        SubscriberContact::Email(addr) => SubscriberRateLimitContact::for_email(addr)?,
-        SubscriberContact::Phone(num) => SubscriberRateLimitContact::for_phone(num),
-        SubscriberContact::Slack { url, .. } => {
-            SubscriberRateLimitContact::for_webhook(SubscriberRateLimitChannel::Slack, url)
-        }
-        SubscriberContact::Teams { url, .. } => {
-            SubscriberRateLimitContact::for_webhook(SubscriberRateLimitChannel::MicrosoftTeams, url)
-        }
-        SubscriberContact::Webhook(url) => {
-            SubscriberRateLimitContact::for_webhook(SubscriberRateLimitChannel::Webhook, url)
-        }
-    };
-    let rate_limit_permit = enforce_subscriber_rate_limit(
-        state,
-        SubscriberMessageKind::SignUp,
-        headers.client_ip(),
-        &rate_limit_contact,
-    )
-    .await?;
 
     let subscriber_id = Uuid::new_v4().to_string();
     let unsubscribe_token = ou_crypto::generate_password_salt();
@@ -468,10 +488,7 @@ pub(super) async fn create_from_sign_up(
         status_page_event_types: event_types,
     };
 
-    if let Err(err) = state.store.upsert_subscriber_full(full.clone()).await {
-        rate_limit_permit.give_back(&*state.rate_limit_store).await;
-        return Err(err);
-    }
+    state.store.add_subscriber(full.clone(), limits).await?;
 
     // `onCreateSuccess`: replace stale rows, dispatch confirmation or welcome message,
     // and emit audit, workflow (`on-create`), and realtime (`create`) hooks.
@@ -786,7 +803,7 @@ pub(crate) async fn manage_subscription(
             email = Some(trimmed_ident);
         }
         "subscriberPhone" => {
-            if !is_valid_phone(&trimmed_ident) {
+            if subscriber_phone(&trimmed_ident).is_none() {
                 return Err(PlatformError::BadData("Invalid phone number.".to_string()));
             }
             phone = Some(trimmed_ident);
@@ -839,7 +856,10 @@ pub(crate) async fn manage_subscription(
     // Include unsubscribed rows (so visitors can manage/resubscribe), sort oldest-first,
     // and cap to 1 for single-contact channels (email/phone/webhook) or 20 for Slack/Teams
     // workspace names (`StatusPageAPI.ts:4706-4725`, `A4-T3-20`).
-    let mut subscribers = state.store.list_subscribers_full(&page.id).await?;
+    let mut subscribers = state
+        .store
+        .list_subscribers_with(&page.id, ident_key, raw_ident_str)
+        .await?;
     subscribers.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
@@ -1481,6 +1501,27 @@ pub(crate) async fn get_subscription(
     ))
 }
 
+/// A cancelled subscription is turned on again only while no other subscription of its page holds
+/// its contact (`checkContactsNotTakenWhenSubscribedAgain`).
+async fn assert_may_subscribe_again(
+    state: &PlatformDomainState,
+    cancelled: &StatusPageSubscriberFull,
+) -> Result<(), PlatformError> {
+    let page_id = &cancelled.record.status_page_id;
+    for contact in SubscriberContact::all_of(cancelled) {
+        let subscribers = state
+            .store
+            .list_subscribers_with(page_id, contact.column(), contact.text())
+            .await?;
+        let others: Vec<&StatusPageSubscriberFull> = subscribers
+            .iter()
+            .filter(|sub| sub.record.id != cancelled.record.id && contact.matches_existing(sub))
+            .collect();
+        contact.assert_free(&others, state.config.now())?;
+    }
+    Ok(())
+}
+
 /// `PUT /status-page/update-subscription/{statusPageId}/{subscriberId}/{token}`.
 pub(crate) async fn update_subscription(
     State(state): State<Arc<PlatformDomainState>>,
@@ -1601,6 +1642,9 @@ pub(crate) async fn update_subscription(
             sub.unsubscribed_at = Some(at);
         }
     } else if let Some(unsub) = wants_unsub {
+        if sub.record.is_unsubscribed && !unsub {
+            assert_may_subscribe_again(&state, &sub).await?;
+        }
         sub.record.is_unsubscribed = unsub;
         if !unsub {
             sub.unsubscribed_at = None;

@@ -26,7 +26,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use ou_cache::redis_semaphore::Semaphore;
 use ou_cache::{CacheBackend, LocalCacheBackend};
 use ou_config::EnvSource;
-use ou_db_pg::workspace_messaging::NotPortedWorkspaceMessaging;
+use ou_db_pg::workspace_messaging::{NotPortedWorkspaceMessaging, WorkspaceMessaging};
 use ou_db_pg::{
     CreateBy, DbError, HookContext, ModelHooks, OnCreate, PgHookRegistry, PgService,
     PgServiceConfig, SqlxPgExecutor,
@@ -1047,12 +1047,11 @@ async fn wave7_paging_feed_all_record_kinds_and_transient_vs_permanent_errors_pg
 
     let dashboard_url =
         DashboardUrl::from_env(&EnvSource::from_pairs([("HOST", "oneuptime.test")]));
-    let ws = NotPortedWorkspaceMessaging;
+    let ws: Arc<dyn WorkspaceMessaging> = Arc::new(NotPortedWorkspaceMessaging);
     let ok_deps = PagingFeedDeps {
         pool: &pool,
         service: &service,
         dashboard_url: &dashboard_url,
-        run_messages: None,
         workspace_messaging: Some(&ws),
         cache: Some(&cache),
     };
@@ -1072,7 +1071,6 @@ async fn wave7_paging_feed_all_record_kinds_and_transient_vs_permanent_errors_pg
         pool: &pool,
         service: &reject_svc,
         dashboard_url: &dashboard_url,
-        run_messages: None,
         workspace_messaging: Some(&ws),
         cache: Some(&cache),
     };
@@ -1206,6 +1204,7 @@ async fn wave7_ai_holds_hand_off_no_rules_missing_policy_failing_advance_and_no_
     let deps = ReviewAiHoldsDeps {
         pool: &pool,
         service: &service,
+        cache: &LocalCacheBackend::new(16),
         oncall_store: Arc::new(PgOnCallStore::new(dead_pg_pool()?, SECRET, None)),
         dispatcher: Arc::new(RecordingNotificationDispatcher::default()),
         run_message_config: &rmc,
@@ -1325,6 +1324,7 @@ async fn wave7_ai_holds_hand_off_no_rules_missing_policy_failing_advance_and_no_
     let deps2 = ReviewAiHoldsDeps {
         pool: &pool,
         service: &service,
+        cache: &LocalCacheBackend::new(16),
         oncall_store: Arc::new(PgOnCallStore::new(pool.clone(), SECRET, None)),
         dispatcher: Arc::new(RecordingNotificationDispatcher::default()),
         run_message_config: &rmc,
@@ -1517,6 +1517,7 @@ async fn wave7_shift_reminders_in_flight_reclaim_failure_release_and_change_pass
         user_ids: vec![s.user_id],
     };
     let _ = run_change_pass(&deps, &change, now).await;
+    on_their_way::finish().await;
 
     // Debug impls on PageAgainDeps & DigestDeps!
     let rmc = RunMessageConfig::default();

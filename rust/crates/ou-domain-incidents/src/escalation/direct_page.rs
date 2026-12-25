@@ -117,6 +117,16 @@ impl DirectPageTargets {
     }
 }
 
+/// The person a page is asked for by, as the run says it: whoever it pages is told who paged
+/// them, and what they wrote.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirectPageAsk {
+    /// The person; none when a workflow, an API key or OneUptime itself pages.
+    pub user_id: Option<String>,
+    /// What they wrote to the people they page about a record that is there already: one line.
+    pub message: Option<String>,
+}
+
 /// The workflow whose step pages, as the run names it (`triggeredByWorkflowId`,
 /// `triggeredByWorkflowName`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +148,9 @@ pub struct DirectPageRequest {
     pub title: String,
     /// Who it pages.
     pub targets: DirectPageTargets,
-    /// The workflow whose step pages; none when OneUptime itself does.
+    /// Who asked for the page, and what they wrote.
+    pub asked: DirectPageAsk,
+    /// The workflow whose step pages; none when a person or OneUptime itself does.
     pub workflow: Option<DirectPageWorkflow>,
     /// Pages its people as observers (`OnCallObserverPage`): kept informed, and answering
     /// only says they have seen it.
@@ -294,13 +306,17 @@ impl EscalationEngine {
             is_test_page: false,
             test_page_record_kind: None,
             test_page_severity_id: None,
-            started_by_user_id: None,
+            started_by_user_id: request.asked.user_id.clone(),
             walks_escalation: false,
             is_observer_page: request.is_observer_page,
             triggered_by_workflow_id: workflow_id,
             triggered_by_workflow_name: workflow_name,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         };
-        self.oncall_store.upsert_execution_log(run.clone()).await?;
+        self.oncall_store
+            .start_direct_page_run(run.clone(), request.asked.message.as_deref())
+            .await?;
 
         let page_start =
             timing::current_page_start().unwrap_or_else(|| timing::start_page(None, now));
@@ -399,17 +415,7 @@ impl EscalationEngine {
             .iter()
             .any(|paged| paged.already_paged_by_execution_log_id.is_none());
         if reached_anybody && !run.is_observer_page {
-            if let Err(err) = self
-                .oncall_store
-                .record_first_paged_at(run.record_kind, &run.record_id, now)
-                .await
-            {
-                tracing::error!(
-                    execution_log_id = %run.id,
-                    error = %err,
-                    "Could not record when the record was first paged"
-                );
-            }
+            self.keep_first_page(run, now).await;
         }
         Ok(outcome)
     }
@@ -426,7 +432,6 @@ impl EscalationEngine {
             rule: None,
             level_started_at: None,
             line_id: None,
-            may_merge: !run.is_observer_page,
         };
         let paged = self.page_person(run, person, self.clock.now()).await?;
         let already_paged_by_execution_log_id = match paged {

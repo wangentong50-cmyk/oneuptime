@@ -144,6 +144,8 @@ async fn the_background_jobs_work_node_s_queues_until_the_server_shuts_down() ->
         ou_monitor::ingest_jobs::jobs::INCOMING_REQUEST_INGEST,
         ou_monitor::telemetry_monitor::extra_ingest_jobs::SERVER_MONITOR_INGEST,
         ou_monitor::telemetry_monitor::extra_ingest_jobs::INCOMING_EMAIL_INGEST,
+        "monitor-waiting-message",
+        "monitor-waiting-record",
         ou_monitor::telemetry_monitor::TELEMETRY_MONITOR_EVALUATION_JOB,
         ou_monitor::telemetry_monitor::EVALUATE_TELEMETRY_MONITOR_JOB,
         ou_workflow::WORKFLOW_RUN_JOB_NAME,
@@ -500,6 +502,7 @@ async fn the_jobs_get_the_servers_stores_name_environment_and_billing() -> TestR
         .is_some_and(|v| Arc::ptr_eq(v, &valkey)));
     assert!(deps.pubsub.is_none());
     assert!(deps.billing_enabled);
+    assert!(deps.auto_import_rules.is_some());
     assert_eq!(deps.env.get("BILLING_ENABLED"), Some("true"));
     // The Community Edition: OneUptime's own name.
     assert_eq!(deps.branding.product_name().await, None);

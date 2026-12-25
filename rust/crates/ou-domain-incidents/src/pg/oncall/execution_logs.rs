@@ -92,11 +92,17 @@ impl PgOnCallStore {
     /// paging (`pagingStartsAt`), and the workflow whose step started it - written once, as
     /// the run is created (`onCreatePermitted`).
     ///
+    /// What whoever asked for a direct page wrote to the people it pages is written as the run is
+    /// created too (`pageMessage`).
+    ///
     /// The status it had is read in the same statement, so the record's feed hears once of a
     /// run that waited starting to page, and of how a run ended (`onUpdateSuccess`).
+    ///
+    /// The workflows that wait for a run start on what the write changed.
     pub(super) async fn upsert_execution_log_impl(
         &self,
         log: ExecutionLogRecord,
+        page_message: Option<&str>,
     ) -> Result<(), DomainError> {
         let is_test_page = log.is_test_page || log.record_kind == TriggeredRecordKind::TestPage;
         let triggered = triggered_by_column(log.record_kind).filter(|_| !is_test_page);
@@ -106,7 +112,8 @@ impl PgOnCallStore {
         };
         let sql = format!(
             r#"WITH "before" AS (
-                   SELECT "status" FROM "OnCallDutyPolicyExecutionLog" WHERE "_id" = $1
+                   SELECT to_jsonb("run") AS "row" FROM "OnCallDutyPolicyExecutionLog" AS "run"
+                   WHERE "_id" = $1
                )
                INSERT INTO "OnCallDutyPolicyExecutionLog" ("_id", "projectId", "onCallDutyPolicyId",
                    "status", "statusMessage", "userNotificationEventType",
@@ -116,9 +123,9 @@ impl PgOnCallStore {
                    "acknowledgedAt", "createdAt", "testPageRecordKind", "pageMessage",
                    "createdByUserId", "testPageWalksEscalation", "isObserverPage",
                    "triggeredByWorkflowId", "triggeredByWorkflowName", "testPageSeverityId",
-                   "version", "createdByActorType", "updatedAt"{column})
+                   "triggeredByUserId", "pageAgainNumber", "version", "createdByActorType", "updatedAt"{column})
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-                   $19, $20, $21, $22, $23, $24, 1, '{SYSTEM_ACTOR}', now(){value})
+                   $19, $20, $21, $22, $23, $24, $25, $26, 1, '{SYSTEM_ACTOR}', now(){value})
                ON CONFLICT ("_id") DO UPDATE SET
                    "status" = CASE
                        WHEN "OnCallDutyPolicyExecutionLog"."acknowledgedAt" IS NOT NULL THEN "OnCallDutyPolicyExecutionLog"."status"
@@ -143,7 +150,9 @@ impl PgOnCallStore {
                    "testPageWalksEscalation" = EXCLUDED."testPageWalksEscalation",
                    "isObserverPage" = EXCLUDED."isObserverPage",
                    "version" = "OnCallDutyPolicyExecutionLog"."version" + 1, "updatedAt" = now()
-               RETURNING "status", (SELECT "status" FROM "before") AS "statusBefore""#
+               RETURNING "status", (SELECT "row"->>'status' FROM "before") AS "statusBefore",
+                   to_jsonb("OnCallDutyPolicyExecutionLog") AS "now",
+                   (SELECT "row" FROM "before") AS "before""#
         );
         let test_page_record_kind = is_test_page.then(|| {
             log.test_page_record_kind
@@ -180,7 +189,7 @@ impl PgOnCallStore {
             .bind(log.acknowledged_at)
             .bind(log.created_at)
             .bind(test_page_record_kind)
-            .bind(is_test_page.then(|| fit(&log.trigger_title, 500)))
+            .bind(page_message.map(|message| fit(message, 500)))
             .bind(optional_id(Some(&log.record_id))?)
             .bind(optional_id(log.started_by_user_id.as_deref())?)
             .bind(log.walks_escalation)
@@ -193,7 +202,9 @@ impl PgOnCallStore {
                     .filter(|name| !name.is_empty())
                     .map(|name| fit(name, 100)),
             )
-            .bind(test_page_severity_id);
+            .bind(test_page_severity_id)
+            .bind(optional_id(log.triggered_by_user_id.as_deref())?)
+            .bind((log.page_again_number > 0).then_some(log.page_again_number));
         let written = query.fetch_one(&self.pool).await.map_err(failed)?;
         let status_before = written
             .try_get::<Option<String>, _>("statusBefore")
@@ -203,6 +214,18 @@ impl PgOnCallStore {
             .try_get::<Option<String>, _>("status")
             .ok()
             .flatten();
+        if status_before.is_none() && !is_test_page && log.started_by_user_id.is_some() {
+            // Whoever asked for a page of people is who started its run, too: they are named
+            // to whom it pages.
+            sqlx::query(
+                r#"UPDATE "OnCallDutyPolicyExecutionLog" SET "triggeredByUserId" = "createdByUserId"
+                   WHERE "_id" = $1"#,
+            )
+            .bind(id_to_write(&log.id)?)
+            .execute(&self.pool)
+            .await
+            .map_err(failed)?;
+        }
         if status_before.is_none()
             && !is_test_page
             && !log.on_call_duty_policy_id.trim().is_empty()
@@ -224,6 +247,16 @@ impl PgOnCallStore {
         if let (Some(feed), Some(id)) = (&self.paging_feed, uuid_of(&log.id)) {
             feed.run_status_written(id, status_before.as_deref(), status_now.as_deref())
                 .await;
+        }
+        // A run held until the on-call hours of its schedules begin says so to no workflow
+        // (`holdRunForOnCallHours`): the next one hears of is that it pages.
+        let is_held = status_now.as_deref() == Some("Waiting")
+            && !matches!(status_before.as_deref(), None | Some("Waiting"));
+        if !is_held {
+            let now: Value = written.try_get("now").map_err(failed)?;
+            let before: Option<Value> = written.try_get("before").map_err(failed)?;
+            let run = id_to_write(&log.id)?;
+            announce_upsert("OnCallDutyPolicyExecutionLog", run, before.as_ref(), &now).await;
         }
         Ok(())
     }
@@ -282,6 +315,8 @@ impl PgOnCallStore {
         .await
         .map_err(failed)?;
         if done.rows_affected() > 0 {
+            let written = ["status", "statusMessage"];
+            announce_update("OnCallDutyPolicyExecutionLog", &[id], &written).await;
             if let Some(feed) = &self.paging_feed {
                 feed.run_status_written(id, Some("Waiting"), Some("Executing"))
                     .await;
@@ -341,7 +376,8 @@ impl PgOnCallStore {
     }
 
     /// One statement writes how far the run came, unless it ended or moved on meanwhile. The
-    /// record's feed hears of how it ended, as from [`Self::upsert_execution_log_impl`].
+    /// record's feed hears of how it ended, and the workflows that wait for a run of what changed,
+    /// as from [`Self::upsert_execution_log_impl`].
     pub(super) async fn write_run_progress_impl(
         &self,
         log: &ExecutionLogRecord,
@@ -352,15 +388,23 @@ impl PgOnCallStore {
         };
         let status = status_text(log.status)?;
         let status_before = status_text(from.status)?;
-        let done = sqlx::query(
-            r#"UPDATE "OnCallDutyPolicyExecutionLog" SET "status" = $2, "statusMessage" = $3,
+        let written: Option<(Value, Value)> = sqlx::query_as(
+            r#"WITH "before" AS (
+                   SELECT "_id", to_jsonb("log") AS "row"
+                   FROM "OnCallDutyPolicyExecutionLog" AS "log" WHERE "_id" = $1 FOR UPDATE
+               )
+               UPDATE "OnCallDutyPolicyExecutionLog" AS "run"
+               SET "status" = $2, "statusMessage" = $3,
                    "lastExecutedEscalationRuleOrder" = $4, "lastExecutedEscalationRuleId" = $5,
                    "lastEscalationRuleExecutedAt" = $6, "executeNextEscalationRuleInMinutes" = $7,
                    "onCallPolicyExecutionRepeatCount" = $8, "pagingStartsAt" = $9,
-                   "updatedAt" = now(), "version" = "version" + 1
-               WHERE "_id" = $1 AND "status" = $12 AND "deletedAt" IS NULL
-               AND "lastExecutedEscalationRuleId" IS NOT DISTINCT FROM $10
-               AND "lastEscalationRuleExecutedAt" IS NOT DISTINCT FROM $11"#,
+                   "updatedAt" = now(), "version" = "run"."version" + 1
+               FROM "before"
+               WHERE "run"."_id" = "before"."_id" AND "run"."status" = $12
+               AND "run"."deletedAt" IS NULL
+               AND "run"."lastExecutedEscalationRuleId" IS NOT DISTINCT FROM $10
+               AND "run"."lastEscalationRuleExecutedAt" IS NOT DISTINCT FROM $11
+               RETURNING "before"."row", to_jsonb("run")"#,
         )
         .bind(id)
         .bind(&status)
@@ -376,66 +420,34 @@ impl PgOnCallStore {
         .bind(optional_id(from.rule_id.as_deref())?)
         .bind(from.since)
         .bind(&status_before)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(failed)?;
-        let is_written = done.rows_affected() > 0;
-        if let (true, Some(feed)) = (is_written, &self.paging_feed) {
+        let Some((before, now)) = written else {
+            return Ok(false);
+        };
+        announce_upsert("OnCallDutyPolicyExecutionLog", id, Some(&before), &now).await;
+        if let Some(feed) = &self.paging_feed {
             feed.run_status_written(id, Some(&status_before), Some(&status))
                 .await;
         }
-        Ok(is_written)
+        Ok(true)
     }
 
-    /// Adds a line to the run's timeline, naming the run's record and event, as each of
-    /// Node's lines does, and the team, schedule and override that sent the page to its
-    /// person, when one did - each only while it is there. A skipped level is a line whose
-    /// status is `Skipped`.
+    /// Adds a line to the run's timeline ([`insert_line_of_run`]), and tells the record's feed.
     pub(super) async fn add_execution_log_timeline_impl(
         &self,
         row: ExecutionLogTimelineRecord,
     ) -> Result<(), DomainError> {
-        let rule_name = row.escalation_rule_id.as_deref().and_then(uuid_of);
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"INSERT INTO "OnCallDutyPolicyExecutionLogTimeline" ("_id", "projectId",
-                   "onCallDutyPolicyId", "onCallDutyPolicyExecutionLogId",
-                   "onCallDutyPolicyEscalationRuleId", "escalationRuleOrder", "escalationRuleName",
-                   "alertSentToUserId", "status", "statusMessage", "userNotificationEventType",
-                   "triggeredByIncidentId", "triggeredByAlertId", "triggeredByIncidentEpisodeId",
-                   "triggeredByAlertEpisodeId", "userBelongsToTeamId", "onCallDutyScheduleId",
-                   "overridedByUserId", "isNextInRotation", "version", "createdByActorType",
-                   "createdAt", "updatedAt")
-               SELECT $1, $2, $3, e."_id", (SELECT r."_id" FROM "OnCallDutyPolicyEscalationRule" r WHERE r."_id" = $5),
-                   $6, (SELECT r."name" FROM "OnCallDutyPolicyEscalationRule" r WHERE r."_id" = $5),
-                   $7, $8, $9, e."userNotificationEventType", e."triggeredByIncidentId",
-                   e."triggeredByAlertId", e."triggeredByIncidentEpisodeId", e."triggeredByAlertEpisodeId",
-                   (SELECT tm."_id" FROM "Team" tm WHERE tm."_id" = $11),
-                   (SELECT s."_id" FROM "OnCallDutyPolicySchedule" s WHERE s."_id" = $12),
-                   (SELECT u."_id" FROM "User" u WHERE u."_id" = $13),
-                   $14, 1, '{SYSTEM_ACTOR}', $10, $10
-               FROM "OnCallDutyPolicyExecutionLog" e WHERE e."_id" = $4"#
-        )))
-        .bind(id_to_write(&row.id)?)
-        .bind(id_to_write(&row.project_id)?)
-        .bind(optional_id(Some(&row.on_call_duty_policy_id))?)
-        .bind(id_to_write(&row.execution_log_id)?)
-        .bind(rule_name)
-        .bind(row.escalation_rule_order)
-        .bind(optional_id(row.alerted_user_id.as_deref())?)
-        .bind(fit(if row.is_skipped { "Skipped" } else { &row.status }, 100))
-        .bind(fit(&row.status_message, 500))
-        .bind(row.created_at)
-        .bind(optional_id(row.team_id.as_deref())?)
-        .bind(optional_id(row.schedule_id.as_deref())?)
-        .bind(optional_id(row.overrided_by_user_id.as_deref())?)
-        .bind(row.is_next_in_rotation)
-        .execute(&self.pool)
-        .await
-        .map_err(failed)?;
+        insert_line_of_run(&self.pool, &row).await?;
+        self.tell_line_written(&row).await;
+        Ok(())
+    }
+
+    async fn tell_line_written(&self, row: &ExecutionLogTimelineRecord) {
         if let (Some(feed), Some(id)) = (&self.paging_feed, uuid_of(&row.id)) {
             feed.step_created(id).await;
         }
-        Ok(())
     }
 
     pub(super) async fn set_execution_log_timeline_status_impl(
@@ -544,6 +556,26 @@ impl PgOnCallStore {
                 .await
             }
         }
+    }
+
+    /// The person's pages about a record. Nobody has one about a record of no such kind.
+    pub(super) async fn list_pages_of_person_about_impl(
+        &self,
+        project_id: &str,
+        record_kind: TriggeredRecordKind,
+        record_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<UserOnCallLogRecord>, DomainError> {
+        let (Some(column), Some(project), Some(record), Some(user)) = (
+            triggered_by_column(record_kind),
+            uuid_of(project_id),
+            uuid_of(record_id),
+            uuid_of(user_id),
+        ) else {
+            return Ok(Vec::new());
+        };
+        let filter = format!(r#"u."projectId" = $1 AND u."{column}" = $2 AND u."userId" = $3"#);
+        self.user_logs(&filter, &[project, record, user]).await
     }
 
     /// Writes a person's page. Node names, on each page, the line of the run that paged the
@@ -761,30 +793,16 @@ impl PgOnCallStore {
         let Some(log_id) = uuid_of(user_on_call_log_id) else {
             return Ok(0);
         };
-        let allowed: Vec<String> = from_statuses.iter().map(|s| (*s).to_string()).collect();
-        let written: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-            r#"UPDATE "UserOnCallLogTimeline" AS t
-               SET "status" = $3,
-                   "statusMessage" = $4,
-                   "version" = t."version" + 1,
-                   "updatedAt" = now()
-               FROM (SELECT "_id", "status" FROM "UserOnCallLogTimeline"
-                     WHERE "userNotificationLogId" = $1 AND "deletedAt" IS NULL
-                       AND "status" = ANY($2)
-                     FOR UPDATE) AS before
-               WHERE t."_id" = before."_id"
-               RETURNING t."_id", t."projectId", before."status""#,
-        )
-        .bind(log_id)
-        .bind(&allowed)
-        .bind(to_status)
-        .bind(status_message)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(failed)?;
+        let to = (to_status, status_message);
+        let written = move_notifications(&self.pool, &[log_id], from_statuses, to).await?;
+        self.tell_notifications_moved(&written, to_status).await;
+        Ok(written.len() as u64)
+    }
+
+    async fn tell_notifications_moved(&self, moved: &[MovedNotification], to_status: &str) {
         if is_notification_delivered_status(to_status) {
             let milestones = self.milestones();
-            for (_, pid, _) in &written {
+            for (_, pid, _) in moved {
                 milestones.reach_in_background(
                     pid.to_string(),
                     ActivationMilestone::FirstNotificationDelivered,
@@ -793,12 +811,46 @@ impl PgOnCallStore {
             }
         }
         if let Some(feed) = &self.paging_feed {
-            for (id, _, before) in &written {
+            for (id, _, before) in moved {
                 feed.notification_status_written(*id, to_status, before.as_deref())
                     .await;
             }
         }
-        Ok(written.len() as u64)
+    }
+
+    /// Writes in one transaction that a person passes `pages` of theirs on: a page that says so
+    /// while its run waits for its person, or the other way round, would hold the next level back
+    /// for the whole wait (#17760). The record's feed hears of it once it is written.
+    pub(super) async fn pass_pages_on_impl(
+        &self,
+        line: ExecutionLogTimelineRecord,
+        pages: Vec<UserOnCallLogRecord>,
+    ) -> Result<(), DomainError> {
+        let ids = pages
+            .iter()
+            .map(|page| id_to_write(&page.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let status = status_text(UserNotificationExecutionStatus::PassedOn)?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        insert_line_of_run(&mut *tx, &line).await?;
+        sqlx::query(
+            r#"UPDATE "UserOnCallLog" SET "status" = $2, "statusMessage" = $3, "updatedAt" = $4,
+                   "version" = "version" + 1
+               WHERE "_id" = ANY($1)"#,
+        )
+        .bind(&ids)
+        .bind(&status)
+        .bind(&line.status_message)
+        .bind(line.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+        let to = ("Passed On", line.status_message.as_str());
+        let moved = move_notifications(&mut *tx, &ids, &PASS_ON_MOVES_ON_FROM, to).await?;
+        tx.commit().await.map_err(failed)?;
+        self.tell_line_written(&line).await;
+        self.tell_notifications_moved(&moved, "Passed On").await;
+        Ok(())
     }
 
     pub(super) async fn resolve_user_display_names_impl(
@@ -834,6 +886,29 @@ impl PgOnCallStore {
             .into_iter()
             .filter(|(_, name)| !name.is_empty())
             .map(|(id, name)| (id.to_string().to_lowercase(), name))
+            .collect())
+    }
+
+    pub(super) async fn read_people_impl(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, PersonInWords>, DomainError> {
+        let ids: Vec<Uuid> = user_ids.iter().filter_map(|id| uuid_of(id)).collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, Option<String>, Option<String>)> = sqlx::query_as(
+            r#"SELECT "_id", COALESCE(NULLIF(btrim("name"), ''), NULLIF(btrim("email"), '')),
+                      NULLIF(btrim("timezone"), '')
+               FROM "User" WHERE "_id" = ANY($1) AND "deletedAt" IS NULL"#,
+        )
+        .bind(&ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, name, timezone)| (id.to_string(), PersonInWords { name, timezone }))
             .collect())
     }
 
@@ -915,223 +990,6 @@ impl PgOnCallStore {
         ))
     }
 
-    pub(super) async fn acknowledge_triggered_record_impl(
-        &self,
-        project_id: &str,
-        record_kind: TriggeredRecordKind,
-        record_id: &str,
-        user_id: &str,
-        at: DateTime<Utc>,
-    ) -> Result<bool, DomainError> {
-        let (Some(proj_uuid), Some(rec_uuid), Some(user_uuid)) =
-            (uuid_of(project_id), uuid_of(record_id), uuid_of(user_id))
-        else {
-            return Ok(false);
-        };
-        let (
-            record_table,
-            state_table,
-            current_col,
-            timeline_table,
-            record_fk_col,
-            timeline_state_col,
-            triggered_col,
-        ) = match record_kind {
-            TriggeredRecordKind::Incident => (
-                "Incident",
-                "IncidentState",
-                "currentIncidentStateId",
-                "IncidentStateTimeline",
-                "incidentId",
-                "incidentStateId",
-                "triggeredByIncidentId",
-            ),
-            TriggeredRecordKind::Alert => (
-                "Alert",
-                "AlertState",
-                "currentAlertStateId",
-                "AlertStateTimeline",
-                "alertId",
-                "alertStateId",
-                "triggeredByAlertId",
-            ),
-            TriggeredRecordKind::IncidentEpisode => (
-                "IncidentEpisode",
-                "IncidentState",
-                "currentIncidentStateId",
-                "IncidentEpisodeStateTimeline",
-                "incidentEpisodeId",
-                "incidentStateId",
-                "triggeredByIncidentEpisodeId",
-            ),
-            TriggeredRecordKind::AlertEpisode => (
-                "AlertEpisode",
-                "AlertState",
-                "currentAlertStateId",
-                "AlertEpisodeStateTimeline",
-                "alertEpisodeId",
-                "alertStateId",
-                "triggeredByAlertEpisodeId",
-            ),
-            TriggeredRecordKind::TestPage => return Ok(false),
-        };
-
-        let mut tx = self.begin().await?;
-        let cur_state_sql = format!(
-            r#"SELECT "{current_col}" FROM "{record_table}"
-               WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL
-               FOR UPDATE"#
-        );
-        let cur_state: Option<Option<Uuid>> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(cur_state_sql))
-                .bind(rec_uuid)
-                .bind(proj_uuid)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(failed)?;
-        let Some(cur_state_id) = cur_state else {
-            tx.rollback().await.map_err(failed)?;
-            return Ok(false);
-        };
-
-        // Load project states to find the acknowledged state and verify current state < ack order.
-        let states_sql = format!(
-            r#"SELECT "_id", COALESCE("order", 0), COALESCE("isAcknowledgedState", FALSE), COALESCE("isResolvedState", FALSE)
-               FROM "{state_table}"
-               WHERE "projectId" = $1 AND "deletedAt" IS NULL
-               ORDER BY COALESCE("order", 0) ASC, "_id" ASC"#
-        );
-        let state_rows: Vec<(Uuid, i32, bool, bool)> =
-            sqlx::query_as(sqlx::AssertSqlSafe(states_sql))
-                .bind(proj_uuid)
-                .fetch_all(&mut *tx)
-                .await
-                .map_err(failed)?;
-        let Some((ack_state_id, ack_order, _, _)) =
-            state_rows.iter().find(|(_, _, is_ack, _)| *is_ack).copied()
-        else {
-            tx.rollback().await.map_err(failed)?;
-            return Ok(false);
-        };
-        if let Some(cur_id) = cur_state_id {
-            if let Some((_, cur_order, cur_is_ack, cur_is_res)) =
-                state_rows.iter().find(|(sid, _, _, _)| *sid == cur_id)
-            {
-                if *cur_is_ack || *cur_is_res || *cur_order >= ack_order {
-                    tx.rollback().await.map_err(failed)?;
-                    return Ok(false);
-                }
-            }
-        }
-
-        // Close any open state timeline row for this record.
-        let close_tl_sql = format!(
-            r#"UPDATE "{timeline_table}"
-               SET "endsAt" = $2, "updatedAt" = now(), "version" = "version" + 1
-               WHERE "{record_fk_col}" = $1 AND "endsAt" IS NULL AND "deletedAt" IS NULL"#
-        );
-        sqlx::query(sqlx::AssertSqlSafe(close_tl_sql))
-            .bind(rec_uuid)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-
-        // Insert the acknowledged state timeline row as the acknowledging user.
-        let insert_tl_sql = format!(
-            r#"INSERT INTO "{timeline_table}" (
-                   "_id", "projectId", "{record_fk_col}", "{timeline_state_col}",
-                   "createdByUserId", "startsAt", "isOwnerNotified",
-                   "version", "createdByActorType", "createdAt", "updatedAt"
-               ) VALUES (
-                   $1, $2, $3, $4,
-                   $5, $6, FALSE,
-                   1, 'User', now(), now()
-               )"#
-        );
-        sqlx::query(sqlx::AssertSqlSafe(insert_tl_sql))
-            .bind(Uuid::new_v4())
-            .bind(proj_uuid)
-            .bind(rec_uuid)
-            .bind(ack_state_id)
-            .bind(user_uuid)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-
-        // Advance the record's current state column.
-        let update_rec_sql = format!(
-            r#"UPDATE "{record_table}"
-               SET "{current_col}" = $2, "version" = "version" + 1, "updatedAt" = now()
-               WHERE "_id" = $1 AND "deletedAt" IS NULL"#
-        );
-        sqlx::query(sqlx::AssertSqlSafe(update_rec_sql))
-            .bind(rec_uuid)
-            .bind(ack_state_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-
-        // Start acknowledgement timeout clocks for policies on this record that configure one.
-        let start_clock_sql = format!(
-            r#"UPDATE "OnCallDutyPolicyExecutionLog" AS log
-               SET "acknowledgementTimeoutStartedAt" = COALESCE(log."acknowledgementTimeoutStartedAt", $2),
-                   "version" = log."version" + 1,
-                   "updatedAt" = now()
-               FROM "OnCallDutyPolicy" AS pol
-               WHERE log."{triggered_col}" = $1
-                 AND log."onCallDutyPolicyId" = pol."_id"
-                 AND log."deletedAt" IS NULL
-                 AND pol."deletedAt" IS NULL
-                 AND COALESCE(pol."isArchived", FALSE) = FALSE
-                 AND COALESCE(log."isObserverPage", FALSE) = FALSE
-                 AND pol."acknowledgementTimeoutInMinutes" IS NOT NULL
-                 AND pol."acknowledgementTimeoutInMinutes" > 0
-                 AND log."acknowledgementTimeoutStartedAt" IS NULL"#
-        );
-        sqlx::query(sqlx::AssertSqlSafe(start_clock_sql))
-            .bind(rec_uuid)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-
-        // Answer open person pages (and hand-started pages) of this user on this record.
-        let answer_person_sql = format!(
-            r#"UPDATE "UserOnCallLog"
-               SET "status" = 'Completed',
-                   "acknowledgedAt" = COALESCE("acknowledgedAt", $3),
-                   "acknowledgedByUserId" = COALESCE("acknowledgedByUserId", $2),
-                   "version" = "version" + 1,
-                   "updatedAt" = now()
-               WHERE "{triggered_col}" = $1
-                 AND "userId" = $2
-                 AND "deletedAt" IS NULL
-                 AND "status" IN ('Scheduled', 'Started', 'Executing', 'Already Paged')"#
-        );
-        sqlx::query(sqlx::AssertSqlSafe(answer_person_sql))
-            .bind(rec_uuid)
-            .bind(user_uuid)
-            .bind(at)
-            .execute(&mut *tx)
-            .await
-            .map_err(failed)?;
-
-        tx.commit().await.map_err(failed)?;
-        if matches!(
-            record_kind,
-            TriggeredRecordKind::Incident | TriggeredRecordKind::Alert
-        ) {
-            self.milestones().reach_in_background(
-                proj_uuid.to_string(),
-                ActivationMilestone::FirstIncidentOrAlertAcknowledged,
-                Some(at),
-            );
-        }
-        Ok(true)
-    }
-
     pub(super) async fn start_ack_timeout_on_page_acknowledged_impl(
         &self,
         execution_log_id: &str,
@@ -1159,20 +1017,21 @@ impl PgOnCallStore {
             TriggeredRecordKind::AlertEpisode => "AlertEpisode",
             TriggeredRecordKind::TestPage => return Ok(()),
         };
+        // Nobody edited the record, so it was not changed just now ("updatedAt").
         let sql = format!(
-            r#"UPDATE "{table_name}"
-               SET "firstPagedAt" = $2,
-                   "updatedAt" = now()
-               WHERE "_id" = $1
-                 AND "firstPagedAt" IS NULL
-                 AND "deletedAt" IS NULL"#
+            r#"UPDATE "{table_name}" SET "firstPagedAt" = $2
+               WHERE "_id" = $1 AND "firstPagedAt" IS NULL AND "deletedAt" IS NULL
+               RETURNING "projectId""#
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        let first_paged: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(rec_uuid)
             .bind(at)
-            .execute(&self.pool)
+            .fetch_optional(&self.pool)
             .await
             .map_err(failed)?;
+        if let (Some(project_id), Some(feed)) = (first_paged, &self.paging_feed) {
+            feed.first_paged(table_name, project_id, rec_uuid);
+        }
         Ok(())
     }
 
@@ -1201,4 +1060,86 @@ impl PgOnCallStore {
             .map(|id| id.to_string().to_lowercase())
             .collect())
     }
+}
+
+/// Adds a line to a run's timeline, naming the run's record and event, as each of Node's lines
+/// does, and the team, schedule and override that sent the page to its person, when one did -
+/// each only while it is there. A skipped level is a line whose status is `Skipped`.
+async fn insert_line_of_run(
+    executor: impl sqlx::PgExecutor<'_>,
+    row: &ExecutionLogTimelineRecord,
+) -> Result<(), DomainError> {
+    let rule_name = row.escalation_rule_id.as_deref().and_then(uuid_of);
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO "OnCallDutyPolicyExecutionLogTimeline" ("_id", "projectId",
+                   "onCallDutyPolicyId", "onCallDutyPolicyExecutionLogId",
+                   "onCallDutyPolicyEscalationRuleId", "escalationRuleOrder", "escalationRuleName",
+                   "alertSentToUserId", "status", "statusMessage", "userNotificationEventType",
+                   "triggeredByIncidentId", "triggeredByAlertId", "triggeredByIncidentEpisodeId",
+                   "triggeredByAlertEpisodeId", "userBelongsToTeamId", "onCallDutyScheduleId",
+                   "overridedByUserId", "isNextInRotation", "version", "createdByActorType",
+                   "createdAt", "updatedAt")
+               SELECT $1, $2, $3, e."_id", (SELECT r."_id" FROM "OnCallDutyPolicyEscalationRule" r WHERE r."_id" = $5),
+                   $6, (SELECT r."name" FROM "OnCallDutyPolicyEscalationRule" r WHERE r."_id" = $5),
+                   $7, $8, $9, e."userNotificationEventType", e."triggeredByIncidentId",
+                   e."triggeredByAlertId", e."triggeredByIncidentEpisodeId", e."triggeredByAlertEpisodeId",
+                   (SELECT tm."_id" FROM "Team" tm WHERE tm."_id" = $11),
+                   (SELECT s."_id" FROM "OnCallDutyPolicySchedule" s WHERE s."_id" = $12),
+                   (SELECT u."_id" FROM "User" u WHERE u."_id" = $13),
+                   $14, 1, '{SYSTEM_ACTOR}', $10, $10
+               FROM "OnCallDutyPolicyExecutionLog" e WHERE e."_id" = $4"#
+        )))
+        .bind(id_to_write(&row.id)?)
+        .bind(id_to_write(&row.project_id)?)
+        .bind(optional_id(Some(&row.on_call_duty_policy_id))?)
+        .bind(id_to_write(&row.execution_log_id)?)
+        .bind(rule_name)
+        .bind(row.escalation_rule_order)
+        .bind(optional_id(row.alerted_user_id.as_deref())?)
+        .bind(fit(if row.is_skipped { "Skipped" } else { &row.status }, 100))
+        .bind(fit(&row.status_message, 500))
+        .bind(row.created_at)
+        .bind(optional_id(row.team_id.as_deref())?)
+        .bind(optional_id(row.schedule_id.as_deref())?)
+        .bind(optional_id(row.overrided_by_user_id.as_deref())?)
+        .bind(row.is_next_in_rotation)
+    .execute(executor)
+    .await
+    .map_err(failed)?;
+    Ok(())
+}
+
+/// A notification that moved on: its id, its project, and the status it had.
+type MovedNotification = (Uuid, Uuid, Option<String>);
+
+/// Moves the notifications of `pages` that are in one of `from_statuses` to a status, with what
+/// is said of it (`to`).
+async fn move_notifications(
+    executor: impl sqlx::PgExecutor<'_>,
+    pages: &[Uuid],
+    from_statuses: &[&str],
+    to: (&str, &str),
+) -> Result<Vec<MovedNotification>, DomainError> {
+    let allowed: Vec<String> = from_statuses.iter().map(|s| (*s).to_string()).collect();
+    let (to_status, status_message) = to;
+    sqlx::query_as(
+        r#"UPDATE "UserOnCallLogTimeline" AS t
+           SET "status" = $3,
+               "statusMessage" = $4,
+               "version" = t."version" + 1,
+               "updatedAt" = now()
+           FROM (SELECT "_id", "status" FROM "UserOnCallLogTimeline"
+                 WHERE "userNotificationLogId" = ANY($1) AND "deletedAt" IS NULL
+                   AND "status" = ANY($2)
+                 FOR UPDATE) AS before
+           WHERE t."_id" = before."_id"
+           RETURNING t."_id", t."projectId", before."status""#,
+    )
+    .bind(pages)
+    .bind(&allowed)
+    .bind(to_status)
+    .bind(status_message)
+    .fetch_all(executor)
+    .await
+    .map_err(failed)
 }

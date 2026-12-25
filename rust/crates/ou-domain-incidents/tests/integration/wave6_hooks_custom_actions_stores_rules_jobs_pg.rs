@@ -16,6 +16,7 @@
 //! - `who_is_told/{reader.rs, owners.rs, people.rs, levels.rs}` + `monitor_pause/edits.rs` +
 //!   `call_transcripts/removal.rs` (untracked reading + connected workspace).
 
+use crate::readiness_pg::without_a_method;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
@@ -51,6 +52,7 @@ use ou_domain_incidents::link_pages::{
 use ou_domain_incidents::live_notifications::LiveNotificationDispatcher;
 use ou_domain_incidents::owner_reminders::send_unresolved_reminders;
 use ou_domain_incidents::page_links::{sign_page_link_token, PAGE_LINK_TOKEN_PARAM};
+use ou_domain_incidents::paging_feed::PagingFeed;
 use ou_domain_incidents::pg::{PgIncidentsStore, PgOnCallStore};
 use ou_domain_incidents::record_access::{build_record_access, RecordAccessKind};
 use ou_domain_incidents::rules::{
@@ -66,7 +68,9 @@ use ou_domain_incidents::state::{
 };
 use ou_domain_incidents::twilio::InMemoryTwilioAccounts;
 use ou_http_kit::ssrf::{AllowlistEntry, SsrfPolicy};
-use ou_model_hooks::{register_model_hooks as register_base_model_hooks, ModelHookDeps};
+use ou_model_hooks::{
+    register_model_hooks as register_base_model_hooks, DashboardUrl, ModelHookDeps,
+};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
 use ou_notifications::email_settings::{
@@ -157,6 +161,16 @@ fn build_hooked_service(pool: &PgPool) -> TestResult<Arc<PgService>> {
             ..PgServiceConfig::default()
         },
     )))
+}
+
+/// The on-call store of a server: what an answer writes goes through its records' service.
+fn on_call_store(pool: &PgPool) -> TestResult<PgOnCallStore> {
+    let feed = PagingFeed::new(
+        pool.clone(),
+        build_hooked_service(pool)?,
+        DashboardUrl::new(true, "oneuptime.example.com"),
+    );
+    Ok(PgOnCallStore::new(pool.clone(), SECRET, None).with_paging_feed(feed))
 }
 
 fn build_mail_service(pool: &PgPool) -> (Arc<MailService>, Arc<AtomicUsize>) {
@@ -609,7 +623,7 @@ async fn wave6_custom_channel_actions_and_link_pages_pg() -> TestResult {
     let state = IncidentsDomainState::new(
         Arc::new(InMemoryAuthResolver::new(SECRET)),
         Arc::new(PgIncidentsStore::new(pool.clone())),
-        Arc::new(PgOnCallStore::new(pool.clone(), SECRET, None)),
+        Arc::new(on_call_store(&pool)?),
         Arc::new(ReferenceAiDraftProvider),
         Arc::new(ReferenceTranscriptProvider::default()),
         Arc::new(RecordingNotificationDispatcher::default()),
@@ -861,7 +875,7 @@ async fn wave6_hooks_oncall_feeds_records_lifecycle_and_public_notes_pg() -> Tes
         )
         .await?;
 
-    // Update episode fields -> triggers post_episode_update_feeds!
+    // Update episode fields -> its feed tells of them!
     let mut ep_q = Map::new();
     ep_q.insert("_id".into(), json!(ep_id.to_string()));
     let mut ep_upd = Map::new();
@@ -1078,9 +1092,9 @@ async fn wave6_pg_oncall_stores_and_live_holiday_refresh_pg() -> TestResult {
     let (mail, sent_emails) = build_mail_service(&pool);
     let now = Utc::now();
 
-    let store = PgOnCallStore::new(pool.clone(), SECRET, None);
+    let store = on_call_store(&pool)?;
 
-    // 1. acknowledge_triggered_record across ALL 4 record kinds (Incident, Alert, IncidentEpisode, AlertEpisode)!
+    // 1. Each kind of record is acknowledged once, and left as it is after that.
     let inc_id = Uuid::new_v4();
     let alert_id = Uuid::new_v4();
     let iep_id = Uuid::new_v4();
@@ -1139,15 +1153,17 @@ async fn wave6_pg_oncall_stores_and_live_holiday_refresh_pg() -> TestResult {
         (TriggeredRecordKind::IncidentEpisode, iep_id),
         (TriggeredRecordKind::AlertEpisode, aep_id),
     ] {
-        store
-            .acknowledge_triggered_record(
-                &s.project_id.to_string(),
-                kind,
-                &id.to_string(),
-                &s.user1.to_string(),
-                now,
-            )
-            .await?;
+        for is_acknowledged_now in [true, false] {
+            let acknowledged = store
+                .acknowledge_triggered_record(
+                    &s.project_id.to_string(),
+                    kind,
+                    &id.to_string(),
+                    &s.user1.to_string(),
+                )
+                .await?;
+            assert_eq!(acknowledged, is_acknowledged_now, "{kind:?}");
+        }
     }
 
     // 2. list_user_projects_with_on_call_policies + refresh_schedule_roster_and_bump_version!
@@ -1272,7 +1288,7 @@ async fn wave6_pg_oncall_stores_and_live_holiday_refresh_pg() -> TestResult {
             Some(&s.inc_sev1.to_string()),
         )
         .await?;
-    assert!(preview_rules.is_some_and(|r| r.has_rule));
+    assert!(preview_rules.has_rule);
 
     // 4. LiveNotificationDispatcher: refresh_holiday_calendar against local mock .ics HTTP server + dispatch_setup_reminder!
     let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270704\r\nDTEND;VALUE=DATE:20270705\r\nSUMMARY:Independence Day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
@@ -1338,7 +1354,10 @@ async fn wave6_pg_oncall_stores_and_live_holiday_refresh_pg() -> TestResult {
         .is_err());
 
     dispatcher
-        .dispatch_setup_reminder(&s.project_id.to_string(), &s.user1.to_string())
+        .dispatch_setup_reminder(
+            &s.project_id.to_string(),
+            &without_a_method(s.user1, "alice@example.com"),
+        )
         .await?;
     assert!(sent_emails.load(Ordering::SeqCst) >= 1);
     Ok(())
@@ -1456,8 +1475,16 @@ async fn wave6_owner_runbook_rules_alert_fallback_and_grouping_buffer_pg() -> Te
     .bind(s.monitor_id)
     .execute(&pool)
     .await?;
-    let air_res =
-        evaluate_alert_incident_rules(&pool, &service, SECRET, s.project_id, alert_id, now).await?;
+    let air_res = evaluate_alert_incident_rules(
+        &pool,
+        &service,
+        SECRET,
+        &DashboardUrl::default(),
+        s.project_id,
+        alert_id,
+        now,
+    )
+    .await?;
     let declared_inc = match air_res {
         AlertIncidentRuleResult::DeclaredIncident(id) => id,
         other => return Err(format!("expected DeclaredIncident, got {other:?}").into()),
@@ -1889,6 +1916,7 @@ async fn wave6_domain_jobs_sla_maintenance_owner_reminders_and_record_access_pg(
     let _ = send_unresolved_reminders(&deps, &deadline, ReminderRecordKind::Alert).await?;
     let _ = send_unresolved_reminders(&deps, &deadline, ReminderRecordKind::ScheduledMaintenance)
         .await?;
+    ou_domain_incidents::on_their_way::finish().await;
 
     // 5. record_access::build_record_access on Incident for root + tenant viewer!
     let ra_root = build_record_access(
@@ -2019,7 +2047,7 @@ async fn wave6_who_is_told_pg_monitor_pause_edits_and_transcript_untracked_pg() 
     let state = IncidentsDomainState::new(
         resolver,
         Arc::new(PgIncidentsStore::new(pool.clone())),
-        Arc::new(PgOnCallStore::new(pool.clone(), SECRET, None)),
+        Arc::new(on_call_store(&pool)?),
         Arc::new(ReferenceAiDraftProvider),
         Arc::new(ReferenceTranscriptProvider::default()),
         Arc::new(RecordingNotificationDispatcher::default()),

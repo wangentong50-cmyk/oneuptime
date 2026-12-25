@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse svarer ikke
 
-ClickHouse lagrer logger, målinger, traces og monitorresultater. Så lenge den ikke svarer, lagres ingen av dem. De vanlige årsakene: Containeren eller poden stoppet, disken er full, eller den gikk tom for minne.
+ClickHouse lagrer logger, målinger, traces og monitorresultater. Så lenge den ikke svarer, lagres ingen av dem. Monitorer av logger, målinger og traces venter på den. Alle andre monitorer, hendelser og vakttilkallinger går videre. OneUptime starter også uten den, og bruker den så snart den svarer. De vanlige årsakene: Containeren eller poden stoppet, disken er full, eller den gikk tom for minne.
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey svarer ikke
 
-Valkey holder OneUptimes cache, tellerne for hastighetsgrensene og låsene, og formidler sanntidsoppdateringene. Så lenge den ikke svarer, stopper sanntidsoppdateringene, og ingen kan logge inn, fordi forsøkene ikke kan telles. Monitorer, vakttilkallinger og de andre bakgrunnsjobbene går videre. De vanlige årsakene: Containeren eller poden stoppet, den gikk tom for minne, eller passordet OneUptime kobler til med, er ikke Valkey sitt.
+Valkey holder OneUptimes cache, tellerne for hastighetsgrensene og låsene, og formidler sanntidsoppdateringene. Så lenge den ikke svarer, stopper sanntidsoppdateringene, og ingen kan logge inn, fordi forsøkene ikke kan telles. Monitorer, vakttilkallinger og de andre bakgrunnsjobbene går videre. OneUptime starter også uten den, og bruker den så snart den svarer. De vanlige årsakene: Containeren eller poden stoppet, den gikk tom for minne, eller passordet OneUptime kobler til med, er ikke Valkey sitt.
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 Sett `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, legg CA-en som signerte sertifikatet til PostgreSQL, i `DATABASE_SSL_CA` med mindre en offentlig CA gjorde det, og kjør `npm start`. Når sertifikatet ikke godkjennes, kobler ikke OneUptime til, og loggen til appen sier hvorfor:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 Se hva appen får fra verdiene dine:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 Sett `externalPostgres.ssl.verify: true`, med CA-en som signerte sertifikatet til PostgreSQL, i `externalPostgres.ssl.ca` med mindre en offentlig CA gjorde det, og kjør `helm upgrade`. Når sertifikatet ikke godkjennes, kobler ikke OneUptime til, og appen og migrerings-Jobben logger hvorfor:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ En sonde kjører mange overvåkingsworkere som hver henter få monitorer om gang
 
 Sonden kan ikke sende native ICMP-ping, så ping-monitorer faller tilbake eller feiler. En sonde trenger capabilityen `NET_RAW`, eller en `net.ipv4.ping_group_range` som omfatter brukeren dens.
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-OneUptimes sonder `probe-1` og `probe-2` får `NET_RAW`. For en sonde du kjører selv, legger du til `--cap-add NET_RAW` i `docker run`-kommandoen dens, eller `cap_add: [NET_RAW]` i Compose-tjenesten dens.
+OneUptimes sonder `probe-1` og `probe-2` får `NET_RAW`. Nevner funnet `no-new-privileges`, er Compose-filene dine eldre enn sondens image: Kjør `npm run update`, som bringer begge til samme utgivelse. For en sonde du kjører selv, legger du til `--cap-add NET_RAW` i `docker run`-kommandoen dens, eller `cap_add: [NET_RAW]` i Compose-tjenesten dens.
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-Chartet gir sondene sine `NET_RAW`. Et admission-nivå for Pod Security eller en policy som fjerner den, hindrer ping i å virke: Tillat den for sondens poder, eller sett sysctl-en `net.ipv4.ping_group_range` til `0 2147483647` i podenes sikkerhetskontekst.
+Chartet gir sondene sine `NET_RAW` og setter sysctl-en `net.ipv4.ping_group_range` til `0 2147483647` for podene deres, slik at de pinger også der en policy fjerner kapabiliteten. Hvis en sonde fortsatt ikke kan pinge, legger du til denne sysctl-en i `probes.<name>.podSecurityContext.sysctls` i Helm-verdiene dine: En liste du setter der, erstatter chartets.
 :::
 
 ### Syntetisk nettleser på sonde

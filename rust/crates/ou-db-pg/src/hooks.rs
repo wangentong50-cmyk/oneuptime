@@ -7,14 +7,18 @@
 //! need, into a [`PgHookRegistry`]; the server builds one registry from every crate's and
 //! hands it to each `PgService` through `PgServiceConfig::hooks`.
 
+pub mod create_limit;
+
 use crate::job_with_record::JobWithRecord;
 use crate::metadata::find_table;
 use crate::project_references::ProjectReferenceWrite;
 use crate::props::{DbError, InteractionProps};
 use crate::query::{extract_uuid, ScopePredicate};
 use crate::service::{ListChanges, MovedRow, PgHooks, PgRow, PgService};
+use crate::writes_with_record::WritesWithRecord;
 use crate::written_rows::WrittenRowsListener;
 use async_trait::async_trait;
+use create_limit::CreateLimit;
 use ou_schema_ir::PgTableDescriptor;
 use ou_wire::LIMIT_MAX;
 use serde::de::DeserializeOwned;
@@ -95,6 +99,9 @@ pub struct CreateBy {
     /// after `create` returns and release `RecordCreatedFollowUp` itself (Node's
     /// `CreatedNotificationHold`, as the `Caller`, e.g. `ToolImportApplier::create_policy`).
     pub caller_holds_follow_up: bool,
+    /// What the create is decided by together with its `INSERT` (Node's `getCreateLimit`): its
+    /// `on_before_create` hooks add to it (`ProjectCountLimit::hold`).
+    pub limits: Vec<Arc<dyn CreateLimit>>,
 }
 
 impl CreateBy {
@@ -107,6 +114,7 @@ impl CreateBy {
             fields_left_out: Vec::new(),
             server_set_columns: PgRow::new(),
             caller_holds_follow_up: false,
+            limits: Vec::new(),
         }
     }
 }
@@ -225,6 +233,12 @@ pub struct UpdateBy {
     /// secret, is recorded as changed and never with its value. Only server code / hooks set
     /// them.
     pub audit_log_include_columns: Vec<String>,
+    /// The job that goes with each row it writes, by the row's id: queued in the transaction
+    /// that writes the row. Only server code / hooks set them.
+    pub jobs: HashMap<Uuid, JobWithRecord>,
+    /// What else changes with each row it writes, in the transaction that writes the row. Only
+    /// server code / hooks set them.
+    pub writes: Vec<Arc<dyn WritesWithRecord>>,
 }
 
 impl UpdateBy {
@@ -243,6 +257,8 @@ impl UpdateBy {
             row_write_sql: BTreeMap::new(),
             server_set_columns: PgRow::new(),
             audit_log_include_columns: Vec::new(),
+            jobs: HashMap::new(),
+            writes: Vec::new(),
         }
     }
 
@@ -278,6 +294,9 @@ pub struct DeleteBy {
     /// a hook's read of the rows it deletes (`find_rows_and_hold_delete_to_them`) reads them
     /// too (Node's `hardDeletes`).
     pub finds_deleted_rows: bool,
+    /// Jobs that go with the delete: queued in the transaction that deletes the rows, where it
+    /// finds any. Only server code / hooks set them.
+    pub jobs: Vec<JobWithRecord>,
 }
 
 impl DeleteBy {
@@ -291,6 +310,7 @@ impl DeleteBy {
             props,
             narrowed_by: Vec::new(),
             finds_deleted_rows: false,
+            jobs: Vec::new(),
         }
     }
 
@@ -321,6 +341,15 @@ pub struct OnCreate {
     /// `on_create_success` returns: true unless that hook says otherwise (a Node service's
     /// `onTriggerWorkflow` that leaves a record out).
     pub starts_workflows: bool,
+    /// What the create answers instead of its record, which is kept: a hook that could not do all
+    /// that was asked for with the record says so here, and everything that follows the create is
+    /// done first.
+    pub shortfall: Option<DbError>,
+    /// Updates to write in the transaction that writes the record, which `on_create_permitted`
+    /// sets: the record and all of them are written, or nothing is. The checks and hooks of each
+    /// run as [`PgService::update_by`] runs them, those after its write before the record's own
+    /// `on_create_success`.
+    pub updates: Vec<(&'static PgTableDescriptor, UpdateBy)>,
     /// A job to queue in the transaction that writes the record, which `on_create_permitted`
     /// sets: the one that goes on with the create should its server stop.
     pub job: Option<JobWithRecord>,
@@ -342,6 +371,8 @@ impl OnCreate {
             create_by,
             carry_forward,
             starts_workflows: true,
+            shortfall: None,
+            updates: Vec::new(),
             job: None,
             resumed: None,
         }
@@ -741,6 +772,18 @@ pub trait ModelHooks: Send + Sync {
         _props: &InteractionProps,
     ) -> Result<(), DbError> {
         Ok(())
+    }
+
+    /// OneUptime wrote `columns` of the rows `ids` of `project_id` with SQL of its own, as
+    /// bookkeeping nobody hears of ([`PgService::follow_bookkeeping`]): what is worked out from
+    /// them is worked out again. The write stands whatever comes of it, so what fails is logged.
+    async fn on_bookkeeping_written(
+        &self,
+        _ctx: HookContext<'_>,
+        _project_id: Uuid,
+        _ids: &[Uuid],
+        _columns: &[&str],
+    ) {
     }
 
     /// The record that stands already for what a create asks for, on a table whose Node service
@@ -1369,6 +1412,20 @@ impl ModelHooks for Layered {
         self.own
             .on_move_in_list_success(ctx, row, changed_rows, props)
             .await
+    }
+
+    async fn on_bookkeeping_written(
+        &self,
+        ctx: HookContext<'_>,
+        project_id: Uuid,
+        ids: &[Uuid],
+        columns: &[&str],
+    ) {
+        for hooks in [&self.base, &self.own] {
+            hooks
+                .on_bookkeeping_written(ctx, project_id, ids, columns)
+                .await;
+        }
     }
 
     async fn check_create_before_references(

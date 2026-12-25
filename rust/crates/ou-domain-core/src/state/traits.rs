@@ -75,16 +75,6 @@ pub trait ProjectStore: Send + Sync {
         project_id: &str,
         user_id: &str,
     ) -> Result<bool, DomainError>;
-    /// Records a `DeletedProject` snapshot when a project is deleted (#14264, #13889).
-    async fn record_deleted_project(
-        &self,
-        project: &ProjectRecord,
-        deletion_reason: Option<&str>,
-        deleted_by_user_id: Option<&str>,
-    ) -> Result<(), DomainError> {
-        let _ = (project, deletion_reason, deleted_by_user_id);
-        Ok(())
-    }
     /// Updates a local `BillingInvoice` row's status (e.g. `"void"`) after provider mutation.
     async fn update_billing_invoice_status(
         &self,
@@ -792,12 +782,13 @@ pub trait MonitorStore: Send + Sync {
         let _ = (project_id, rule_id);
         Ok(None)
     }
-    /// Lists monitors belonging to `rule_id` in `project_id`.
-    async fn list_monitors_for_auto_import_rule(
+    /// The IDs of the monitors that the devices of `rule_id` in `project_id` have from the
+    /// template it uses.
+    async fn list_monitor_ids_of_auto_import_rule(
         &self,
         project_id: &str,
         rule_id: &str,
-    ) -> Result<Vec<MonitorRecord>, DomainError> {
+    ) -> Result<Vec<String>, DomainError> {
         let _ = (project_id, rule_id);
         Ok(Vec::new())
     }
@@ -1054,30 +1045,6 @@ pub trait NetworkInventoryStore: Send + Sync {
             })
         }))
     }
-    /// Evaluates hosts needing attention across Node's 10 health conditions (`#14156`).
-    async fn list_hosts_needing_attention(
-        &self,
-        project_id: &str,
-    ) -> Result<(Vec<Value>, bool), DomainError> {
-        let hosts: Vec<Value> = self
-            .list_hosts(project_id)
-            .await?
-            .into_iter()
-            .filter(|h| h.needs_attention)
-            .map(|h| json!({ "id": h.id, "hostname": h.hostname, "reason": h.attention_reason }))
-            .collect();
-        Ok((hosts, false))
-    }
-    /// Lists discovered devices in a project.
-    async fn list_discovered_devices(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<NetworkDiscoveredDeviceRecord>, DomainError>;
-    /// Saves a discovered device.
-    async fn upsert_discovered_device(
-        &self,
-        device: NetworkDiscoveredDeviceRecord,
-    ) -> Result<(), DomainError>;
     /// Fetches a discovery import job.
     async fn get_discovery_import(
         &self,
@@ -1486,7 +1453,7 @@ mod coverage_push_tests {
         );
         assert!(store.get_auto_import_rule(pid, "r1").await?.is_none());
         assert!(store
-            .list_monitors_for_auto_import_rule(pid, "r1")
+            .list_monitor_ids_of_auto_import_rule(pid, "r1")
             .await?
             .is_empty());
 
@@ -2046,18 +2013,6 @@ mod coverage_push_tests {
         ) -> Result<bool, DomainError> {
             self.0.delete_network_site(project_id, site_id).await
         }
-        async fn list_discovered_devices(
-            &self,
-            project_id: &str,
-        ) -> Result<Vec<NetworkDiscoveredDeviceRecord>, DomainError> {
-            self.0.list_discovered_devices(project_id).await
-        }
-        async fn upsert_discovered_device(
-            &self,
-            device: NetworkDiscoveredDeviceRecord,
-        ) -> Result<(), DomainError> {
-            self.0.upsert_discovered_device(device).await
-        }
         async fn get_discovery_import(
             &self,
             import_id: &str,
@@ -2181,9 +2136,7 @@ mod coverage_push_tests {
         let props = InteractionProps::root();
 
         let proj = ProjectRecord::new(pid, "Bare Project");
-        bare.upsert_project(proj.clone()).await?;
-        bare.record_deleted_project(&proj, Some("cleanup"), Some(uid))
-            .await?;
+        bare.upsert_project(proj).await?;
 
         let user = UserRecord::new(uid, "Bare@Example.com", "Bare User");
         bare.upsert_user(user).await?;
@@ -2240,7 +2193,7 @@ mod coverage_push_tests {
         );
         assert!(bare.get_auto_import_rule(pid, "r1").await?.is_none());
         assert!(bare
-            .list_monitors_for_auto_import_rule(pid, "r1")
+            .list_monitor_ids_of_auto_import_rule(pid, "r1")
             .await?
             .is_empty());
         assert_eq!(bare.get_probe_device_poll_demand("p1").await?, (0, 0.0));
@@ -2464,16 +2417,6 @@ mod coverage_push_tests {
         let _ = bare.get_network_device(pid, "nd1").await?;
         let _ = bare.list_network_sites(pid).await?;
         let _ = bare.delete_network_site(pid, "ns1").await?;
-        bare.upsert_discovered_device(NetworkDiscoveredDeviceRecord {
-            id: "dd1".into(),
-            project_id: pid.into(),
-            scan_id: "s1".into(),
-            hostname: "pos".into(),
-            ip_address: "10.0.0.2".into(),
-            hidden_from_map: false,
-        })
-        .await?;
-        let _ = bare.list_discovered_devices(pid).await?;
         bare.upsert_discovery_import(NetworkDiscoveryImportRecord {
             id: "imp1".into(),
             project_id: pid.into(),

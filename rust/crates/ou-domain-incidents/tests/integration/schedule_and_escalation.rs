@@ -9,8 +9,8 @@ use ou_base_api::{InMemoryAuthResolver, ProjectAuthState, UserSessionClaims, HEA
 use ou_cache::{CacheBackend, LocalCacheBackend};
 use ou_db_pg::{PlanType, UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission};
 use ou_domain_incidents::escalation::{
-    NotDeliveredLevel, OnCallDutyPolicyStatus, StartExecutionRequest, TriggeredRecordKind,
-    UserNotificationExecutionStatus,
+    ExecutionLogRecord, NotDeliveredLevel, OnCallDutyPolicyStatus, StartExecutionRequest,
+    TriggeredRecordKind, UserNotificationExecutionStatus,
 };
 use ou_domain_incidents::oncall_api::mobile_oncall_contract_routes;
 use ou_domain_incidents::schedule_math::{
@@ -676,20 +676,31 @@ async fn escalation_engine_cas_skips_off_hours_merged_pages_and_observer_seen() 
     assert!(out2.paged_user_ids.is_empty());
     assert_eq!(out2.merged_user_ids, vec![USER_A.to_string()]);
 
-    // Complete primary UserOnCallLog unacknowledged -> merged AlreadyPaged promotes & dispatches!
-    let user_logs = oncall_store.list_user_on_call_logs(PROJ_ID).await?;
-    let primary_log = user_logs
-        .iter()
+    // Every notification of USER_A's page went out, and its run still pages: a third run leaves
+    // them to that page too.
+    let mut primary_log = oncall_store
+        .list_user_on_call_logs(PROJ_ID)
+        .await?
+        .into_iter()
         .find(|u| {
             u.execution_log_id == exec1.id && u.status == UserNotificationExecutionStatus::Scheduled
         })
         .ok_or("missing primary log")?;
-    let promoted = state
+    primary_log.status = UserNotificationExecutionStatus::Completed;
+    oncall_store.upsert_user_on_call_log(primary_log).await?;
+    let (_exec3, out3) = state
         .escalation_engine
-        .complete_primary_page_unacknowledged(PROJ_ID, &primary_log.id)
+        .start_execution(StartExecutionRequest {
+            project_id: PROJ_ID.to_string(),
+            on_call_duty_policy_id: POL_ID.to_string(),
+            record_kind: TriggeredRecordKind::Incident,
+            record_id: INC_1.to_string(),
+            trigger_title: "DB latency spike (tertiary)".to_string(),
+            is_test_page: false,
+        })
         .await?;
-    assert_eq!(promoted.len(), 1);
-    assert_eq!(dispatcher.sent().len(), 2);
+    assert_eq!(out3.merged_user_ids, vec![USER_A.to_string()]);
+    assert_eq!(dispatcher.sent().len(), 1);
 
     // Observer `seen` NEVER acknowledges the execution log!
     let seen = state
@@ -713,22 +724,26 @@ async fn escalation_engine_cas_skips_off_hours_merged_pages_and_observer_seen() 
     assert!(!early.claimed);
 
     // Undelivered report on Rule 2 advances immediately to Rule 3 without waiting!
-    let undelivered = |rule_id: &str| NotDeliveredLevel {
-        rule_id: rule_id.to_string(),
-        wait_ends_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+    let undelivered = |run: &ExecutionLogRecord| NotDeliveredLevel {
+        place: run.place(),
+        is_escalated: false,
     };
     let undeliv = state
         .escalation_engine
-        .advance_from_undelivered(&exec1.id, &undelivered(RULE_2))
+        .advance_from_undelivered(&exec1.id, &undelivered(&exec_after_seen), None)
         .await?;
     assert!(undeliv.claimed);
     assert_eq!(undeliv.executed_rule_id.as_deref(), Some(RULE_3));
     assert_eq!(undeliv.paged_user_ids, vec![USER_B.to_string()]);
 
     // Undelivered on final level of pass (Rule 3) does NOT loop immediately (waits timeout before repeat).
+    let on_last_level = oncall_store
+        .get_execution_log(&exec1.id)
+        .await?
+        .ok_or("exec")?;
     let final_undeliv = state
         .escalation_engine
-        .advance_from_undelivered(&exec1.id, &undelivered(RULE_3))
+        .advance_from_undelivered(&exec1.id, &undelivered(&on_last_level), None)
         .await?;
     assert!(!final_undeliv.claimed);
 
@@ -1207,7 +1222,7 @@ async fn wave4_http_routes_and_mobile_contract_end_to_end() -> TestResult {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ack_resp, json!({ "acknowledged": 0 }));
 
-    // 6. Readiness + setup reminder (second call within 24h -> 429).
+    // 6. Readiness, and a setup reminder of somebody who is ready: they get none.
     let (st, rp) = send_json(
         &app,
         Method::GET,
@@ -1237,24 +1252,16 @@ async fn wave4_http_routes_and_mobile_contract_end_to_end() -> TestResult {
     assert_eq!(st, StatusCode::OK, "{user_rp}");
     assert_eq!(user_rp["status"], "Ready");
     assert_eq!(user_rp["userEmail"], "alice@example.com");
-    let (st, _) = send_json(
+    let (st, reminded) = send_json(
         &app,
         Method::POST,
         "/on-call-readiness/send-setup-reminder",
         admin,
-        Some(json!({ "userId": USER_A })),
+        Some(json!({ "userIds": [USER_A] })),
     )
     .await?;
-    assert_eq!(st, StatusCode::OK);
-    let (st, _) = send_json(
-        &app,
-        Method::POST,
-        "/on-call-readiness/send-setup-reminder",
-        admin,
-        Some(json!({ "userId": USER_A })),
-    )
-    .await?;
-    assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(st, StatusCode::OK, "{reminded}");
+    assert_eq!(reminded["results"][0]["outcome"], "SkippedNothingMissing");
 
     // 7. Schedule timeline (project-wide legacy parity: ?from=&to=[&teamId=]).
     let (st, tl) = send_json(
@@ -1417,6 +1424,7 @@ async fn wave4_http_routes_and_mobile_contract_end_to_end() -> TestResult {
     }
 
     // 9. Paging ladder apply-default & apply (rejects API key!).
+    members.add(PROJ_ID, USER_A).await?;
     state
         .oncall_store
         .set_default_paging_ladder(

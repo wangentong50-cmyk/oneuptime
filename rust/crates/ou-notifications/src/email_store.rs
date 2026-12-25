@@ -23,16 +23,15 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::email_log::{js_slice, EmailLogRow, MAX_EMAIL_STATUS_MESSAGE_LENGTH};
+use crate::email_logos::MAX_LOGO_FILE_BYTES;
+use crate::email_service::MailService;
 use crate::email_settings::ServerEmailSettings;
 use crate::email_templates::EmailBranding;
 use crate::handlebars::is_js_space;
 use crate::notification_records::NotificationRecords;
-use crate::sending_health::{
-    record_project_sending_outcome, record_server_sending_outcome, ProjectSenderType,
-    ProjectSendingOutcome, ProjectSendingPart, ServerSendingChannel, ServerSendingOutcome,
-};
+use crate::project_sending::{record_project_sending_outcome, ProjectSendingOutcome};
+use crate::sending_health::{record_server_sending_outcome, ServerSendingOutcome};
 use crate::white_label_gate::is_white_label_allowed;
-use chrono::Utc;
 
 /// The row the server's settings are saved in (`ObjectID.getZeroObjectID()`).
 pub const GLOBAL_CONFIG_ID: &str = "00000000-0000-0000-0000-000000000000";
@@ -69,16 +68,14 @@ pub trait EmailStore: NotificationRecords {
 
     /// Records a real server-level email send outcome in `GlobalConfig.serverSendingHealth`
     /// (`#14455` Finding 2, `ServerSendingOutcomes`).
-    async fn record_server_email_outcome(&self, _succeeded: bool, _reason: Option<&str>) {}
+    async fn record_server_email_outcome(&self, _outcome: &ServerSendingOutcome) {}
 
-    /// Records a real project custom SMTP send outcome in `ProjectSMTPConfig.sendingHealth`
-    /// (`#14455` Finding 2, `ProjectSendingOutcomes`).
-    async fn record_project_smtp_outcome(
+    /// Writes down how an email through a project's own mail server went, and has the project's
+    /// owners told through `_mail` when that server starts to fail.
+    async fn record_project_email_outcome(
         &self,
-        _project_id: &str,
-        _smtp_config_id: &str,
-        _succeeded: bool,
-        _reason: Option<&str>,
+        _outcome: &ProjectSendingOutcome,
+        _mail: &MailService,
     ) {
     }
 
@@ -104,9 +101,9 @@ pub trait EmailStore: NotificationRecords {
         false
     }
 
-    /// Reads a status page's logo bytes (`StatusPage.logoFileId` -> `File.file`) when the
-    /// status page is not archived and the file belongs to the same project
-    /// (`StatusPageEmailLogo.isLogoServed` + `StatusPageCarriedLogo`, `A4-T3-11`).
+    /// The file of a status page's logo as it was uploaded, when the status page is not archived
+    /// and the file belongs to the same project (`StatusPageEmailLogo.isLogoServed` +
+    /// `StatusPageCarriedLogo`, `A4-T3-11`).
     async fn status_page_logo_bytes(
         &self,
         _status_page_id: &str,
@@ -149,7 +146,7 @@ const PROJECT_SMTP_CONFIG_COLUMNS: [&str; 26] = [
 const PROJECT_SMTP_CONFIG_EXTRA_COLUMNS: [&str; 2] = ["postmarkServerToken", "resendApiKey"];
 
 /// The `GlobalConfig` columns the email settings are read from.
-const SETTINGS_COLUMNS: [&str; 35] = [
+pub(crate) const SETTINGS_COLUMNS: [&str; 35] = [
     "emailServerType",
     "isSMTPSecure",
     "smtpTransportType",
@@ -410,52 +407,25 @@ impl EmailStore for PgEmailStore {
             .await
     }
 
-    async fn record_server_email_outcome(&self, succeeded: bool, reason: Option<&str>) {
+    async fn record_server_email_outcome(&self, outcome: &ServerSendingOutcome) {
         let Some(pool) = self.service.primary_pool() else {
             return;
         };
-        let outcome = if succeeded {
-            ServerSendingOutcome::success(ServerSendingChannel::Email)
-        } else {
-            ServerSendingOutcome::failure(
-                ServerSendingChannel::Email,
-                reason.unwrap_or("Email send failed."),
-                None,
-            )
-        };
-        if let Err(err) = record_server_sending_outcome(pool, &outcome).await {
+        if let Err(err) = record_server_sending_outcome(pool, outcome).await {
             tracing::warn!(error = %err, "Failed to record server email sending outcome");
         }
     }
 
-    async fn record_project_smtp_outcome(
+    async fn record_project_email_outcome(
         &self,
-        project_id: &str,
-        smtp_config_id: &str,
-        succeeded: bool,
-        reason: Option<&str>,
+        outcome: &ProjectSendingOutcome,
+        mail: &MailService,
     ) {
         let Some(pool) = self.service.primary_pool() else {
             return;
         };
-        let (Ok(pid), Ok(sid)) = (
-            Uuid::try_parse(project_id.trim()),
-            Uuid::try_parse(smtp_config_id.trim()),
-        ) else {
-            return;
-        };
-        let outcome = ProjectSendingOutcome {
-            project_id: pid,
-            sender_type: ProjectSenderType::SmtpConfig,
-            sender_id: sid,
-            part: ProjectSendingPart::Email,
-            succeeded,
-            failure_reason: reason.map(str::to_owned),
-            error_code: None,
-            at: Utc::now(),
-        };
-        if let Err(err) = record_project_sending_outcome(pool, &outcome, None).await {
-            tracing::warn!(error = %err, "Failed to record project SMTP sending outcome");
+        if let Err(error) = record_project_sending_outcome(pool, outcome, Some(mail)).await {
+            tracing::warn!(%error, "It could not be written down how a project's own mail server did");
         }
     }
 
@@ -529,7 +499,7 @@ impl EmailStore for PgEmailStore {
         let Ok(page_uuid) = Uuid::parse_str(status_page_id.trim()) else {
             return Ok(None);
         };
-        let bytes: Option<Vec<u8>> = sqlx::query_scalar(
+        sqlx::query_scalar(
             r#"
             SELECT f."file"
             FROM "StatusPage" sp
@@ -540,14 +510,15 @@ impl EmailStore for PgEmailStore {
             WHERE sp."_id" = $1
               AND sp."deletedAt" IS NULL
               AND COALESCE(sp."isArchived", false) = false
+              AND octet_length(f."file") BETWEEN 1 AND $2
             LIMIT 1
             "#,
         )
         .bind(page_uuid)
+        .bind(MAX_LOGO_FILE_BYTES as i64)
         .fetch_optional(pool)
         .await
-        .map_err(|err| DbError::Database(err.to_string()))?;
-        Ok(bytes.filter(|b| !b.is_empty() && b.len() <= MAX_CARRIED_LOGO_BYTES))
+        .map_err(|err| DbError::Database(err.to_string()))
     }
 }
 

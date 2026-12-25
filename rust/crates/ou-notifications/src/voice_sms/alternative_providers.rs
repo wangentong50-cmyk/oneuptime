@@ -14,6 +14,7 @@ use super::twilio_client::ca_bundle_contents;
 use super::*;
 use crate::aws_sts::AwsStsClient;
 use crate::custom_channel::webhook_ssrf_policy_from_process_env;
+use crate::installation_brand::installation_brand;
 use crate::smpp_snpp::{
     send_smpp_sms, send_snpp_page, SmppSendRequest, SnppSendRequest, DEFAULT_SMPP_PORT,
     DEFAULT_SNPP_PORT, DEFAULT_SNPP_TIMEOUT,
@@ -117,6 +118,20 @@ pub struct ProviderDispatchResult {
     pub external_id: Option<String>,
     /// HTTP status code returned by the provider.
     pub status_code: u16,
+    /// How a call ended, when the provider says so in its answer already.
+    pub call_end: Option<CallEnd>,
+}
+
+impl ProviderDispatchResult {
+    /// What Twilio took, by the ID it gave it.
+    pub fn by_twilio(sid: String) -> Self {
+        Self {
+            provider: TelephonyProviderKind::Twilio,
+            external_id: Some(sid),
+            status_code: 201,
+            call_end: None,
+        }
+    }
 }
 
 /// Where each provider's answer names the message or call it took, as Node's
@@ -152,10 +167,22 @@ pub(super) fn provider_message_id(answer: &Value) -> Option<String> {
     })
 }
 
+/// How the call ended that a SIP voice gateway was asked for, which it says in its answer when it
+/// waits for the end (`syncOutcome`).
+pub(super) fn sip_call_end(answer: &Value) -> Option<CallEnd> {
+    let outcome = answer.get("outcome")?.as_str()?.trim().to_ascii_lowercase();
+    match outcome.as_str() {
+        "answered" => Some(CallEnd::Answered { seconds: None }),
+        "busy" => Some(CallEnd::Busy),
+        "no-answer" => Some(CallEnd::RangOut),
+        "failed" => Some(CallEnd::NotConnected),
+        _ => None,
+    }
+}
+
 /// Why a SIP voice gateway could not place a call, which it says in a 2xx answer.
 pub(super) fn failed_sip_call(cfg: &AlternativeProviderConfig, answer: &Value) -> Option<String> {
-    let outcome = answer.get("outcome")?.as_str()?.trim();
-    if !outcome.eq_ignore_ascii_case("failed") {
+    if sip_call_end(answer) != Some(CallEnd::NotConnected) {
         return None;
     }
     let said = answer
@@ -181,7 +208,9 @@ async fn server_of(
     );
     let (url, addresses) = allowed_target(&asker.ssrf_policy, "Webhook URL", &url)
         .await
-        .map_err(|refusal| TelephonyError::Validation(not_allowed(cfg.kind, is_call, &refusal)))?;
+        .map_err(|refusal| {
+            target_error(&refusal, not_allowed(cfg.kind, is_call, &refusal.words))
+        })?;
     let own_ca = match cfg.kind {
         TelephonyProviderKind::Twilio => std::env::var_os(TWILIO_CA_BUNDLE),
         _ => None,
@@ -189,7 +218,7 @@ async fn server_of(
     let builder = match own_ca {
         Some(path) => trusting_only(
             Client::builder(),
-            &ca_bundle_contents(&path).map_err(TelephonyError::Transport)?,
+            &ca_bundle_contents(&path).map_err(TelephonyError::NotReached)?,
         ),
         None => trusting_process_roots(Client::builder()),
     };
@@ -312,6 +341,9 @@ impl AlternativeTelephonyDispatcher {
         message: &str,
         is_call: bool,
     ) -> Result<ProviderDispatchResult, TelephonyError> {
+        let brand = installation_brand();
+        let cfg = &*cfg.in_the_name_of(&brand);
+        let message = &*brand.text(message);
         let fitted = if is_call {
             fit_gateway_message(message)
         } else {
@@ -378,6 +410,7 @@ impl AlternativeTelephonyDispatcher {
             provider: TelephonyProviderKind::Smpp,
             external_id: msg_id,
             status_code: 200,
+            call_end: None,
         })
     }
 
@@ -426,6 +459,7 @@ impl AlternativeTelephonyDispatcher {
             provider: TelephonyProviderKind::Snpp,
             external_id: (!resp.text.is_empty()).then_some(resp.text),
             status_code: resp.code,
+            call_end: None,
         })
     }
 
@@ -468,11 +502,7 @@ impl AlternativeTelephonyDispatcher {
         } else {
             twilio.send_sms(to, &message, None).await?
         };
-        Ok(ProviderDispatchResult {
-            provider: TelephonyProviderKind::Twilio,
-            external_id: Some(sid),
-            status_code: 201,
-        })
+        Ok(ProviderDispatchResult::by_twilio(sid))
     }
 
     /// Through a Call & SMS Gateway, as [`CallAndSmsGatewayClient`] sends. The request's
@@ -510,7 +540,7 @@ impl AlternativeTelephonyDispatcher {
             is_sensitive: cfg.about.is_sensitive,
             project: cfg.about.project.clone(),
             actions: cfg.about.links.clone(),
-            in_language: None,
+            in_language: cfg.about.in_language.clone(),
             status_callback_url: cfg.status_callback_url.clone(),
         });
         let outcome = gateway.send(event, &payload).await;
@@ -519,12 +549,16 @@ impl AlternativeTelephonyDispatcher {
                 provider: TelephonyProviderKind::Gateway,
                 external_id: Some(id),
                 status_code,
+                call_end: None,
             }),
-            status_code => Err(TelephonyError::Provider {
+            Some(status_code) => Err(TelephonyError::Provider {
                 provider: "Gateway".to_owned(),
-                status_code: status_code.unwrap_or(502),
+                status_code,
                 message: outcome.message,
             }),
+            // Too long to be sent at all.
+            None if outcome.attempts == 0 => Err(TelephonyError::Validation(outcome.message)),
+            None => Err(TelephonyError::Transport(outcome.message)),
         }
     }
 }

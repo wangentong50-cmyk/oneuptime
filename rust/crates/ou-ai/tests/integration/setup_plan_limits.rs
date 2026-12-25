@@ -160,7 +160,8 @@ fn call(name: &str, arguments: Value) -> PlannedCall {
     }
 }
 
-fn context(
+/// What a setup action is run with, for a project that pays as it goes or not.
+pub(crate) fn context(
     pool: &PgPool,
     project: Uuid,
     props: InteractionProps,
@@ -170,6 +171,7 @@ fn context(
 ) -> SetupActionContext {
     SetupActionContext {
         project_id: project,
+        conversation: None,
         props,
         service: Arc::new(PgService::new(
             Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
@@ -187,9 +189,10 @@ fn context(
             free_plan_status_pages: 1,
         },
         is_outside_chat: false,
-        run_feed: Default::default(),
-        code_tasks: None,
         enterprise_features: None,
+        page: None,
+        project_llm: None,
+        records_seen: None,
     }
 }
 

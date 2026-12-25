@@ -2,6 +2,7 @@
 
 use super::event_loop::{Answering, PendingRequest, RequestAnswer};
 use super::*;
+use crate::js::by_deadline;
 
 impl Evaluator {
     pub(super) async fn call_axios_promise(
@@ -71,11 +72,11 @@ impl Evaluator {
             return Err(axios::function_refused(&path));
         }
         let data_json = match raw_body_val.filter(|body| body.is_truthy()) {
-            Some(body) => body.to_json(&self.host.memory)?,
+            Some(body) => body.to_json(&self.host.memory)?.map(Value::from),
             None => None,
         };
         let config_json = match raw_config_val {
-            Some(config) => config.to_json(&self.host.memory)?,
+            Some(config) => config.to_json(&self.host.memory)?.map(Value::from),
             None => None,
         };
         let config_map: Option<&Map<String, Value>> =
@@ -110,12 +111,11 @@ impl Evaluator {
         let response_config =
             axios::response_config(&lower_method, config_map, &target, &sanitized);
 
-        let final_url = if sanitized.query_params.is_empty() {
+        let query = query_of_config(config_map, &self.host.http_budget)?;
+        let final_url = if query.is_empty() {
             effective_url
         } else {
-            target
-                .query_pairs_mut()
-                .extend_pairs(&sanitized.query_params);
+            target.query_pairs_mut().extend_pairs(query);
             target.into()
         };
 
@@ -152,7 +152,7 @@ impl Evaluator {
 
         let mut headers = std::mem::take(&mut sanitized.headers);
         let body_bytes =
-            builtins::encode_axios_body(body_js, &mut headers, &effective_verb, &self.host.memory)?;
+            builtins::encode_axios_body(body_js, &mut headers, &effective_verb, &self.host)?;
 
         if body_bytes
             .as_ref()
@@ -162,6 +162,9 @@ impl Evaluator {
                 "Request body larger than maxBodyLength limit".to_string(),
             ));
         }
+
+        let sent_bytes = final_url.len() + body_bytes.as_ref().map_or(0, Vec::len);
+        self.host.memory.send_or_read(sent_bytes)?;
 
         let remaining_ms = self.host.remaining_duration().as_millis() as u64;
         let request_timeout = sanitized.timeout_ms.filter(|t| *t < remaining_ms);
@@ -180,10 +183,14 @@ impl Evaluator {
             url: final_url,
             headers,
             body: body_bytes,
-            timeout_ms: remaining_ms.max(1),
+            // The script's own time stands still while it waits for memory.
+            timeout_ms: remaining_ms
+                .saturating_add(self.host.memory.longest_wait().as_millis() as u64)
+                .max(1),
             max_response_bytes: remaining_resp.min(sanitized.max_content_length),
             reject_unauthorized: sanitized.reject_unauthorized,
             tls_options: sanitized.tls_options.clone(),
+            connect_within_ms: request_timeout.unwrap_or(remaining_ms),
         };
 
         // The request goes on while the script does: many can be on their way
@@ -195,13 +202,18 @@ impl Evaluator {
         };
         let bridge = Arc::clone(&self.host.http_bridge);
         let budget = Arc::clone(&self.host.http_budget);
+        let memory = Arc::clone(&self.host.memory);
         let sent = tokio::spawn(async move {
             let _in_flight = in_flight_guard;
             let asked = bridge.execute_within(req, budget.answers());
-            let result = match request_timeout {
-                Some(ms) => tokio::time::timeout(Duration::from_millis(ms), asked)
-                    .await
-                    .unwrap_or(Err(SandboxError::HttpError(timeout_message))),
+            let result = match request_timeout.map(Duration::from_millis) {
+                Some(timeout) => {
+                    let (sent_at, waited) = (Instant::now(), memory.waited());
+                    let deadline = || sent_at + timeout + memory.waited().saturating_sub(waited);
+                    by_deadline(deadline, asked)
+                        .await
+                        .unwrap_or(Err(SandboxError::HttpError(timeout_message)))
+                }
                 None => asked.await,
             };
             *answering.place.lock() = Some(RequestAnswer {
@@ -381,8 +393,10 @@ impl Evaluator {
                 .collect()),
             JsValue::Native(NativeHandle::Proxy(p)) => self.own_entries(&p.target),
             JsValue::Native(NativeHandle::TypedArray(ta)) => {
+                let count = ta.length;
+                self.ensure_room_for_strings(count.saturating_mul(10), count.saturating_mul(2))?;
                 let bytes = ta.buffer.lock();
-                Ok((0..ta.length)
+                Ok((0..count)
                     .map(|i| {
                         (
                             i.to_string(),
@@ -402,11 +416,9 @@ impl Evaluator {
                     .collect())
             }
             JsValue::String(text) => {
-                let units = utf16_units_as_strings(text);
-                let count = units.len();
+                let count = utf16_len(text);
                 self.ensure_room_for_strings(count.saturating_mul(10), count.saturating_mul(2))?;
-                Ok(units
-                    .into_iter()
+                Ok(utf16_units_as_strings(text)
                     .enumerate()
                     .map(|(index, unit)| (index.to_string(), JsValue::string(unit)))
                     .collect())
@@ -427,6 +439,26 @@ impl Evaluator {
     pub(super) fn chars_of(&self, s: &str) -> Result<Vec<JsValue>, SandboxError> {
         self.ensure_room_for_strings(s.len(), s.chars().count())?;
         Ok(s.chars().map(|c| JsValue::string(c.to_string())).collect())
+    }
+
+    /// The names "0", "1" and so on of the first `count` places of a list.
+    pub(super) fn names_of_places(&self, count: usize) -> Result<Vec<JsValue>, SandboxError> {
+        self.ensure_room_for_strings(count.saturating_mul(10), count)?;
+        Ok((0..count)
+            .map(|place| JsValue::string(place.to_string()))
+            .collect())
+    }
+
+    /// Adds the text of `value` to `out`, which holds no more than the script has memory for.
+    pub(super) fn push_text_of(
+        &self,
+        out: &mut String,
+        value: &JsValue,
+    ) -> Result<(), SandboxError> {
+        let memory = &self.host.memory;
+        value
+            .write_js_string(out, memory.room())
+            .map_err(|needed| memory.out_of_room(needed))
     }
 
     pub(super) fn ensure_room_for_strings(
@@ -655,19 +687,10 @@ impl Evaluator {
                 JsValue::string(utf16_slice(s, start, start.saturating_add(count)))
             }
             "concat" => {
-                let mut total_len = s.len();
-                self.host.memory.ensure_room(total_len)?;
-                let mut parts = Vec::with_capacity(args.len());
-                for a in &args {
-                    let part = a.to_js_string();
-                    total_len = total_len.saturating_add(part.len());
-                    self.host.memory.ensure_room(total_len)?;
-                    parts.push(part);
-                }
-                let mut out = String::with_capacity(total_len);
-                out.push_str(s);
-                for part in parts {
-                    out.push_str(&part);
+                let mut out = String::new();
+                push_str_bounded(&mut out, s, &self.host.memory)?;
+                for value in &args {
+                    self.push_text_of(&mut out, value)?;
                 }
                 JsValue::string(out)
             }
@@ -687,23 +710,23 @@ impl Evaluator {
                 let re = match args.first() {
                     Some(JsValue::RegExp(re)) => Arc::clone(re),
                     None | Some(JsValue::Undefined) => JsRegExp::compile("", "")?,
-                    Some(v) => JsRegExp::compile(&v.to_js_string(), "")?,
+                    Some(v) => JsRegExp::compile_with_host(&v.to_js_string(), "", &self.host)?,
                 };
                 if re.global {
                     re.set_last_index(0);
-                    let matches = re.find_all_with_host(s, &self.host)?;
-                    if matches.is_empty() {
+                    let mut out = Vec::new();
+                    let mut matches = re.matches(s, Some(&self.host));
+                    while let Some(m) = matches.next_match()? {
+                        out.push(JsValue::string(&s[m.byte_start..m.byte_end]));
+                    }
+                    if out.is_empty() {
                         JsValue::Null
                     } else {
-                        let out: Vec<JsValue> = matches
-                            .into_iter()
-                            .map(|m| JsValue::string(&s[m.byte_start..m.byte_end]))
-                            .collect();
                         JsValue::array(out)
                     }
                 } else {
                     match re.exec_with_host(s, &self.host)? {
-                        Some(m) => match_to_js_array(m, s),
+                        Some(m) => match_to_js_array(m, JsValue::string(s)),
                         None => JsValue::Null,
                     }
                 }
@@ -723,20 +746,21 @@ impl Evaluator {
                         Arc::clone(re)
                     }
                     None | Some(JsValue::Undefined) => JsRegExp::compile("", "g")?,
-                    Some(v) => JsRegExp::compile(&v.to_js_string(), "g")?,
+                    Some(v) => JsRegExp::compile_with_host(&v.to_js_string(), "g", &self.host)?,
                 };
-                let matches = re.find_all_with_host(s, &self.host)?;
-                let items = matches
-                    .into_iter()
-                    .map(|m| match_to_js_array(m, s))
-                    .collect();
+                let input = JsValue::string(s);
+                let mut items = Vec::new();
+                let mut matches = re.matches(s, Some(&self.host));
+                while let Some(m) = matches.next_match()? {
+                    items.push(match_to_js_array(m, input.clone()));
+                }
                 ListIterator::over("RegExp String Iterator", items).into_value()
             }
             "search" => {
                 let re = match args.first() {
                     Some(JsValue::RegExp(re)) => Arc::clone(re),
                     None | Some(JsValue::Undefined) => JsRegExp::compile("", "")?,
-                    Some(v) => JsRegExp::compile(&v.to_js_string(), "")?,
+                    Some(v) => JsRegExp::compile_with_host(&v.to_js_string(), "", &self.host)?,
                 };
                 match re.match_at_with_host(s, 0, false, &self.host)? {
                     Some(m) => JsValue::Number(m.utf16_index as f64),
@@ -756,11 +780,10 @@ impl Evaluator {
                         JsValue::array(vec![JsValue::string(s.to_string())])
                     }
                     Some(JsValue::RegExp(re)) => {
-                        let matches = re.find_all_with_host(s, &self.host)?;
+                        let mut matches = re.matches(s, Some(&self.host));
                         let mut parts: Vec<JsValue> = Vec::new();
                         let mut last_end = 0usize;
-                        for m in matches {
-                            self.host.check_budget(1)?;
+                        while let Some(m) = matches.next_match()? {
                             if parts.len() >= limit {
                                 break;
                             }
@@ -793,17 +816,17 @@ impl Evaluator {
                     Some(sep_val) => {
                         let arg0 = sep_val.to_js_string();
                         let parts: Vec<JsValue> = if arg0.is_empty() {
-                            let units = utf16_units_as_strings(s);
-                            self.ensure_room_for_strings(s.len(), units.len())?;
-                            units.into_iter().map(JsValue::string).collect()
+                            let count = utf16_len(s).min(limit);
+                            self.ensure_room_for_strings(count.saturating_mul(3), count)?;
+                            let units = utf16_units_as_strings(s).take(limit);
+                            units.map(JsValue::string).collect()
                         } else {
-                            let count = s.matches(arg0.as_str()).count() + 1;
-                            self.ensure_room_for_strings(s.len(), count)?;
-                            s.split(&arg0)
-                                .map(|p| JsValue::string(p.to_string()))
-                                .collect()
+                            let count = s.matches(arg0.as_str()).count().saturating_add(1);
+                            self.ensure_room_for_strings(s.len(), count.min(limit))?;
+                            let parts = s.split(&arg0).take(limit);
+                            parts.map(JsValue::string).collect()
                         };
-                        JsValue::array(parts.into_iter().take(limit).collect())
+                        JsValue::array(parts)
                     }
                 }
             }
@@ -829,19 +852,20 @@ impl Evaluator {
                                 .to_string(),
                         ));
                     }
-                    let matches = if re.global {
+                    let mut matches = re.global.then(|| {
                         re.set_last_index(0);
-                        re.find_all_with_host(s, &self.host)?
-                    } else {
-                        re.match_at_with_host(s, 0, false, &self.host)?
-                            .into_iter()
-                            .collect()
+                        re.matches(s, Some(&self.host))
+                    });
+                    let mut next = match &mut matches {
+                        Some(matches) => matches.next_match()?,
+                        None => re.match_at_with_host(s, 0, false, &self.host)?,
                     };
                     self.host.memory.ensure_room(s.len())?;
                     let mut out = String::with_capacity(s.len());
                     let mut last_end = 0usize;
                     let template = (!replacer.is_function()).then(|| replacer.to_js_string());
-                    for m in matches {
+                    let input = JsValue::string(s);
+                    while let Some(m) = next {
                         self.host.check_budget(1)?;
                         push_str_bounded(&mut out, &s[last_end..m.byte_start], &self.host.memory)?;
                         if let Some(ref tpl) = template {
@@ -856,7 +880,7 @@ impl Evaluator {
                                 })
                                 .collect();
                             cb_args.push(JsValue::Number(m.utf16_index as f64));
-                            cb_args.push(JsValue::string(s.to_string()));
+                            cb_args.push(input.clone());
                             let replacement = self
                                 .call_value(
                                     &replacer,
@@ -870,6 +894,10 @@ impl Evaluator {
                             push_str_bounded(&mut out, &replacement, &self.host.memory)?;
                         }
                         last_end = m.byte_end;
+                        next = match &mut matches {
+                            Some(matches) => matches.next_match()?,
+                            None => None,
+                        };
                     }
                     push_str_bounded(&mut out, &s[last_end..], &self.host.memory)?;
                     JsValue::string(out)

@@ -31,13 +31,33 @@ impl Page {
     pub(crate) const fn first(limit: u32) -> Self {
         Self { skip: 0, limit }
     }
+
+    /// `text`, the `shown` rows of a page of `total`, after a sentence that says which rows these
+    /// are and how the next are read; past the last of them, how many there are. A page that is
+    /// all there is needs none.
+    pub(crate) fn saying_which_rows(self, shown: usize, total: u64, text: &str) -> String {
+        let skip = u64::from(self.skip);
+        let shown = shown as u64;
+        match shown {
+            _ if total <= shown => text.to_owned(),
+            0 => format!(
+                "No rows at skip={skip}; there are {total} total. Lower skip to page back.\n{text}"
+            ),
+            _ => format!(
+                "Showing rows {}\u{2013}{} of {total} total. Pass skip to page further.\n{text}",
+                skip + 1,
+                skip + shown,
+            ),
+        }
+    }
 }
 
 /// What a tool reads through, and as whom.
 #[derive(Clone, Copy)]
 pub(crate) struct Reader<'a> {
     pub(crate) service: &'a PgService,
-    pub(crate) api: &'a dyn McpApiClient,
+    /// The server's routes; a run of OneUptime AI's has none to send a credential to.
+    pub(crate) api: Option<&'a dyn McpApiClient>,
     /// The telemetry's store, for what no route answers.
     pub(crate) analytics: Option<&'a AnalyticsApiState>,
     /// What repositories' histories are opened with, when this server reads them.
@@ -69,8 +89,10 @@ impl Reader<'_> {
 
     /// What the route `path` answers the caller for `body`.
     pub(crate) async fn post(&self, path: &str, body: Value) -> Result<Value, ToolError> {
-        let response = self
-            .api
+        let api = self.api.ok_or_else(|| {
+            ToolError::bad_data("This server has no telemetry to read here. Nothing was read.")
+        })?;
+        let response = api
             .post_json(path, body, &self.caller.headers)
             .await
             .map_err(ToolError::bad_data)?;
@@ -148,13 +170,15 @@ impl Reader<'_> {
     }
 
     /// The names of whoever owns the record `id`, teams and people, `most` of each: out of the
-    /// tables of its teams and of its people, which name it by `key`.
+    /// tables of its teams and of its people, which name it by `key`. Who may read the record may
+    /// not always read whose it is: what the caller may not is named in `hidden`.
     pub(crate) async fn owners(
         &self,
         [teams, people]: [&str; 2],
         key: &str,
         id: &str,
         most: u32,
+        hidden: &mut Vec<&'static str>,
     ) -> Result<(Option<String>, Option<String>), ToolError> {
         let query = json!({ key: id, "projectId": self.project_id() });
         let page = Page::first(most);
@@ -174,15 +198,43 @@ impl Reader<'_> {
                 page,
             ),
         );
-        let teams = teams?
+        let teams = part(teams, "owner teams", hidden)?
             .iter()
             .filter_map(|owner| related(owner, "team", "name"))
             .collect();
-        let people = people?
+        let people = part(people, "owner users", hidden)?
             .iter()
             .filter_map(|owner| person(owner, "user"))
             .collect();
         Ok((joined(teams), joined(people)))
+    }
+}
+
+/// What a read of one part of an answer found; nothing when the caller may not read that part,
+/// which is then named in `hidden`: the rest is theirs to read all the same.
+pub(crate) fn part<T: Default>(
+    found: Result<T, ToolError>,
+    name: &'static str,
+    hidden: &mut Vec<&'static str>,
+) -> Result<T, ToolError> {
+    match found {
+        Err(error) if error.is_not_allowed() => {
+            hidden.push(name);
+            Ok(T::default())
+        }
+        found => found,
+    }
+}
+
+/// `text` after a sentence naming what of it its reader may not read, which would be taken for
+/// missing otherwise.
+pub(crate) fn saying_what_is_hidden(hidden: &[&str], text: String) -> String {
+    match hidden.is_empty() {
+        true => text,
+        false => format!(
+            "Left out, because this reader has no permission to read them: {}.\n{text}",
+            hidden.join(", ")
+        ),
     }
 }
 

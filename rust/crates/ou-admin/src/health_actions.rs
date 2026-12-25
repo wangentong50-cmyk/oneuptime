@@ -61,8 +61,8 @@ pub trait ServerTestEmail: Send + Sync {
     /// Sends the test email to `to` through the server's email settings, and
     /// says how it went: `ServerTestSendAnswer` (`channel`, `result` -
     /// `accepted`, `refused` or `not-set-up` - `to`, `sentThrough` and
-    /// `message`).
-    async fn send_test_email(&self, to: &str) -> Value;
+    /// `message`). Else says why it could not be tried.
+    async fn send_test_email(&self, to: &str) -> Result<Value, String>;
 }
 
 /// What a run of the pending migrations says once it ends: its report, or
@@ -120,7 +120,7 @@ impl MigrationRun {
         }
         let run = runner.run();
         let is_running = Arc::clone(&self.is_running);
-        tokio::spawn(async move {
+        ou_runtime::requests::spawn(async move {
             match run.await {
                 Ok(_) => tracing::info!(
                     "The pending migrations a master admin ran from OneUptime Health finished."

@@ -26,7 +26,7 @@ use crate::wire::{
     decode_http_body, header_str, json_error, json_error_with_retry_after, json_refusal,
     json_refusal_with_retry_after, parse_multipart_form, to_error_reference,
     unexplained_server_error_parts, write_ch_rows, ClientPeer, WireCodecError,
-    UNEXPLAINED_SERVER_ERROR_MESSAGE,
+    NO_ROOM_RETRY_AFTER_SECONDS, UNEXPLAINED_SERVER_ERROR_MESSAGE,
 };
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
@@ -36,6 +36,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
+use collection_reports::CollectionReport;
 use http_body_util::BodyExt as _;
 use ou_cache::CacheBackend;
 use ou_config::{js_json, ConfigWarning, EnvSource};
@@ -73,6 +74,8 @@ use ou_security::{
     WrongKeyRefusal,
 };
 use ou_telemetry::auth::{IngestionBudgetGate, TelemetryIngestionSwitch};
+use ou_telemetry::decode_budget;
+use ou_telemetry::decode_share::{in_its_share, unpack_in_share};
 use ou_telemetry::named_logs::{named_log_retention_date, NamedLogProcessing, NamedService};
 use ou_telemetry::otlp_codec::LogItemV3;
 use ou_telemetry::otlp_http::OtlpIngestService;
@@ -88,6 +91,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod collection_reports;
 
 /// Maximum opening bytes inspected for Mode 3 streaming probe credentials.
 pub const MAX_REPORT_OPENING_BYTES: usize = 4096;
@@ -446,6 +451,8 @@ pub struct ProbeIngestState {
     pub heartbeat_stores: ProbeHeartbeatStores,
     /// PostgreSQL work claim store for non-monitor probe routes (#14020).
     pub work_store: Option<Arc<PgProbeWorkStore>>,
+    /// What hands a probe the databases it collects for Data Observability.
+    pub data_observability: Option<Arc<dyn ProbeDataObservability>>,
     /// Optional direct ClickHouse client for `NetworkFlowV1` & `LogItemV3` inserts (#14428).
     pub clickhouse: Option<Arc<ClickHouseClient>>,
     /// The ingestion budgets the syslog a probe forwards counts against.
@@ -570,6 +577,7 @@ impl ProbeIngestState {
             probe_store: None,
             heartbeat_stores: ProbeHeartbeatStores::default(),
             work_store: None,
+            data_observability: None,
             clickhouse: None,
             budget_gate: None,
             is_billing_enabled: false,
@@ -766,7 +774,7 @@ impl ProbeIngestState {
         let id = probe_id.to_string();
         if let Some(store) = self.probe_store.clone() {
             let stamps = Arc::clone(&self.last_alive_stamps);
-            tokio::spawn(async move {
+            ou_runtime::requests::spawn(async move {
                 match store.record_heartbeat(&id, &heartbeat).await {
                     Ok(()) => *writes.lock().entry(id).or_insert(0) += 1,
                     Err(err) => {
@@ -777,7 +785,7 @@ impl ProbeIngestState {
             });
         } else {
             let probes = Arc::clone(&self.probes);
-            tokio::spawn(async move {
+            ou_runtime::requests::spawn(async move {
                 // Probes are never removed, so the one a request
                 // authenticated as is still there.
                 probes
@@ -938,7 +946,7 @@ impl ProbeIngestState {
         headers: &HeaderMap,
         peer: Option<IpAddr>,
         mut body: Body,
-    ) -> Result<(ProbeRecord, Value), Response> {
+    ) -> Result<(ProbeRecord, Map<String, Value>), Response> {
         let (probe, read_so_far) = if let Some((hid, hkey)) = read_probe_key_headers(headers) {
             let probe = self
                 .verify_credentials(headers, peer, hid.as_deref(), hkey.as_deref())
@@ -964,24 +972,16 @@ impl ProbeIngestState {
         self.record_request_of(&probe, headers, peer, None);
 
         let sent = read_rest_of_collection(headers, body, read_so_far).await?;
-        let decoded =
-            match decode_http_body(headers, &sent, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false) {
-                Ok(b) => b,
-                Err(WireCodecError::TooLarge { max_bytes }) => {
-                    return Err(collection_too_large(max_bytes));
-                }
-                Err(err) => return Err(json_error(StatusCode::BAD_REQUEST, err.to_string())),
-            };
-        // Counted before it is parsed, up to a collection's values (`REPORT_REQUEST_BODY_LIMIT`).
-        count_json_values(&decoded, RequestBodyLimit::report())
-            .map_err(IntoResponse::into_response)?;
-        let parsed: Value = js_json::from_slice(&decoded).map_err(|_| {
-            json_error(
-                StatusCode::BAD_REQUEST,
-                "Collection body must be valid JSON.",
-            )
-        })?;
-        Ok((probe, parsed))
+        let report = unpack_in_share(async { CollectionReport::unpack(headers, sent) })
+            .await
+            .map_err(|no_room| {
+                json_error_with_retry_after(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    no_room.to_string(),
+                    NO_ROOM_RETRY_AFTER_SECONDS,
+                )
+            })??;
+        Ok((probe, report.into_fields()?))
     }
 }
 
@@ -1713,11 +1713,14 @@ fn probe_record(stored: StoredProbe, presented_key: &str) -> ProbeRecord {
     }
 }
 
+mod data_observability;
 mod handlers_collection;
 mod handlers_probe;
 mod inbound_email;
 mod no_browser;
 
+pub use data_observability::ProbeDataObservability;
+use data_observability::{data_observability_result, data_observability_work};
 use handlers_collection::*;
 pub use handlers_collection::{
     too_many_network_flow_records_message, PROBE_NETWORK_FLOW_STORAGE_UNAVAILABLE_MESSAGE,

@@ -3,13 +3,15 @@ use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
+use chrono::Utc;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use http_body_util::BodyExt;
 use ou_db_ch::{ClickHouseError, IngestBuffer, WalRecord};
+use ou_ingest::auth::MemoryIngestBuffer;
 use ou_ingest::auth::{
-    CloudStreamConnection, IngestSignal, IngestionKeyError, IoTDeviceCredential,
-    MemoryIngestBuffer, OidcClaims, TelemetryKeyPolicy, TelemetryKeyStore, TelemetryState,
+    CloudStreamConnection, IngestSignal, IngestionKeyError, IoTDeviceCredential, OidcClaims,
+    TelemetryKeyPolicy, TelemetryKeyStore, TelemetryState,
 };
 use ou_ingest::secondary::{
     self, AzureEventHubsProcessor, MqttBroker, MqttPacket, SyslogListener, FIREHOSE_MAX_WIRE_BYTES,
@@ -314,7 +316,7 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
 
         // QoS 1 JSON metrics publish -> PUBACK
         let pub1 = MqttPacket::Publish {
-            topic: "oneuptime/sensors/gw-1/metrics".to_string(),
+            topic: "oneuptime/sensors/gw-1/telemetry".to_string(),
             qos: 1,
             packet_id: Some(11),
             payload: br#"{"temp_c":23.5,"humidity":45}"#.to_vec(),
@@ -429,7 +431,7 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
     let before_count = buffer.rows_for_table("MetricItemV3").len();
     dev1.write_all(
         &MqttPacket::Publish {
-            topic: "oneuptime/sensors/therm-1/battery".to_string(),
+            topic: "oneuptime/sensors/therm-1/metrics/battery".to_string(),
             qos: 1,
             packet_id: Some(30),
             payload: b"87.5".to_vec(),
@@ -446,7 +448,7 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
 
     dev1.write_all(
         &MqttPacket::Publish {
-            topic: "oneuptime/other-fleet/therm-1/battery".to_string(),
+            topic: "oneuptime/other-fleet/therm-1/metrics/battery".to_string(),
             qos: 1,
             packet_id: Some(31),
             payload: b"99.0".to_vec(),
@@ -456,9 +458,10 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
     .await?;
     let mut pa_drop = [0u8; 4];
     dev1.read_exact(&mut pa_drop).await?;
+    // The reading that was taken, and that its device is up.
     assert_eq!(
         buffer.rows_for_table("MetricItemV3").len(),
-        before_count + 1
+        before_count + 2
     );
 
     // Revoke device credential mid-session -> next PUBLISH closes connection cleanly
@@ -468,7 +471,7 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
     store.upsert_iot_device(revoked_cred);
     dev1.write_all(
         &MqttPacket::Publish {
-            topic: "oneuptime/sensors/therm-1/battery".to_string(),
+            topic: "oneuptime/sensors/therm-1/metrics/battery".to_string(),
             qos: 1,
             packet_id: Some(32),
             payload: b"50".to_vec(),
@@ -487,7 +490,7 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
     // 4. WebSocket `/mqtt` upgrade over live Axum server
     let ws_app = secondary::router_with_mqtt(
         state,
-        Arc::new(MqttBroker::new(store.clone(), buffer.clone(), 16)),
+        Some(Arc::new(MqttBroker::new(store.clone(), buffer.clone(), 16))),
     );
     let ws_listener = TcpListener::bind("127.0.0.1:0").await?;
     let ws_addr = ws_listener.local_addr()?;
@@ -562,7 +565,10 @@ async fn mqtt_v311_broker_tcp_and_websocket_auth_revocation_will_and_device_scop
             client_id: "ws-will".to_string(),
             username: None,
             password: Some(server_secret.as_bytes().to_vec()),
-            will: Some(("oneuptime/sensors/ws-will/lwt".to_string(), b"0".to_vec())),
+            will: Some((
+                "oneuptime/sensors/ws-will/status".to_string(),
+                b"0".to_vec(),
+            )),
             keep_alive: 30,
         }
         .encode();
@@ -592,6 +598,181 @@ fn ws_masked_binary_frame(payload: &[u8]) -> Vec<u8> {
         frame.push(b ^ mask[i % 4]);
     }
     frame
+}
+
+/// An AWS account's logs are of the resources that their log groups name, and have the level
+/// their lines say. A line that came in no log group is of the connection alone.
+#[tokio::test]
+async fn an_aws_accounts_streamed_logs_are_of_the_resources_they_come_from() -> TestResult {
+    let (state, store, buffer, _, _) = TelemetryState::in_memory();
+    store.upsert_cloud_stream(CloudStreamConnection::aws("aws-1", "proj-1", "fh-secret"));
+    let app = secondary::router(state);
+    let delivery = |group: &str, message: &str| {
+        json!({
+            "messageType": "DATA_MESSAGE",
+            "owner": "123456789012",
+            "logGroup": group,
+            "logStream": "s-1",
+            "logEvents": [{ "id": "e-1", "timestamp": 1_766_499_990_000_i64, "message": message }],
+        })
+        .to_string()
+    };
+    let function = delivery(
+        "/aws/lambda/checkout",
+        r#"{"level":"warn","message":"slow"}"#,
+    );
+    let task = delivery("/ecs/web", "started");
+    let records = [format!("{function}{task}"), "a line\n".to_string()];
+    let records = records.map(|record| json!({ "data": BASE64_STD.encode(record) }));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/aws-firehose/v1/logs")
+        .header("x-amz-firehose-access-key", "fh-secret")
+        .header(
+            "x-amz-firehose-source-arn",
+            "arn:aws:firehose:eu-west-1:210987654321:deliverystream/logs",
+        )
+        .body(Body::from(
+            json!({ "requestId": "logs-1", "records": records }).to_string(),
+        ))?;
+    assert_eq!(send(&app, request).await?.0, StatusCode::OK);
+
+    let mut logs = buffer.rows_for_table("LogItemV3");
+    logs.sort_by_key(|log| log["body"].to_string());
+    let read: Vec<Value> = logs
+        .iter()
+        .map(|log| {
+            let of = |name: &str| log["attributes"][format!("resource.{name}")].clone();
+            json!([
+                log["body"],
+                log["severityText"],
+                of("cloud.resource_id"),
+                of("cloud.platform"),
+                of("aws.ecs.task.family"),
+                [
+                    of("cloud.account.id"),
+                    of("cloud.region"),
+                    of("aws.log.group.name")
+                ],
+                of("oneuptime.cloud.connection.id"),
+            ])
+        })
+        .collect();
+    let function = "arn:aws:lambda:eu-west-1:123456789012:function:checkout";
+    assert_eq!(
+        read,
+        [
+            json!([
+                "a line",
+                "Unspecified",
+                null,
+                null,
+                null,
+                [null, "eu-west-1", null],
+                "aws-1"
+            ]),
+            json!([
+                "started",
+                "Unspecified",
+                null,
+                "aws_ecs",
+                "web",
+                ["123456789012", "eu-west-1", "/ecs/web"],
+                "aws-1"
+            ]),
+            json!([
+                r#"{"level":"warn","message":"slow"}"#,
+                "Warning",
+                function,
+                "aws_lambda",
+                null,
+                ["123456789012", "eu-west-1", "/aws/lambda/checkout"],
+                "aws-1"
+            ]),
+        ]
+    );
+    Ok(())
+}
+
+/// A record that breaks off, or is no Base64, costs its delivery none of the others: refused,
+/// Firehose would send them all again until it gives them all up. A delivery that is too large is
+/// refused whole.
+#[tokio::test]
+async fn a_broken_record_costs_a_delivery_none_of_its_others() -> TestResult {
+    let (state, store, buffer, _, _) = TelemetryState::in_memory();
+    store.upsert_cloud_stream(CloudStreamConnection::aws("aws-1", "proj-1", "fh-secret"));
+    let app = secondary::router(state);
+    let packed = |record: Value| {
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(record.to_string().as_bytes())?;
+        gz.finish()
+    };
+    let log = |message: &str| {
+        json!({
+            "messageType": "DATA_MESSAGE",
+            "owner": "123456789012",
+            "logGroup": "/ecs/web",
+            "logEvents": [{ "id": "e-1", "timestamp": 1_766_499_990_000_i64, "message": message }],
+        })
+    };
+    let metric = |name: &str| {
+        json!({
+            "account_id": "123456789012",
+            "region": "eu-west-1",
+            "namespace": "Shop",
+            "metric_name": name,
+            "dimensions": {},
+            "timestamp": 1_766_499_960_000_i64,
+            "value": { "sum": 1, "count": 1, "min": 1, "max": 1 },
+        })
+    };
+    let too_large = packed(json!("x".repeat(8 * 1024 * 1024)))?;
+    for (signal, table, column, [first, broken, last]) in [
+        (
+            "logs",
+            "LogItemV3",
+            "body",
+            ["first", "broken", "last"].map(log),
+        ),
+        (
+            "metrics",
+            "MetricItemV3",
+            "name",
+            ["first", "broken", "last"].map(metric),
+        ),
+    ] {
+        let (first, broken, last) = (packed(first)?, packed(broken)?, packed(last)?);
+        let broken = &broken[..broken.len() - 12];
+        for (id, records, status) in [
+            ("1", [&first[..], broken, &last], StatusCode::OK),
+            (
+                "2",
+                [&first, broken, &too_large],
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let mut records = Vec::from(records.map(|record| BASE64_STD.encode(record)));
+            records.insert(1, "no Base64!".to_string());
+            let records: Vec<Value> = records.iter().map(|data| json!({ "data": data })).collect();
+            let delivery = json!({ "requestId": format!("{signal}-{id}"), "records": records });
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/aws-firehose/v1/{signal}"))
+                .header("x-amz-firehose-access-key", "fh-secret")
+                .body(Body::from(delivery.to_string()))?;
+            assert_eq!(send(&app, request).await?.0, status, "{signal} {id}");
+        }
+        let stored = buffer.rows_for_table(table);
+        let stored: Vec<&str> = stored
+            .iter()
+            .filter_map(|row| row[column].as_str())
+            .collect();
+        assert!(
+            matches!(stored[..], [one, other] if one.ends_with("first") && other.ends_with("last")),
+            "{stored:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A Google Cloud project's logs are of the resources that their entries name, and an audit log's
@@ -1266,7 +1447,7 @@ async fn pyroscope_specialized_feeds_and_telemetry_writer_endpoints() -> TestRes
                 .uri("/kubernetes-cost/ingest")
                 .header("x-oneuptime-token", "srv-secret")
                 .body(Body::from(
-                    r#"{"clusterName":"prod-eks","allocations":[{"namespace":"payments","totalCost":12.34}]}"#,
+                    r#"{"clusterName":"prod-eks","allocations":[{"windowStart":"2026-12-19T08:00:00Z","windowEnd":"2026-12-19T09:00:00Z","namespace":"payments","totalCost":12.34}]}"#,
                 ))?,
         )
         .await?
@@ -1865,10 +2046,12 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         &[0x20, 0x01, 0x00],                   // truncated connack
         &[0x40, 0x01, 0x00],                   // truncated puback
         &[0x90, 0x01, 0x00],                   // truncated suback
+        &[0xa2, 0x01, 0x00],                   // truncated unsubscribe
+        &[0xb0, 0x01, 0x00],                   // truncated unsuback
     ] {
         assert!(MqttPacket::decode(bad).is_err(), "expected err for {bad:?}");
     }
-    // Roundtrip PingReq, PingResp, Disconnect, ConnAck, PubAck, SubAck, Subscribe, Publish QoS 1
+    // What is written is read back as it was.
     for pkt in [
         MqttPacket::PingReq,
         MqttPacket::PingResp,
@@ -1886,6 +2069,11 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
             packet_id: 8,
             topics: vec!["a/b".to_string()],
         },
+        MqttPacket::Unsubscribe {
+            packet_id: 8,
+            topics: vec!["a/b".to_string(), "a/#".to_string()],
+        },
+        MqttPacket::UnsubAck { packet_id: 8 },
         MqttPacket::Publish {
             topic: "sensors/s1".to_string(),
             qos: 1,
@@ -1969,7 +2157,7 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         ] {
             s.write_all(
                 &MqttPacket::Publish {
-                    topic: "iot/edge".to_string(),
+                    topic: "oneuptime/iot/edge/telemetry".to_string(),
                     qos: 0,
                     packet_id: None,
                     payload,
@@ -2056,7 +2244,7 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         store.upsert_iot_device(dev_rev);
         s.write_all(
             &MqttPacket::Publish {
-                topic: "oneuptime/fleet-a/d-act/metrics".to_string(),
+                topic: "oneuptime/fleet-a/d-act/metrics/temp".to_string(),
                 qos: 0,
                 packet_id: None,
                 payload: b"1".to_vec(),
@@ -2152,7 +2340,7 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         )
         .await?
         .0,
-        StatusCode::BAD_REQUEST
+        StatusCode::OK
     );
     // Corrupt gzip record (starts with gzip magic 0x1f 0x8b)
     assert_eq!(
@@ -2169,7 +2357,7 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         )
         .await?
         .0,
-        StatusCode::BAD_REQUEST
+        StatusCode::OK
     );
     // Gzip record exceeding 8 MiB decoded
     let mut gz_9m = GzEncoder::new(Vec::new(), Compression::fast());
@@ -2521,7 +2709,7 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
     assert_eq!(summary.metrics_written, 4);
     assert_eq!(summary.logs_written, 3);
 
-    // 7. Vercel edge cases: malformed array, valid NDJSON, malformed NDJSON
+    // 7. Vercel edge cases: malformed array, valid NDJSON, NDJSON with a line that is no record
     let bad_arr = b"[{broken";
     assert_eq!(
         send(
@@ -2559,6 +2747,7 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         StatusCode::OK
     );
     let ndjson_bad = b"{\"message\":\"v1\"}\nnot-json\n";
+    let stored = buf.rows_for_table("LogItemV3").len();
     assert_eq!(
         send(
             &app,
@@ -2574,8 +2763,9 @@ async fn secondary_fluent_syslog_mqtt_and_cloud_streams_edge_cases() -> TestResu
         )
         .await?
         .0,
-        StatusCode::BAD_REQUEST
+        StatusCode::OK
     );
+    assert_eq!(buf.rows_for_table("LogItemV3").len(), stored + 1);
 
     Ok(())
 }
@@ -3331,7 +3521,7 @@ async fn mqtt_sessions_end_and_publish_as_pinned() -> TestResult {
     let metrics_before = buffer.rows_for_table("MetricItemV3").len();
     for (id, topic, payload) in [
         (1, "oneuptime/fleet/dev/status", &b"maybe"[..]),
-        (2, "oneuptime/fleet/dev/temp", &b"NaN"[..]),
+        (2, "oneuptime/fleet/dev/metrics/temp", &b"NaN"[..]),
     ] {
         client.write_all(&mqtt_publish(topic, id, payload)).await?;
         let mut ack = [0u8; 4];
@@ -3356,7 +3546,7 @@ async fn mqtt_sessions_end_and_publish_as_pinned() -> TestResult {
             store.remove_key(key_id);
         }
         client
-            .write_all(&mqtt_publish("oneuptime/fleet/dev/temp", 3, b"21"))
+            .write_all(&mqtt_publish("oneuptime/fleet/dev/metrics/temp", 3, b"21"))
             .await?;
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await?;
@@ -3393,8 +3583,8 @@ async fn mqtt_sessions_end_and_publish_as_pinned() -> TestResult {
     assert_eq!(rest, refused.encode());
     session.await??;
 
-    // A packet still unread past the size limit ends the session too: one
-    // byte past it here, a PUBLISH that says it holds the limit.
+    // A packet that says it is larger than the limit ends the session too:
+    // the head of a PUBLISH here, that says it is one byte larger.
     let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
     let tcp_addr = tcp_listener.local_addr()?;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
@@ -3402,19 +3592,17 @@ async fn mqtt_sessions_end_and_publish_as_pinned() -> TestResult {
         let broker = Arc::clone(&broker);
         async move { broker.serve_tcp(tcp_listener, stop_rx).await }
     });
-    let mut oversized = vec![0x30, 0x80, 0xc0, 0x10];
-    oversized.resize(secondary::MQTT_MAX_PACKET_BYTES + 1, 0);
     let mut tcp = TcpStream::connect(tcp_addr).await?;
-    tcp.write_all(&oversized).await?;
+    tcp.write_all(&[0x30, 0x81, 0xc0, 0x08]).await?;
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), tcp.read_to_end(&mut rest)).await??;
     assert!(rest.is_empty());
     let _ = stop_tx.send(());
     tcp_task.await??;
 
-    // Over WebSocket, a message past the size limit ends the session, with
-    // no will to publish.
-    let ws_app = secondary::router_with_mqtt(state, Arc::clone(&broker));
+    // Over WebSocket, the head of a message past the size limit ends the
+    // session, with no will to publish.
+    let ws_app = secondary::router_with_mqtt(state, Some(Arc::clone(&broker)));
     let ws_listener = TcpListener::bind("127.0.0.1:0").await?;
     let ws_addr = ws_listener.local_addr()?;
     let ws_task = tokio::spawn(async move { axum::serve(ws_listener, ws_app).await });
@@ -3429,12 +3617,10 @@ async fn mqtt_sessions_end_and_publish_as_pinned() -> TestResult {
     let mut upgrade = [0u8; 512];
     let n = ws.read(&mut upgrade).await?;
     assert!(std::str::from_utf8(&upgrade[..n])?.contains("101 Switching Protocols"));
-    let payload = vec![0u8; secondary::MQTT_MAX_PACKET_BYTES + 1];
-    let mut frame = vec![0x82, 0x80 | 127];
-    frame.extend_from_slice(&u64::try_from(payload.len())?.to_be_bytes());
-    frame.extend_from_slice(&[0, 0, 0, 0]);
-    frame.extend_from_slice(&payload);
-    ws.write_all(&frame).await?;
+    let mut head = vec![0x82, 0x80 | 127];
+    head.extend_from_slice(&u64::try_from(secondary::MQTT_MAX_PACKET_BYTES + 1)?.to_be_bytes());
+    head.extend_from_slice(&[0, 0, 0, 0]);
+    ws.write_all(&head).await?;
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), ws.read_to_end(&mut rest)).await??;
     ws_task.abort();
@@ -3581,7 +3767,7 @@ async fn an_mqtt_publish_the_writer_refuses_is_not_acknowledged_so_the_device_se
         let (mut client, session, rc) = mqtt_connect(&broker, None, key_secret).await?;
         assert_eq!(rc, MQTT_CONNACK_ACCEPTED);
         let publish = MqttPacket::Publish {
-            topic: "oneuptime/fleet/dev/temp".to_string(),
+            topic: "oneuptime/fleet/dev/metrics/temp".to_string(),
             qos,
             packet_id: Some(7),
             payload: b"21".to_vec(),
@@ -3598,7 +3784,7 @@ async fn an_mqtt_publish_the_writer_refuses_is_not_acknowledged_so_the_device_se
     let (mut client, session, rc) = mqtt_connect(&broker, None, key_secret).await?;
     assert_eq!(rc, MQTT_CONNACK_ACCEPTED);
     client
-        .write_all(&mqtt_publish("oneuptime/fleet/dev/temp", 7, b"21"))
+        .write_all(&mqtt_publish("oneuptime/fleet/dev/metrics/temp", 7, b"21"))
         .await?;
     let mut ack = [0u8; 4];
     client.read_exact(&mut ack).await?;
@@ -3609,9 +3795,17 @@ async fn an_mqtt_publish_the_writer_refuses_is_not_acknowledged_so_the_device_se
     client.write_all(&MqttPacket::Disconnect.encode()).await?;
     session.await??;
     let rows = taken.rows_for_table("MetricItemV3");
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["name"], "temp");
-    assert_eq!(rows[0]["value"], 21.0);
+    let kept: Vec<_> = rows
+        .iter()
+        .map(|row| (&row["name"], &row["value"]))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (&json!("temp"), &json!(21.0)),
+            (&json!("iot_device_up"), &json!(1.0))
+        ]
+    );
     Ok(())
 }
 
@@ -3650,7 +3844,11 @@ async fn a_session_ended_over_a_refused_publish_still_publishes_its_last_will() 
     client.read_exact(&mut connack).await?;
     assert_eq!(connack[3], MQTT_CONNACK_ACCEPTED);
     client
-        .write_all(&mqtt_publish("oneuptime/fleet/gw-will/temp", 9, b"21"))
+        .write_all(&mqtt_publish(
+            "oneuptime/fleet/gw-will/metrics/temp",
+            9,
+            b"21",
+        ))
         .await?;
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut rest)).await??;
@@ -3796,9 +3994,8 @@ async fn cloud_streams_feeds_and_profiles_take_their_remaining_inputs_as_pinned(
         ]
     );
 
-    // Pyroscope: Basic credentials that are both blank are no token; a
-    // folded line whose count is not a number is skipped; a gzip profile
-    // that does not inflate is refused.
+    // Pyroscope: Basic credentials that are both blank are no token; folded text with a line whose
+    // count is not a number is refused, as is a gzip profile that does not inflate.
     let (status, _, _) = send(
         &app,
         post("/pyroscope/ingest?name=svc")
@@ -3814,11 +4011,9 @@ async fn cloud_streams_feeds_and_profiles_take_their_remaining_inputs_as_pinned(
             .body(Body::from("a;b x\nc;d 2"))?,
     )
     .await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&answer)?,
-        json!({"samples": 1})
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let refusal = String::from_utf8_lossy(&answer);
+    assert!(refusal.contains("frame;frame;frame <value>"), "{refusal}");
     let (status, _, _) = send(
         &app,
         post("/pyroscope/ingest?name=svc")
@@ -3901,7 +4096,7 @@ async fn cloud_streams_feeds_and_profiles_take_their_remaining_inputs_as_pinned(
             .rows_for_table("ProfileItemV3")
             .last()
             .map(|p| p["attributes"]["resource.service.name"].clone()),
-        Some(json!("unknown-service"))
+        Some(json!("unknown"))
     );
 
     // The queue size, when the queue cannot be read, is Node's error
@@ -4720,7 +4915,7 @@ async fn mqtt_hardening_slowloris_timeout_over_limit_ws_malformed_and_unavailabl
     session.await??;
     assert_eq!(broker.active_connections(), 0);
 
-    // 2. Authenticated session with keep_alive = 0 still disconnects on idle_timeout.
+    // 2. A session with keep_alive = 0 holds its slot, however long it is quiet (#18031).
     let (mut idle_client, server_side) = tokio::io::duplex(4096);
     let idle_session = tokio::spawn({
         let broker = Arc::clone(&broker);
@@ -4768,20 +4963,22 @@ async fn mqtt_hardening_slowloris_timeout_over_limit_ws_malformed_and_unavailabl
     assert_eq!(broker.active_connections(), 1);
     over_session.await??;
 
-    // The keep_alive = 0 client times out on idle_timeout and frees slot 1.
-    let idle_eof =
-        tokio::time::timeout(Duration::from_secs(2), idle_client.read(&mut eof)).await??;
-    assert_eq!(idle_eof, 0);
+    // Quiet for longer than a WebSocket may be, it is still answered, and frees slot 1 as it goes.
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    idle_client.write_all(&MqttPacket::PingReq.encode()).await?;
+    idle_client.read_exact(&mut eof[..2]).await?;
+    assert_eq!(MqttPacket::decode(&eof[..2])?.0, MqttPacket::PingResp);
+    drop(idle_client);
     idle_session.await??;
     assert_eq!(broker.active_connections(), 0);
 
     // 3. WebSocket `/mqtt`: malformed MQTT frame disconnects immediately (no decode stall).
     let ws_app = secondary::router_with_mqtt(
         state,
-        Arc::new(
+        Some(Arc::new(
             MqttBroker::new(store.clone(), buffer.clone(), 4)
                 .with_connect_timeout(Duration::from_secs(10)),
-        ),
+        )),
     );
     let ws_listener = TcpListener::bind("127.0.0.1:0").await?;
     let ws_addr = ws_listener.local_addr()?;
@@ -4803,8 +5000,8 @@ async fn mqtt_hardening_slowloris_timeout_over_limit_ws_malformed_and_unavailabl
     let n = ws_stream.read(&mut hdr_buf).await?;
     assert!(std::str::from_utf8(&hdr_buf[..n])?.contains("101 Switching Protocols"));
 
-    // Send a masked binary WebSocket frame carrying a malformed MQTT packet (invalid 5-byte
-    // varint remaining length -> fatal decode error, not "incomplete"/"truncated").
+    // Send a masked binary WebSocket frame carrying a malformed MQTT packet (its length has
+    // five bytes, and none follows that would make it a whole one).
     let malformed_mqtt: [u8; 6] = [0x10, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
     let mask: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
     let mut frame = vec![0x82, 0x80 | (malformed_mqtt.len() as u8)];
@@ -4857,7 +5054,7 @@ async fn mqtt_hardening_slowloris_timeout_over_limit_ws_malformed_and_unavailabl
 
     dev.write_all(
         &MqttPacket::Publish {
-            topic: "oneuptime/fleet/gw-transient/temp".to_string(),
+            topic: "oneuptime/fleet/gw-transient/metrics/temp".to_string(),
             qos: 1,
             packet_id: Some(41),
             payload: b"22.5".to_vec(),
@@ -4879,6 +5076,87 @@ async fn mqtt_hardening_slowloris_timeout_over_limit_ws_malformed_and_unavailabl
         rows.iter()
             .any(|r| r["name"] == "iot_device_up" && r["value"] == 0.0),
         "Last Will must still publish after transient Unavailable refusal: {rows:?}"
+    );
+    Ok(())
+}
+
+/// What Pyroscope's older SDKs say in the address of an upload, and what they cannot send.
+#[tokio::test]
+async fn an_older_pyroscope_sdks_upload_is_stored_under_its_service_and_time() -> TestResult {
+    let (state, store, buffer, _, _) = TelemetryState::in_memory();
+    store.upsert_key(TelemetryKeyPolicy::server("k-1", "proj-1", "srv-secret"));
+    let app = secondary::router(state);
+    let upload = |uri: &str, body: &'static [u8]| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("authorization", "Bearer srv-secret")
+            .body(Body::from(body))
+    };
+    let until = Utc::now().timestamp() - 60;
+    let (from, name) = (until - 10, "name=orders-api.cpu%7Benv%3Dprod%7D");
+    let uri = format!("/pyroscope/ingest?{name}&from={from}&until={until}&format=collapsed");
+    let (status, _, _) = send(&app, upload(&uri, b"main;handle;query 42\n")?).await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // A series whose labels write the service as the older SDKs do, ran until it was pushed.
+    let push = json!({ "series": [{
+        "labels": [{ "name": "__name__", "value": "orders-api.cpu{env=prod}" }],
+        "samples": [{ "rawProfile": BASE64_STD.encode("main;handle 5") }],
+    }] });
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/pyroscope/push.v1.PusherService/Push")
+        .header("authorization", "Bearer srv-secret")
+        .header("content-type", "application/json")
+        .body(Body::from(push.to_string()))?;
+    assert_eq!(send(&app, request).await?.0, StatusCode::OK);
+
+    let profiles = buffer.rows_for_table("ProfileItemV3");
+    assert_eq!(profiles.len(), 2);
+    for profile in &profiles {
+        let service = &profile["attributes"]["resource.service.name"];
+        assert_eq!(service, "orders-api");
+        assert_eq!(profile["profileType"], "samples");
+    }
+    let second = 1_000_000_000;
+    assert_eq!(profiles[0]["startTimeUnixNano"], json!(from * second));
+    assert_eq!(profiles[0]["endTimeUnixNano"], json!(until * second));
+
+    for (uri, body) in [
+        ("/pyroscope/ingest?format=jfr", &b"anything"[..]),
+        ("/pyroscope/ingest", b"FLR\0\0\x02"),
+    ] {
+        let (status, _, answer) = send(&app, upload(uri, body)?).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(answer.contains("JFR format is not supported"), "{answer}");
+    }
+    assert_eq!(buffer.rows_for_table("ProfileItemV3").len(), 2);
+    Ok(())
+}
+
+/// The numbers of a profile that does not say what they are are no CPU time.
+#[tokio::test]
+async fn an_uploaded_profile_that_names_no_type_is_of_an_unknown_one() -> TestResult {
+    let (state, store, buffer, _, _) = TelemetryState::in_memory();
+    store.upsert_key(TelemetryKeyPolicy::server("k-1", "proj-1", "srv-secret"));
+    let mut sample = ProtoWriter::new();
+    sample.write_varint_field(2, 7);
+    let mut profile = ProtoWriter::new();
+    profile.write_bytes_field(2, &sample.into_bytes());
+    profile.write_string_field(6, "");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/pyroscope/ingest?name=orders&spyName=gospy")
+        .header("authorization", "Bearer srv-secret")
+        .body(Body::from(profile.into_bytes()))?;
+    let answer = send(&secondary::router(state), request).await?;
+    assert_eq!(answer.0, StatusCode::OK);
+    let stored = &buffer.rows_for_table("ProfileItemV3")[0];
+    assert_eq!(
+        [&stored["profileType"], &stored["unit"]],
+        ["unknown", "unknown"]
     );
     Ok(())
 }

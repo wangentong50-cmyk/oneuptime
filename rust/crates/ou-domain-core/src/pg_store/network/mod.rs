@@ -1,9 +1,7 @@
 //! The network inventory, in the tables Node keeps it in: network devices
 //! (`NetworkDevice`), the links between them (`NetworkDeviceLink`) and their
 //! sites (`NetworkSite`, with the maintenance events naming a site in
-//! `ScheduledMaintenanceNetworkSite`); the devices the network's own tables
-//! saw (`NetworkEndpoint`), each hidden from the map by a
-//! `NetworkTopologySuppression` of its node; discovery imports
+//! `ScheduledMaintenanceNetworkSite`); discovery imports
 //! (`NetworkDeviceDiscoveryImport`); the appliance a device is (the serial
 //! number Node writes on the device); hosts and their log sessions (`Host`,
 //! `HostLogSession`); OpenStack project notices; cloud connections, the
@@ -19,15 +17,13 @@
 //! project it is for.
 //!
 //! Kept in no column, so read as nothing and not written: a device's
-//! latency (Node reads its probe's metrics); the scan a discovered device
-//! was found by (an endpoint is what a device's tables saw); how often an
+//! latency (Node reads its probe's metrics); how often an
 //! import was retried in place (Node retries one as a new import naming
-//! it); the cloud machine a host is and whether it needs attention (Node
-//! works both out as each page asks, from what the host and the cloud's
-//! inventory report); a log session's lines (sent to the browser as they
+//! it); the cloud machine a host is (worked out as each page asks, from what
+//! the host and the cloud's inventory report); a log session's lines (sent to the browser as they
 //! come); the hint of a stream key or an agent key; and how often an agent
-//! was reset. Node's to set, so only read: a cloud connection's provider, a
-//! notice's cloud and project, and what an endpoint is. Which serial numbers
+//! was reset. Node's to set, so only read: a cloud connection's provider, and a
+//! notice's cloud and project. Which serial numbers
 //! are appliances Node reads from the traffic it stores in ClickHouse: here
 //! a device holding a serial number is the appliance it names.
 
@@ -56,8 +52,8 @@ pub(super) use crate::shown_image_access::{
 };
 pub(super) use crate::state::{
     CloudConnectionRecord, HostLogSessionRecord, HostRecord, NetworkDeviceRecord,
-    NetworkDiscoveredDeviceRecord, NetworkDiscoveryImportRecord, NetworkInventoryStore,
-    NetworkSiteRecord, OpenStackNoticeRecord, ResourceAiAgentRecord,
+    NetworkDiscoveryImportRecord, NetworkInventoryStore, NetworkSiteRecord, OpenStackNoticeRecord,
+    ResourceAiAgentRecord,
 };
 pub(super) use crate::DomainError;
 pub(super) use async_trait::async_trait;
@@ -316,132 +312,6 @@ impl NetworkInventoryStore for PgCoreStore {
             .map(linked_host_json))
     }
 
-    async fn list_hosts_needing_attention(
-        &self,
-        project_id: &str,
-    ) -> Result<(Vec<Value>, bool), DomainError> {
-        let Some(pid) = id_of(project_id) else {
-            return Ok((Vec::new(), false));
-        };
-        let rows = sqlx::query(
-            r#"SELECT "_id", COALESCE("name", "hostIdentifier", '')::text AS "name",
-                      COALESCE("hostIdentifier", '')::text AS "hostIdentifier",
-                      "otelCollectorStatus", "lastSeenAt",
-                      "latestDiskPercent"::float8 AS "latestDiskPercent",
-                      "latestInodesPercent"::float8 AS "latestInodesPercent",
-                      "latestMemoryPercent"::float8 AS "latestMemoryPercent",
-                      "latestSwapPercent"::float8 AS "latestSwapPercent",
-                      "latestLoadAverage15m"::float8 AS "latestLoadAverage15m",
-                      "cpuCores", "failedSystemdUnitCount",
-                      "collectorConfigStatus", "isCollectorHealthy"
-               FROM "Host"
-               WHERE "projectId" = $1
-                 AND "deletedAt" IS NULL
-                 AND COALESCE("isArchived", false) = false
-                 AND (
-                   "otelCollectorStatus" = 'disconnected'
-                   OR "lastSeenAt" IS NULL
-                   OR "latestDiskPercent" > 85
-                   OR "latestInodesPercent" > 85
-                   OR "latestMemoryPercent" > 90
-                   OR "latestSwapPercent" > 80
-                   OR ("latestLoadAverage15m" IS NOT NULL AND "cpuCores" IS NOT NULL AND "cpuCores" > 0 AND "latestLoadAverage15m" > ("cpuCores" * 2))
-                   OR COALESCE("failedSystemdUnitCount", 0) > 0
-                   OR "collectorConfigStatus" = 'failed'
-                   OR "isCollectorHealthy" = false
-                 )
-               ORDER BY "createdAt" DESC, "_id" ASC
-               LIMIT 201"#,
-        )
-        .bind(pid)
-        .fetch_all(self.pool())
-        .await
-        .map_err(failed)?;
-
-        let is_truncated = rows.len() > 200;
-        let hosts: Vec<Value> = rows
-            .iter()
-            .take(200)
-            .map(|row| -> Result<Value, sqlx::Error> {
-                let id = row.try_get::<Uuid, _>("_id")?.to_string();
-                let name = text(row, "name")?;
-                let host_identifier = text(row, "hostIdentifier")?;
-                let reasons = collect_host_attention_reasons(row)?;
-                Ok(json!({
-                    "_id": id,
-                    "id": id,
-                    "name": name,
-                    "hostname": host_identifier,
-                    "hostIdentifier": host_identifier,
-                    "reasons": reasons,
-                    "reason": reasons.first().cloned(),
-                }))
-            })
-            .collect::<Result<_, _>>()
-            .map_err(failed)?;
-        Ok((hosts, is_truncated))
-    }
-
-    async fn list_discovered_devices(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<NetworkDiscoveredDeviceRecord>, DomainError> {
-        let rows = sqlx::query(ENDPOINTS)
-            .bind(id_of(project_id))
-            .fetch_all(self.pool())
-            .await
-            .map_err(failed)?;
-        rows.iter()
-            .map(endpoint_of)
-            .collect::<Result<_, _>>()
-            .map_err(failed)
-    }
-
-    async fn upsert_discovered_device(
-        &self,
-        device: NetworkDiscoveredDeviceRecord,
-    ) -> Result<(), DomainError> {
-        let id = required_id(&device.id)?;
-        let project = required_id(&device.project_id)?;
-        let node = format!("endpoint:{id}");
-        let mut tx = self.pool().begin().await.map_err(failed)?;
-        let is_the_projects: bool = sqlx::query_scalar(IS_THE_PROJECTS_ENDPOINT)
-            .bind(id)
-            .bind(project)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(failed)?;
-        if !is_the_projects {
-            return Err(DomainError::NotFound(
-                "Discovered device not found.".to_string(),
-            ));
-        }
-        if device.hidden_from_map {
-            let name = if device.hostname.trim().is_empty() {
-                &device.ip_address
-            } else {
-                &device.hostname
-            };
-            sqlx::query(HIDE_ENDPOINT)
-                .bind(project)
-                .bind(&node)
-                .bind(name.chars().take(MAX_NODE_NAME_LENGTH).collect::<String>())
-                .bind(HIDDEN_FROM_LIST_REASON)
-                .bind(SYSTEM_ACTOR)
-                .execute(&mut *tx)
-                .await
-                .map_err(failed)?;
-        } else {
-            sqlx::query(SHOW_ENDPOINT)
-                .bind(project)
-                .bind(&node)
-                .execute(&mut *tx)
-                .await
-                .map_err(failed)?;
-        }
-        tx.commit().await.map_err(failed)
-    }
-
     async fn get_discovery_import(
         &self,
         import_id: &str,
@@ -613,15 +483,24 @@ impl NetworkInventoryStore for PgCoreStore {
             .await
             .map_err(failed)?;
         row.map(|row| -> Result<HostLogSessionRecord, sqlx::Error> {
+            let person: [Option<String>; 2] =
+                [row.try_get("personName")?, row.try_get("personEmail")?];
+            let person = person.iter().flatten().map(|text| text.trim());
             Ok(HostLogSessionRecord {
                 id: row.try_get::<Uuid, _>("_id")?.to_string(),
                 project_id: row.try_get::<Uuid, _>("projectId")?.to_string(),
                 host_id: row.try_get::<Uuid, _>("hostId")?.to_string(),
                 host_identifier: row.try_get("hostIdentifier")?,
+                host_name: row.try_get("hostName")?,
+                requested_by: person
+                    .into_iter()
+                    .find(|text| !text.is_empty())
+                    .map(str::to_string),
+                note: row.try_get("note")?,
+                minimum_level: row.try_get("minimumLevel")?,
                 started_at_ms: ms_of(&row, "startedAt")?,
                 ended_at_ms: ms_of(&row, "overAt")?,
                 created_at_ms: ms_of(&row, "createdAt")?,
-                lines: Vec::new(),
             })
         })
         .transpose()

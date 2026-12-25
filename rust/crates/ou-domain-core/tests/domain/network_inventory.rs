@@ -15,8 +15,7 @@ use ou_domain_core::not_served::{
 };
 use ou_domain_core::{
     CloudConnectionRecord, HostLogSessionRecord, HostRecord, MonitorRecord, NetworkDeviceRecord,
-    NetworkDiscoveredDeviceRecord, NetworkDiscoveryImportRecord, NetworkSiteRecord,
-    OpenStackNoticeRecord, ResourceAiAgentRecord,
+    NetworkDiscoveryImportRecord, NetworkSiteRecord, OpenStackNoticeRecord, ResourceAiAgentRecord,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -42,8 +41,6 @@ const MONITOR_UNTIED: &str = "0f000000-0000-4000-8000-000000000002";
 const MONITOR_EDGE: &str = "0f000000-0000-4000-8000-000000000003";
 const MONITOR_ELSEWHERE: &str = "0f000000-0000-4000-8000-000000000009";
 const SPOTTED_PRINTER: &str = "5d000000-0000-4000-8000-000000000001";
-const SPOTTED_CAMERA: &str = "5d000000-0000-4000-8000-000000000002";
-const SPOTTED_ELSEWHERE: &str = "5d000000-0000-4000-8000-000000000009";
 const SCAN: &str = "5c000000-0000-4000-8000-000000000001";
 const IMPORT_DONE: &str = "5e000000-0000-4000-8000-000000000001";
 const IMPORT_RUNNING: &str = "5e000000-0000-4000-8000-000000000002";
@@ -163,32 +160,6 @@ fn seed_monitors(fx: &Fixture) {
     }
 }
 
-fn spotted(id: &str, project: &str, hostname: &str, ip: &str) -> NetworkDiscoveredDeviceRecord {
-    NetworkDiscoveredDeviceRecord {
-        id: id.to_string(),
-        project_id: project.to_string(),
-        scan_id: SCAN.to_string(),
-        hostname: hostname.to_string(),
-        ip_address: ip.to_string(),
-        hidden_from_map: false,
-    }
-}
-
-fn seed_discovered(fx: &Fixture) {
-    for record in [
-        spotted(SPOTTED_PRINTER, PROJECT, "printer-2f", "10.0.2.15"),
-        spotted(SPOTTED_CAMERA, PROJECT, "camera-gate", "10.0.2.16"),
-        spotted(
-            SPOTTED_ELSEWHERE,
-            OTHER_PROJECT,
-            "other-printer",
-            "10.9.2.15",
-        ),
-    ] {
-        fx.store.insert_discovered_device(record);
-    }
-}
-
 /// When the seeded imports were started: an hour before the fixture's now.
 const SEEDED_AT: i64 = 1_767_222_000_000;
 
@@ -225,22 +196,16 @@ fn host(id: &str, project: &str, hostname: &str) -> HostRecord {
         project_id: project.to_string(),
         hostname: hostname.to_string(),
         cloud_resource_id: None,
-        needs_attention: false,
-        attention_reason: None,
     }
 }
 
-/// A web host that is a cloud VM and needs attention, a database host that
-/// is fine, a host of `OTHER_PROJECT` that is a VM of its own, and a log
-/// session of each project.
+/// A web host that is a cloud VM, a database host, a host of `OTHER_PROJECT`
+/// that is a VM of its own, and a log session of each project.
 fn seed_hosts(fx: &Fixture) {
     let mut web = host(HOST_WEB, PROJECT, "web-1");
     web.cloud_resource_id = Some(VM.to_string());
-    web.needs_attention = true;
-    web.attention_reason = Some("Disk 95% full".to_string());
     let mut other = host(HOST_ELSEWHERE, OTHER_PROJECT, "other-1");
     other.cloud_resource_id = Some(VM_ELSEWHERE.to_string());
-    other.needs_attention = true;
     for record in [web, host(HOST_DB, PROJECT, "db-1"), other] {
         fx.store.insert_host(record);
     }
@@ -253,7 +218,6 @@ fn seed_hosts(fx: &Fixture) {
             project_id: project.to_string(),
             host_id: host_id.to_string(),
             host_identifier: Some(host_name.to_string()),
-            lines: vec!["collector started".to_string(), "disk at 95%".to_string()],
             ..Default::default()
         });
     }
@@ -300,7 +264,6 @@ fn agent(resource_type: &str, resource_id: &str) -> ResourceAiAgentRecord {
 async fn seed_everything(fx: &Fixture) -> TestResult {
     seed_network(fx);
     seed_monitors(fx);
-    seed_discovered(fx);
     seed_imports(fx).await?;
     seed_hosts(fx);
     seed_notices(fx);
@@ -367,13 +330,14 @@ impl Route {
 }
 
 /// Whether a route acts as the person who asks, as Node's discovery
-/// imports, naming and cloud connection routes and its request for a
-/// Meraki organization's devices do: a project API key is refused like
-/// somebody outside the project.
+/// imports, naming, discovered device and cloud connection routes and its
+/// request for a Meraki organization's devices do: a project API key is
+/// refused like somebody outside the project.
 fn is_for_persons(uri: &str) -> bool {
     [
         "/api/network-device-discovery-import/",
         "/api/network-device-naming/",
+        "/api/network-discovered-device/",
         "/api/cloud-connection/",
         "/api/network-controller-connection/",
         "/api/kubernetes-cluster/ai-access/",
@@ -494,12 +458,12 @@ fn every_route() -> Vec<Route> {
         post_route("/api/network-discovered-device/ids", json!({}), false),
         post_route(
             "/api/network-discovered-device/hide-from-map",
-            json!({ "ids": [SPOTTED_PRINTER] }),
+            json!({ "endpointIds": [SPOTTED_PRINTER] }),
             true,
         ),
         post_route(
             "/api/network-discovered-device/show-on-map",
-            json!({ "ids": [SPOTTED_PRINTER] }),
+            json!({ "endpointIds": [SPOTTED_PRINTER] }),
             true,
         ),
         post_route(
@@ -770,6 +734,7 @@ fn reads_postgres_inventory(uri: &str) -> bool {
             && (uri.ends_with("/try-collector-config-again")
                 || uri.ends_with("/retry-probe-collection")))
         || uri.starts_with("/api/cloud-connection/app-service-site/")
+        || uri.starts_with("/api/host-log-session/")
         || (uri.starts_with("/api/cloud-connection/resource-metrics/") && uri.ends_with("/readers"))
         || INVENTORY_SUMMARIES.iter().any(|(prefix, _)| {
             *prefix != "storage-array-resource"
@@ -1072,7 +1037,7 @@ async fn a_malformed_id_in_the_path_is_refused_first() -> TestResult {
         ),
         (
             "/api/host-log-session/x/lines",
-            "Invalid host log session ID.",
+            "That is not a log session's ID. Open the session from a device's Logs page and download its lines there.",
         ),
         (
             "/api/cloud-connection/app-service-site/x/activity",
@@ -1793,140 +1758,43 @@ async fn a_store_without_postgres_holds_no_naming_rule() -> TestResult {
 // Discovered devices
 // ---------------------------------------------------------------------------
 
-fn spotted_json(id: &str, hostname: &str, ip: &str, hidden: bool) -> Value {
-    json!({
-        "id": id,
-        "projectId": PROJECT,
-        "scanId": SCAN,
-        "hostname": hostname,
-        "ipAddress": ip,
-        "hiddenFromMap": hidden,
-    })
-}
-
-/// Which of the project's discovered devices are hidden from the map.
-async fn hidden(fx: &Fixture) -> Res<Vec<(String, bool)>> {
-    let mut rows: Vec<(String, bool)> = fx
-        .store
-        .list_discovered_devices(PROJECT)
-        .await?
-        .into_iter()
-        .map(|d| (d.hostname, d.hidden_from_map))
-        .collect();
-    rows.sort();
-    Ok(rows)
-}
-
+/// What a project's network has seen is read from PostgreSQL (`discovered_devices_pg`): where
+/// nothing of it is, the list is empty and there is nothing to hide.
 #[tokio::test]
-async fn the_discovered_devices_are_the_projects_own() -> TestResult {
+async fn a_project_whose_network_saw_nothing_has_an_empty_list() -> TestResult {
     let fx = Fixture::new()?;
-    seed_discovered(&fx);
-    let list = fx
-        .post("/api/network-discovered-device/list")
-        .by_member()
-        .send()
-        .await?;
-    list.assert_ok();
-    assert_eq!(
-        by("id", &list.json["devices"]),
-        [
-            spotted_json(SPOTTED_PRINTER, "printer-2f", "10.0.2.15", false),
-            spotted_json(SPOTTED_CAMERA, "camera-gate", "10.0.2.16", false),
-        ]
-    );
-    let ids = fx
-        .post("/api/network-discovered-device/ids")
-        .by_member()
-        .send()
-        .await?;
-    let mut listed: Vec<String> = serde_json::from_value(ids.json["ids"].clone())?;
-    listed.sort();
-    assert_eq!(listed, [SPOTTED_PRINTER, SPOTTED_CAMERA]);
-    Ok(())
-}
-
-/// Hiding and showing reach the project's devices named, in any case;
-/// showing everything reaches all of them.
-#[tokio::test]
-async fn discovered_devices_are_hidden_and_shown_on_the_map() -> TestResult {
-    let fx = Fixture::new()?;
-    seed_discovered(&fx);
-    let hide = fx
-        .post("/api/network-discovered-device/hide-from-map")
-        .by_owner()
-        .json(json!({ "ids": [format!(" {} ", SPOTTED_PRINTER.to_uppercase()), SPOTTED_ELSEWHERE, 5] }))
-        .send()
-        .await?;
-    hide.assert_ok();
-    assert_eq!(
-        hide.json,
-        json!({ "updatedCount": 1, "hiddenFromMap": true })
-    );
-    assert_eq!(
-        hidden(&fx).await?,
-        [
-            ("camera-gate".to_string(), false),
-            ("printer-2f".to_string(), true)
-        ]
-    );
-    let other = fx
-        .store
-        .list_discovered_devices(OTHER_PROJECT)
-        .await?
-        .into_iter()
-        .map(|d| d.hidden_from_map)
-        .collect::<Vec<_>>();
-    assert_eq!(other, [false]);
-
-    fx.post("/api/network-discovered-device/hide-from-map")
-        .by_owner()
-        .json(json!({ "ids": [SPOTTED_CAMERA] }))
-        .send()
-        .await?
-        .assert_ok();
-    let show = fx
-        .post("/api/network-discovered-device/show-on-map")
-        .by_owner()
-        .json(json!({ "ids": [SPOTTED_PRINTER] }))
-        .send()
-        .await?;
-    assert_eq!(
-        show.json,
-        json!({ "updatedCount": 1, "hiddenFromMap": false })
-    );
-    assert_eq!(
-        hidden(&fx).await?,
-        [
-            ("camera-gate".to_string(), true),
-            ("printer-2f".to_string(), false)
-        ]
-    );
-
-    let none = fx
-        .post("/api/network-discovered-device/hide-from-map")
-        .by_owner()
-        .send()
-        .await?;
-    assert_eq!(
-        none.json,
-        json!({ "updatedCount": 0, "hiddenFromMap": true })
-    );
-    let all = fx
-        .post("/api/network-discovered-device/show-everything-on-map")
-        .by_owner()
-        .send()
-        .await?;
-    assert_eq!(
-        all.json,
-        json!({ "updatedCount": 2, "hiddenFromMap": false })
-    );
-    assert_eq!(
-        hidden(&fx).await?,
-        [
-            ("camera-gate".to_string(), false),
-            ("printer-2f".to_string(), false)
-        ]
-    );
+    for (route, body, answer) in [
+        (
+            "list",
+            json!({}),
+            json!({
+                "rows": [],
+                "count": 0,
+                "counts": { "all": 0, "notMonitored": 0, "monitored": 0, "hidden": 0 },
+            }),
+        ),
+        ("ids", json!({}), json!({ "devices": [], "count": 0 })),
+        (
+            "hide-from-map",
+            json!({ "endpointIds": [SPOTTED_PRINTER] }),
+            json!({
+                "changedIds": [],
+                "unchangedIds": [],
+                "monitoredIds": [],
+                "notFoundIds": [SPOTTED_PRINTER],
+            }),
+        ),
+        ("show-everything-on-map", json!({}), json!({ "changed": 0 })),
+    ] {
+        let reply = fx
+            .post(&format!("/api/network-discovered-device/{route}"))
+            .by_owner()
+            .json(body)
+            .send()
+            .await?;
+        reply.assert_ok();
+        assert_eq!(reply.json, answer, "{route}");
+    }
     Ok(())
 }
 
@@ -2427,26 +2295,6 @@ async fn the_inventory_overview_counts_hosts_devices_and_sites() -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn the_hosts_needing_attention_say_why() -> TestResult {
-    let fx = Fixture::new()?;
-    seed_hosts(&fx);
-    let reply = fx
-        .post("/api/host/needs-attention")
-        .by_member()
-        .send()
-        .await?;
-    reply.assert_ok();
-    assert_eq!(
-        reply.json,
-        json!({
-            "hosts": [{ "id": HOST_WEB, "hostname": "web-1", "reason": "Disk 95% full" }],
-            "isTruncated": false,
-        })
-    );
-    Ok(())
-}
-
 /// A host's cloud machine is the cloud resource it is, if any, under the key
 /// the Dashboard reads (`CloudHostMachineJSON`; Postgres links them as Node
 /// did, `cloud_host_links`); a host of another project is none of the
@@ -2526,30 +2374,39 @@ async fn the_host_of_a_cloud_resource_is_the_one_naming_it() -> TestResult {
     Ok(())
 }
 
+/// A session's lines are read in its own project, and only of a session somebody allowed: the
+/// lines themselves are read from ClickHouse (`network_inventory_pg_ch`).
 #[tokio::test]
-async fn a_host_log_sessions_lines_are_read_in_its_own_project() -> TestResult {
+async fn a_log_session_says_why_it_has_no_lines() -> TestResult {
     let fx = Fixture::new()?;
     seed_hosts(&fx);
-    let reply = fx
-        .get(&format!("/api/host-log-session/{HOST_LOG}/lines"))
-        .by_member()
-        .send()
-        .await?;
-    reply.assert_ok();
-    assert_eq!(
-        reply.json,
-        json!({
-            "fileName": format!("web-1-logs-{}.log", &HOST_LOG[..8]),
-            "content": "collector started\ndisk at 95%",
-            "lineCount": 2,
-            "isTruncated": false,
-        })
+    let uri = format!("/api/host-log-session/{HOST_LOG}/lines");
+    let refused = fx.get(&uri).by_member().send().await?;
+    refused.assert_error(
+        StatusCode::BAD_REQUEST,
+        "This log session has no lines: nobody allowed it on the device. Request another one, and someone at the device can allow it.",
     );
     fx.get(&format!("/api/host-log-session/{HOST_LOG_ELSEWHERE}/lines"))
         .by_owner()
         .send()
         .await?
-        .assert_error(StatusCode::NOT_FOUND, "Host log session not found.");
+        .assert_error(
+            StatusCode::NOT_FOUND,
+            "This log session was not found in this project. It may have been deleted with its device.",
+        );
+    fx.store.insert_host_log_session(HostLogSessionRecord {
+        id: HOST_LOG.to_string(),
+        project_id: PROJECT.to_string(),
+        host_id: HOST_WEB.to_string(),
+        host_identifier: Some("web-1".to_string()),
+        started_at_ms: Some(1_766_500_000_000),
+        ..Default::default()
+    });
+    let unread = fx.get(&uri).by_member().send().await?;
+    unread.assert_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "A log session's lines are read from ClickHouse, which this OneUptime server has none of.",
+    );
     Ok(())
 }
 

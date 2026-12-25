@@ -1,7 +1,33 @@
 //! Asynchronous project setting and policy validation guards.
 
+use ou_config::EnvSource;
+
 use super::*;
 use ou_db_pg::typed_values::{email, phone};
+use ou_telemetry::budget_ceiling::refuse_shares_above_project;
+
+/// Whether projects choose the voice of their calls through the server's Twilio account
+/// (`GlobalConfigService.canProjectsChooseCallVoice`): as this process's variables say, else as
+/// `saved` in the Admin Dashboard.
+pub(crate) fn projects_choose_call_voice(saved: Option<bool>, billing_enabled: bool) -> bool {
+    let env = EnvSource::from_os_pairs(std::env::vars_os());
+    ou_notifications::telephony_config::projects_choose_call_voice(&env, saved, billing_enabled)
+}
+
+/// What the Admin Dashboard says of it.
+async fn saved_choice_of_call_voices(service: &PgService) -> Result<Option<bool>, DbError> {
+    let column = "letProjectsChooseCallVoice";
+    let Some(table) = find_table("GlobalConfig") else {
+        return Ok(None);
+    };
+    let select = Map::from_iter([(column.to_string(), Value::Bool(true))]);
+    let (props, everything) = (root_no_hooks(), Map::new());
+    let found = service
+        .find_by(table, everything, Some(&select), None, 0, 1, &props, false)
+        .await?;
+    let saved = found.rows.first().and_then(|row| row.get(column));
+    Ok(saved.and_then(Value::as_bool))
+}
 
 /// Validates and normalizes `Project.callVoice` (including the server's
 /// `letProjectsChooseCallVoice` switch and Cloud restriction).
@@ -42,32 +68,8 @@ pub async fn apply_call_voice_rules(
                 PROJECT_CALL_VOICE_NOT_ON_CLOUD_MESSAGE.to_string(),
             ));
         }
-        let mut can_choose = false;
-        if let Some(gc_table) = find_table("GlobalConfig") {
-            let sel =
-                Map::from_iter([("letProjectsChooseCallVoice".to_string(), Value::Bool(true))]);
-            if let Ok(found) = service
-                .find_by(
-                    gc_table,
-                    Map::new(),
-                    Some(&sel),
-                    None,
-                    0,
-                    1,
-                    &root_no_hooks(),
-                    false,
-                )
-                .await
-            {
-                can_choose = found
-                    .rows
-                    .first()
-                    .and_then(|r| r.get("letProjectsChooseCallVoice"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            }
-        }
-        if !can_choose {
+        let saved = saved_choice_of_call_voices(service).await?;
+        if !projects_choose_call_voice(saved, billing_enabled) {
             return Err(DbError::BadData(
                 PROJECT_CALL_VOICE_NOT_OFFERED_MESSAGE.to_string(),
             ));
@@ -662,6 +664,31 @@ pub async fn assert_kept_postmortem_statuses_are_the_projects(
             return Err(DbError::BadData(
                 KEPT_POSTMORTEM_STATUS_NOT_THE_PROJECTS_MESSAGE.to_string(),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Holds each share of a signal that the update sets to what the server's admin gives the project
+/// (`ProjectService.assertProjectSignalSharesWithinProject`).
+pub async fn assert_signal_shares_are_within_the_project(
+    service: &PgService,
+    project_table: &'static PgTableDescriptor,
+    update_by: &mut UpdateBy,
+) -> Result<(), DbError> {
+    let sets_a_share = TELEMETRY_BUDGET_PROJECT_SHARE_COLUMNS
+        .iter()
+        .any(|column| update_by.data.get(*column).is_some_and(Value::is_number));
+    let Some(pool) = service.primary_pool().filter(|_| sets_a_share) else {
+        return Ok(());
+    };
+    let select = Map::from_iter([("_id".to_string(), Value::Bool(true))]);
+    let projects = service
+        .find_rows_and_hold_update_to_them(project_table, update_by, &select)
+        .await?;
+    for project in &projects {
+        if let Some(id) = project.get("_id").and_then(ou_db_pg::relation_id::read) {
+            refuse_shares_above_project(pool, &id, &update_by.data).await?;
         }
     }
     Ok(())

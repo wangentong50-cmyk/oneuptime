@@ -107,6 +107,15 @@ pub(super) async fn judge_step_without_series(
         judged.add(on_check, None);
     }
     let rows = judge_each_series(input, GroupedCheck::Metric, silent, of_the_silent).await?;
-    write_down_series(input, out, criteria, Some(rows));
+    // The silent ones are known by name, and were not read.
+    let judged_on = |_: &Map<String, Value>| Some(Vec::new());
+    write_down_series(
+        input,
+        out,
+        criteria,
+        Some(rows),
+        &judged_on,
+        LeftOut::default(),
+    );
     Ok(())
 }

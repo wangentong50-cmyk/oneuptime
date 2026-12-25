@@ -1,6 +1,7 @@
 //! HTTP CRUD, list, count, markdown-files, ownership, move, and archivable-usage handlers.
 
 use super::*;
+use ou_config::each_once;
 use ou_db_pg::PgRow;
 use std::cell::Cell;
 
@@ -26,8 +27,9 @@ pub(super) fn parse_sanitized_body(bytes: &Bytes) -> Result<Map<String, Value>, 
     if bytes.is_empty() {
         return Ok(Map::new());
     }
-    let raw: Value = serde_json::from_slice(bytes)
+    let mut raw: Value = serde_json::from_slice(bytes)
         .map_err(|e| DbError::BadData(format!("Invalid JSON body: {e}")))?;
+    read_whole_numbers(&mut raw);
     let wire = deserialize_value(&raw, false)
         .map_err(|e| DbError::BadData(format!("Invalid wire payload: {e}")))?;
     drop(raw);
@@ -40,13 +42,21 @@ pub(super) fn parse_sanitized_body(bytes: &Bytes) -> Result<Map<String, Value>, 
     }
 }
 
-/// The columns a read's request names (`select`): none when it names none, as Node's BaseAPI
-/// reads a missing select (`JSONFunctions.deserialize` of nothing is `{}`).
-pub(super) fn selected_columns(body: &Map<String, Value>) -> Map<String, Value> {
-    body.get("select")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default()
+/// The fields a read's `query`, `select` or `sort` (`part`) names, none when it names none
+/// (`JSONFunctions.deserialize` of nothing is `{}`). A text or a list in its place names its
+/// places, as JavaScript reads one: no record has a field `0`, so the read is refused, and not
+/// answered as if it had asked for every record.
+pub(super) fn named_fields(body: &Map<String, Value>, part: &str) -> Map<String, Value> {
+    let first = match body.get(part) {
+        Some(Value::Object(fields)) => return fields.clone(),
+        Some(Value::Array(values)) => values.first().cloned(),
+        Some(Value::String(text)) => text.chars().next().map(|c| json!(c.to_string())),
+        _ => None,
+    };
+    first
+        .map(|first| ("0".to_string(), first))
+        .into_iter()
+        .collect()
 }
 
 /// Extracts top-level keys of `"sort"` in their exact JSON wire order so multi-key
@@ -175,37 +185,35 @@ pub(super) fn csv_response(csv_text: String) -> Response {
 /// as the driver threw it) is answered as unexplained (`sendUnexplainedError`): its detail is
 /// the server's, and is kept in the log.
 pub fn route_error_answer(err: &DbError, request_id: Option<&str>) -> WireErrorResponse {
+    error_answer(err, ErrorField::Error, request_id)
+}
+
+fn error_answer(err: &DbError, field: ErrorField, request_id: Option<&str>) -> WireErrorResponse {
     match err {
         DbError::Database(detail) => {
-            let wire = build_error_response(
-                ExceptionCode::ServerException,
-                "",
-                ErrorField::Error,
-                None,
-                request_id,
-                None,
-            );
-            let reference = wire
-                .body
-                .get("reference")
-                .and_then(Value::as_str)
-                .unwrap_or("");
             tracing::error!(
                 request_id = request_id.unwrap_or(""),
-                reference = reference,
                 error = %detail,
                 "a request failed in the database"
             );
-            wire
+            build_error_response(
+                ExceptionCode::ServerException,
+                "",
+                field,
+                None,
+                request_id,
+                None,
+            )
         }
-        other => other.to_wire_error(ErrorField::Error, request_id),
+        other => other.to_wire_error(field, request_id),
     }
 }
 
 /// What `Response.sendErrorResponse` answers a refusal of `UserMiddleware` or
 /// `McpDelegationAuthorization` with: the reason in `message`, beside what the exception adds.
+/// A failure of the database's own is unexplained here too, where Node showed the driver's words.
 pub fn middleware_error_answer(err: &DbError, request_id: Option<&str>) -> WireErrorResponse {
-    err.to_wire_error(ErrorField::Message, request_id)
+    error_answer(err, ErrorField::Message, request_id)
 }
 
 fn wire_response(wire: WireErrorResponse) -> Response {
@@ -236,7 +244,7 @@ pub(super) fn fault_of_db_error(err: &DbError) -> (FaultClass, &'static str) {
         DbError::Conflict(_) => (FaultClass::ExpectedDenial, "ConflictException"),
         DbError::NotAuthorized(_) => (FaultClass::ExpectedDenial, "NotAuthorizedException"),
         DbError::TooManyRequests(_) => (FaultClass::ExpectedDenial, "TooManyRequestsException"),
-        DbError::Database(_) => (FaultClass::CodeFault, "ServerException"),
+        DbError::Database(_) | DbError::Failed(_) => (FaultClass::CodeFault, "ServerException"),
         DbError::ServiceUnavailable(_) => {
             (FaultClass::Infrastructure, "ServiceUnavailableException")
         }
@@ -486,7 +494,7 @@ pub(super) async fn handle_create(
             if table.columns().iter().any(|c| c.shown_once) {
                 extra_headers.push((header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
             }
-            let wire_record = encode_row_for_wire(table, res.record);
+            let wire_record = encode_row_for_wire(table, answer_of_create(table, res.record));
             json_response(StatusCode::OK, wire_record, extra_headers)
         }
         Err(e) => error_response(&e, req_id.as_deref()),
@@ -553,15 +561,11 @@ pub(super) async fn handle_get_list(
     let count_cap =
         count_up_to.map(|c| c.max(pagination.skip.saturating_add(u64::from(pagination.limit))));
 
-    let query = body
-        .get("query")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let query = named_fields(&body, "query");
     // A request that names no columns selects none (Node's BaseAPI reads its select as `{}`):
     // the read answers each record's `_id`, and a table's hooks add what they read to it.
-    let mut select = Some(selected_columns(&body));
-    let sort = body.get("sort").and_then(Value::as_object).cloned();
+    let mut select = Some(named_fields(&body, "select"));
+    let sort = Some(named_fields(&body, "sort")).filter(|sort| !sort.is_empty());
     let sort_keys = extract_sort_keys(&raw_body);
 
     let readable_only = parse_bool_param(&qp, &body, "readableColumnsOnly");
@@ -653,11 +657,7 @@ pub(super) async fn handle_count(
         Err(e) => return refusal_response(&e, req_id.as_deref()),
     };
     props.use_read_replica = true;
-    let query = body
-        .get("query")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let query = named_fields(&body, "query");
 
     match state
         .service
@@ -686,11 +686,7 @@ pub(super) async fn handle_count_by_group(
         Err(e) => return refusal_response(&e, req_id.as_deref()),
     };
     props.use_read_replica = true;
-    let query = body
-        .get("query")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let query = named_fields(&body, "query");
 
     let Some(group_arr) = body.get("groupBy").and_then(Value::as_array) else {
         return error_response(
@@ -759,7 +755,7 @@ pub(super) async fn handle_get_item(
         Err(e) => return refusal_response(&e, req_id.as_deref()),
     };
     // As a list's (see there).
-    let mut select = Some(selected_columns(&body));
+    let mut select = Some(named_fields(&body, "select"));
     if parse_bool_param(&qp, &body, "readableColumnsOnly") {
         if let Some(ref sel) = select {
             select = Some(
@@ -919,8 +915,12 @@ pub(super) async fn handle_delete_item(
     }
 }
 
+/// `GET|POST /<record>/:id/markdown-files` (`BaseAPI.getMarkdownFiles`): the pictures the record's
+/// Markdown shows, as the caller may have them. Who is asking comes first: an anonymous request is
+/// answered 401, whatever the ID. Never kept: what comes back is the caller's.
 pub(super) async fn handle_markdown_files(
     state: &BaseApiState,
+    files: &dyn MarkdownFilesResolver,
     table: &'static PgTableDescriptor,
     id_param: String,
     headers: HeaderMap,
@@ -938,83 +938,12 @@ pub(super) async fn handle_markdown_files(
             req_id.as_deref(),
         );
     }
-    let Ok(id) = validate_uuid(&id_param) else {
-        return error_response(
-            &DbError::NotFound(format!("{} not found.", table.singular_name)),
-            req_id.as_deref(),
-        );
+    let answer = match validate_uuid(&id_param) {
+        Ok(id) => read_record_files(&state.service, files, table, id, &props).await,
+        Err(_) => Err(record_not_found(table)),
     };
-
-    let mut md_select = Map::new();
-    md_select.insert("_id".to_string(), Value::Bool(true));
-    if let Some(tenant_col) = table.tenant_column {
-        md_select.insert(tenant_col.to_string(), Value::Bool(true));
-    }
-    for col in table.columns() {
-        if col.column_type == Some("Markdown") {
-            md_select.insert(col.name.to_string(), Value::Bool(true));
-        }
-    }
-    let readable_select = state
-        .service
-        .rbac()
-        .without_unreadable_columns(table, &md_select, &props);
-
-    let record = match state
-        .service
-        .find_one_by_id(table, id, Some(&readable_select), &props)
-        .await
-    {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return error_response(
-                &DbError::NotFound(format!("{} not found.", table.singular_name)),
-                req_id.as_deref(),
-            )
-        }
-        Err(e) => return error_response(&e, req_id.as_deref()),
-    };
-
-    let mut resolve_props = props;
-    if resolve_props.tenant_id.is_none() {
-        if let Some(tenant_col) = table.tenant_column {
-            let record_tenant = record
-                .get(tenant_col)
-                .and_then(|v| {
-                    v.as_str()
-                        .or_else(|| v.get("_id").and_then(Value::as_str))
-                        .or_else(|| v.get("value").and_then(Value::as_str))
-                })
-                .and_then(|s| Uuid::parse_str(s).ok())
-                .map(|u| u.to_string());
-            resolve_props.tenant_id = record_tenant;
-        }
-    }
-
-    let mut tokens = Vec::new();
-    for col in table.columns() {
-        if col.column_type != Some("Markdown") {
-            continue;
-        }
-        if let Some(md) = record.get(col.name).and_then(Value::as_str) {
-            for tok in extract_inline_image_tokens(md) {
-                if !tokens.contains(&tok) {
-                    tokens.push(tok);
-                }
-            }
-        }
-    }
-
-    let resolved = match &state.markdown_resolver {
-        Some(resolver) => resolver.resolve_tokens(&tokens, &resolve_props).await,
-        None => Ok((Vec::new(), tokens.clone())),
-    };
-    match resolved {
-        Ok((files, left_out)) => json_response(
-            StatusCode::OK,
-            json!({ "files": files, "leftOut": left_out }),
-            Vec::new(),
-        ),
+    match answer {
+        Ok(answer) => json_response(StatusCode::OK, answer, no_cache_headers()),
         Err(e) => error_response(&e, req_id.as_deref()),
     }
 }
@@ -1035,18 +964,16 @@ const RECORD_OWNERSHIP_MAX_RECORDS: usize = 200;
 /// no id is left out. `None` when the body names none in the shape it takes - `{ "ids": [...] }`,
 /// each of them text.
 pub(super) fn record_ownership_ids(body: &Map<String, Value>) -> Option<Vec<Uuid>> {
-    let mut ids: Vec<String> = Vec::new();
-    for id in body.get("ids")?.as_array()? {
-        let text = id.as_str()?.trim_matches(is_js_whitespace).to_lowercase();
-        if crate::session_token::is_uuid_text(&text) && !ids.contains(&text) {
-            ids.push(text);
-        }
-    }
+    let ids = body.get("ids")?.as_array()?.iter();
+    let ids: Option<Vec<&str>> = ids.map(Value::as_str).collect();
+    let ids = ids?.into_iter();
+    let ids = ids.map(|id| id.trim_matches(is_js_whitespace).to_lowercase());
+    let mut ids = each_once(ids.filter(|id| crate::session_token::is_uuid_text(id)));
     ids.truncate(RECORD_OWNERSHIP_MAX_RECORDS);
     ids.iter().map(|id| Uuid::parse_str(id).ok()).collect()
 }
 
-/// `Response.setNoCacheHeaders`: a record-ownership answer is never kept.
+/// `Response.setNoCacheHeaders`: what is the caller's alone is never kept.
 fn no_cache_headers() -> Vec<(HeaderName, HeaderValue)> {
     vec![
         (

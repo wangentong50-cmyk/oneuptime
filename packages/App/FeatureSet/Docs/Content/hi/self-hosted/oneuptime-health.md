@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse जवाब नहीं देता
 
-ClickHouse लॉग, मेट्रिक्स, ट्रेस और मॉनिटर परिणाम रखता है। जब तक यह जवाब नहीं देता, इनमें से कुछ भी सहेजा नहीं जाता। आम कारण: इसका कंटेनर या पॉड रुक गया है, इसकी डिस्क भरी है, या इसकी मेमोरी खत्म हो गई।
+ClickHouse लॉग, मेट्रिक्स, ट्रेस और मॉनिटर परिणाम रखता है। जब तक यह जवाब नहीं देता, इनमें से कुछ भी सहेजा नहीं जाता। लॉग, मेट्रिक्स और ट्रेस के मॉनिटर इसका इंतज़ार करते हैं। बाकी सभी मॉनिटर, घटनाएँ और ऑन-कॉल पेजिंग चलते रहते हैं। OneUptime इसके बिना भी शुरू होता है, और इसके जवाब देते ही इसका उपयोग करता है। आम कारण: इसका कंटेनर या पॉड रुक गया है, इसकी डिस्क भरी है, या इसकी मेमोरी खत्म हो गई।
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey जवाब नहीं देता
 
-Valkey में OneUptime का कैश, इसकी रेट लिमिट के काउंटर और इसके लॉक रहते हैं, और यह लाइव अपडेट पहुँचाता है। जब तक यह जवाब नहीं देता, लाइव अपडेट रुक जाते हैं, और कोई साइन इन नहीं कर सकता, क्योंकि प्रयास गिने नहीं जा सकते। मॉनिटर, ऑन-कॉल पेजिंग और बाकी बैकग्राउंड जॉब चलते रहते हैं। आम कारण: इसका कंटेनर या पॉड रुक गया है, इसकी मेमोरी खत्म हो गई, या OneUptime जिस पासवर्ड से कनेक्ट होता है वह Valkey का नहीं है।
+Valkey में OneUptime का कैश, इसकी रेट लिमिट के काउंटर और इसके लॉक रहते हैं, और यह लाइव अपडेट पहुँचाता है। जब तक यह जवाब नहीं देता, लाइव अपडेट रुक जाते हैं, और कोई साइन इन नहीं कर सकता, क्योंकि प्रयास गिने नहीं जा सकते। मॉनिटर, ऑन-कॉल पेजिंग और बाकी बैकग्राउंड जॉब चलते रहते हैं। OneUptime इसके बिना भी शुरू होता है, और इसके जवाब देते ही इसका उपयोग करता है। आम कारण: इसका कंटेनर या पॉड रुक गया है, इसकी मेमोरी खत्म हो गई, या OneUptime जिस पासवर्ड से कनेक्ट होता है वह Valkey का नहीं है।
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 `DATABASE_SSL_REJECT_UNAUTHORIZED=true` सेट करें, PostgreSQL के प्रमाणपत्र पर हस्ताक्षर करने वाले CA को `DATABASE_SSL_CA` में रखें, जब तक कि किसी सार्वजनिक CA ने हस्ताक्षर न किए हों, और `npm start` चलाएँ। जब प्रमाणपत्र जाँच में पास नहीं होता, तो OneUptime कनेक्ट नहीं होता, और ऐप का लॉग कारण बताता है:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 देखें कि ऐप को आपकी values से क्या मिलता है:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 `externalPostgres.ssl.verify: true` सेट करें, PostgreSQL के प्रमाणपत्र पर हस्ताक्षर करने वाले CA को `externalPostgres.ssl.ca` में रखें, जब तक कि किसी सार्वजनिक CA ने हस्ताक्षर न किए हों, और `helm upgrade` चलाएँ। जब प्रमाणपत्र जाँच में पास नहीं होता, तो OneUptime कनेक्ट नहीं होता, और ऐप और migrate Job का लॉग कारण बताता है:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ kubectl exec my-oneuptime-valkey-0 -c valkey -- date -u
 
 प्रोब नेटिव ICMP पिंग नहीं भेज सकता, इसलिए पिंग मॉनिटर दूसरे तरीके पर लौट जाते हैं या विफल होते हैं। प्रोब को `NET_RAW` क्षमता चाहिए, या ऐसा `net.ipv4.ping_group_range` जिसमें उसका उपयोगकर्ता शामिल हो।
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-OneUptime के प्रोब `probe-1` और `probe-2` को `NET_RAW` दी जाती है। आपका खुद चलाया प्रोब: उसके `docker run` में `--cap-add NET_RAW` जोड़ें, या उसकी Compose सेवा में `cap_add: [NET_RAW]` जोड़ें।
+OneUptime के प्रोब `probe-1` और `probe-2` को `NET_RAW` दी जाती है। अगर निष्कर्ष में `no-new-privileges` का नाम है, तो आपकी Compose फ़ाइलें प्रोब की इमेज से पुरानी हैं: `npm run update` चलाएँ, जो दोनों को एक ही रिलीज़ पर लाता है। आपका खुद चलाया प्रोब: उसके `docker run` में `--cap-add NET_RAW` जोड़ें, या उसकी Compose सेवा में `cap_add: [NET_RAW]` जोड़ें।
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-चार्ट अपने प्रोब को `NET_RAW` देता है। कोई Pod Security admission स्तर या नीति जो इसे हटा देती है, पिंग को काम करने से रोकती है: प्रोब के पॉड के लिए इसकी अनुमति दें, या उनके पॉड security context में sysctl `net.ipv4.ping_group_range` को `0 2147483647` पर सेट करें।
+चार्ट अपने प्रोब को `NET_RAW` देता है और उनके पॉड के लिए sysctl `net.ipv4.ping_group_range` को `0 2147483647` पर सेट करता है, ताकि वे वहाँ भी पिंग करें जहाँ कोई नीति यह क्षमता हटा देती है। अगर कोई प्रोब फिर भी पिंग नहीं कर पाता, तो अपनी Helm values में यह sysctl `probes.<name>.podSecurityContext.sysctls` में जोड़ें: वहाँ सेट की गई सूची चार्ट की सूची की जगह लेती है।
 :::
 
 ### प्रोब सिंथेटिक ब्राउज़र

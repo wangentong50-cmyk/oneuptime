@@ -16,6 +16,7 @@
 //!   matched, or the one before.
 //! - `per_series`: judging every disk, port, table row, metric series and log or trace group on
 //!   its own.
+//! - `recovery`: when a monitor that is off its default status comes back to it.
 //!
 //! What synchronous evaluation cannot judge on a single check alone (filters
 //! evaluated over time, counted over checks or compared with the previous check,
@@ -23,22 +24,26 @@
 //! expression filter requiring async sandbox evaluation) answers [`NotJudged`],
 //! so nothing changes on a guess.
 
+pub(crate) mod recovery;
 pub mod types;
 
+pub(crate) use self::per_series::{standing_of_each_series, LeftOut, SeriesStanding};
+pub use self::recovery::SeriesOfCheck;
 use self::types::{
     device_says_nothing_of, every_series_times, extra_check_on, find_disk_metric,
     interface_matches_scope, interfaces_with_utilization, is_anomaly_filter_type,
     is_metric_backed_monitor_type, is_only_missed, judge_interface_anomaly, monitor_type,
-    normalize_snmp_oid, to_agent_disk_path, walked_table, EVERY_SERIES_TIMES,
+    normalize_snmp_oid, to_agent_disk_path, unread, walked_table, EVERY_SERIES_TIMES,
 };
 use crate::active_hours::is_criteria_active;
 use crate::anomaly::hour_baseline::BaselineWindow;
 use crate::anomaly::settings::AnomalySettings;
 use crate::claimed_monitor::WEBSITE;
 use crate::evaluation_summary::{
-    MonitorEvaluationCriteriaResult, MonitorEvaluationFilterResult, MonitorEvaluationSeries,
-    MonitorEvaluationSeriesRow, MonitorEvaluationSummary,
+    MonitorEvaluationCriteriaResult, MonitorEvaluationEvent, MonitorEvaluationFilterResult,
+    MonitorEvaluationSeries, MonitorEvaluationSeriesRow, MonitorEvaluationSummary,
 };
+use crate::evidence_redaction::redact_url;
 use crate::grouping::{compute_series_fingerprint, WHOLE_MONITOR_FINGERPRINT};
 use crate::history::{
     describe_minutes, describe_recovered, describe_recovery_held, has_match_history,
@@ -55,6 +60,7 @@ use crate::record_text::REQUEST_BODY_TEXT;
 use chrono::{DateTime, Utc};
 use ou_markdown::escape::{FeedMarkdown, MarkdownArg, MarkdownText};
 use ou_network_events::snmp_trap::noted_trap_interface;
+use serde::de::IgnoredAny;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -169,10 +175,35 @@ pub struct StepVerdict {
     /// When `Some(fps)` (Logs `resolvedByAttributes`), ONLY open records whose
     /// `seriesFingerprint` is in `fps` may auto-resolve; silence never auto-resolves.
     pub explicit_resolved_fingerprints: Option<Vec<String>>,
-    /// The criteria that were not met because the checks they look back over could not be read:
-    /// nobody knows whether they are, so what they opened and the status they set stay as they
-    /// are.
+    /// The criteria that were not met because what they look back on, earlier checks or earlier
+    /// weeks, could not be read: nobody knows whether they are, so what they opened and the
+    /// status they set stay as they are.
     pub undecided_criteria_ids: Vec<String>,
+    /// The series that keep the monitor's status while no criteria sets one: they met a criteria
+    /// of a problem, and none that brings the monitor back since (`seriesKeepingStatus`).
+    pub series_keeping_status: Vec<SeriesOfCheck>,
+    /// The series behind the monitor's status once the check is acted on, for the next one to
+    /// wait for; `None` when no list of them is kept (`seriesBehindStatus`).
+    pub series_behind_status: Option<Vec<String>>,
+    /// The series with an incident or alert open that the check found and could not judge, by
+    /// fingerprint: it stays open.
+    pub series_not_judged: Vec<String>,
+}
+
+impl StepVerdict {
+    /// Names the window of telemetry that was judged in every root cause: its logs, metrics or
+    /// spans are found where the check found them.
+    pub(crate) fn name_window(&mut self, window: &str) {
+        let first = self.first_met.iter_mut().chain(&mut self.status_met);
+        let of_criteria = first.chain(&mut self.met).map(|met| &mut met.root_cause);
+        let of_series = self
+            .series_matches
+            .iter_mut()
+            .map(|series| &mut series.root_cause);
+        for root_cause in of_criteria.chain(of_series) {
+            root_cause.push_str(&format!("\n**Window Judged**: {window}\n"));
+        }
+    }
 }
 
 /// The monitor a check is judged for, and when (certificate expiry is
@@ -304,10 +335,9 @@ fn body_contains(monitor_type: &str, body: &str, wanted: &str) -> bool {
     if monitor_type != monitor_type::API || !wanted.contains(['"', '\\']) {
         return false;
     }
-    let is_text = !matches!(
-        serde_json::from_str(body),
-        Ok(Value::Object(_) | Value::Array(_))
-    );
+    let start = body.trim_start_matches([' ', '\t', '\n', '\r']);
+    let is_text =
+        !start.starts_with(['{', '[']) || serde_json::from_str::<IgnoredAny>(body).is_err();
     is_text && json!({ "data": body }).to_string().contains(wanted)
 }
 
@@ -359,6 +389,11 @@ fn is_judged_over_time(filter: &Map<String, Value>) -> bool {
     text_of(filter, "checkOn") != extra_check_on::METRIC_VALUE
         && truthy(filter.get("evaluateOverTime"))
         && truthy(filter.get("evaluateOverTimeOptions"))
+}
+
+/// Whether the filter compares the check with earlier data, which may be data that cannot be read.
+pub(crate) fn reads_earlier_data(filter: &Map<String, Value>) -> bool {
+    is_judged_over_time(filter) || is_anomaly_filter_type(text_of(filter, "filterType"))
 }
 
 /// What every synchronous filter needs before it is judged on the check alone.
@@ -819,7 +854,7 @@ pub fn judge_filter(
     response: &Value,
     filter: &Map<String, Value>,
 ) -> Result<Option<String>, NotJudged> {
-    judge_filter_with_in_effect(monitor, response, filter, false)
+    judge_filter_with_in_effect(monitor, response, filter, false).map(CheckJudgement::finding)
 }
 
 /// Same as [`judge_filter`] while propagating whether the enclosing criteria is already
@@ -829,15 +864,15 @@ pub(crate) fn judge_filter_with_in_effect(
     response: &Value,
     filter: &Map<String, Value>,
     criteria_already_in_effect: bool,
-) -> Result<Option<String>, NotJudged> {
+) -> Result<CheckJudgement, NotJudged> {
     if REQUEST_MONITOR_TYPES.contains(&monitor.monitor_type) {
-        return judge_request_filter(monitor.monitor_type, response, filter);
+        return Ok(judge_request_filter(monitor.monitor_type, response, filter)?.into());
     }
     if monitor.monitor_type == SSL_CERTIFICATE {
-        return judge_certificate_filter(response, filter, monitor.now);
+        return Ok(judge_certificate_filter(response, filter, monitor.now)?.into());
     }
     if monitor.monitor_type == INCOMING_REQUEST {
-        return judge_incoming_request_filter(response, filter, monitor.now);
+        return Ok(judge_incoming_request_filter(response, filter, monitor.now)?.into());
     }
     self::types::judge_extended_filter_with_in_effect(
         monitor,
@@ -909,7 +944,7 @@ pub fn stored_id(value: Option<&Value>) -> Option<String> {
 
 /// A typed value as stored in a step (`URL`, `Hostname`, `IP`, `Port`), as
 /// Node's `toString` writes it.
-fn typed_text(value: Option<&Value>) -> Option<String> {
+pub(crate) fn typed_text(value: Option<&Value>) -> Option<String> {
     let value = value?;
     let inner = value.get("value").unwrap_or(value);
     match inner {
@@ -918,37 +953,6 @@ fn typed_text(value: Option<&Value>) -> Option<String> {
         _ => None,
     }
     .filter(|text| !text.is_empty())
-}
-
-/// A destination URL as Request Details in root causes writes it: userinfo
-/// passwords, query strings, and fragments replaced with `[REDACTED]`.
-/// (Check logs and evidence use selective masking via [`crate::evidence_redaction::redact_url`].)
-pub fn redact_destination(url: &str) -> String {
-    const REDACTED: &str = "[REDACTED]";
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let authority_start = scheme_end + 3;
-    let rest = &url[authority_start..];
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let authority = match authority.rfind('@') {
-        Some(at) => {
-            let user_info = &authority[..at];
-            let masked = match user_info.find(':') {
-                Some(colon) => format!("{}:{REDACTED}", &user_info[..colon]),
-                None => REDACTED.to_string(),
-            };
-            format!("{masked}{}", &authority[at..])
-        }
-        None => authority.to_string(),
-    };
-    let tail = &rest[authority_end..];
-    let tail = match tail.find(['?', '#']) {
-        Some(cut) => format!("{}{}{REDACTED}", &tail[..cut], &tail[cut..=cut]),
-        None => tail.to_string(),
-    };
-    format!("{}{authority}{tail}", &url[..authority_start])
 }
 
 /// A response time as the root cause writes it (`formatMilliseconds`).
@@ -1021,7 +1025,7 @@ pub fn request_context(
         .or_else(|| typed_text(response.get("monitorDestination")));
     request.extend(destination.map(|destination| {
         let shown = if destination.contains("://") {
-            redact_destination(&destination)
+            redact_url(&destination)
         } else {
             destination
         };
@@ -1567,6 +1571,7 @@ mod async_eval;
 mod over_time;
 mod per_series;
 mod time_server;
+mod words;
 
 pub(crate) use async_eval::judge_step_async_read_only;
 use async_eval::*;

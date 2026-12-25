@@ -639,7 +639,8 @@ async fn e2e_core_auth_first_account_sessions_totp_invitations_and_reseller(
     assert_eq!(again["_miscData"], body["_miscData"]);
 
     // Complete TOTP enrolment -> signs in & returns backup codes
-    let totp_code = generate_totp_code(&totp_secret, Utc::now().timestamp() as u64)?;
+    let enrolled_at = Utc::now().timestamp() as u64;
+    let totp_code = generate_totp_code(&totp_secret, enrolled_at)?;
     let (st, hdrs, body) = app
         .post_json(
             "/api/identity/verify-totp-enrolment",
@@ -677,15 +678,17 @@ async fn e2e_core_auth_first_account_sessions_totp_invitations_and_reseller(
     assert_eq!(listed["totpAuthList"][0]["_id"], json!(authenticator));
     assert_eq!(listed["backupCodeCount"], 10);
 
-    let (st, _, _) = app
-        .post_json(
-            "/verify-totp-auth",
-            json!({"email":"admin@example.com","password":passphrase("Violet"),"code": generate_totp_code(&totp_secret, Utc::now().timestamp() as u64)?,
-                "twoFactorAuthId": authenticator}),
-            &[],
-        )
-        .await?;
-    assert_eq!(st, StatusCode::OK);
+    // The code that finished the enrolment is used up; the next one signs in.
+    let next_code = generate_totp_code(&totp_secret, enrolled_at + 30)?;
+    for (code, expected) in [
+        (&totp_code, StatusCode::BAD_REQUEST),
+        (&next_code, StatusCode::OK),
+    ] {
+        let step = json!({"email":"admin@example.com","password":passphrase("Violet"),
+            "code": code, "twoFactorAuthId": authenticator});
+        let (st, _, answer) = app.post_json("/verify-totp-auth", step, &[]).await?;
+        assert_eq!(st, expected, "{answer}");
+    }
 
     let (st, _, backup_resp) = app
         .post_json(
@@ -1674,7 +1677,7 @@ async fn e2e_all_five_saml_scopes_slo_and_mobile_sso_exchange(
     tokio::time::timeout(std::time::Duration::from_secs(30), mailed).await?;
     let link = hosted
         .mailer
-        .sent()
+        .sent_extended()
         .into_iter()
         .find(|mail| mail.to == "hostednew@example.com")
         .and_then(|mail| mail.link)
@@ -2305,7 +2308,7 @@ async fn e2e_all_five_oidc_scopes_google_microsoft_and_private_user_auth(
             .post_json("/api/identity/logout", json!({}), &[("cookie", &cookies)])
             .await?;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(answer["loggedOut"], true);
+        assert_eq!(answer.get("loggedOut"), None, "{answer}");
         if asks {
             let kept = kept.ok_or("the sign-in kept nothing for its sign-out")?;
             assert_eq!(
@@ -2403,6 +2406,7 @@ async fn e2e_security_guards_fail_closed_and_error_branches(
             name: "Legacy".to_string(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: legacy_hash,
             password_salt: Some(legacy_salt),
@@ -2909,6 +2913,7 @@ async fn e2e_router_exhaustive_error_and_edge_branches() -> Result<(), Box<dyn s
             name: "Unv".to_string(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: pw_hash.clone(),
             password_salt: Some(salt.clone()),
@@ -2931,6 +2936,7 @@ async fn e2e_router_exhaustive_error_and_edge_branches() -> Result<(), Box<dyn s
             name: "NoPass".to_string(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: String::new(),
             password_salt: None,
@@ -2953,6 +2959,7 @@ async fn e2e_router_exhaustive_error_and_edge_branches() -> Result<(), Box<dyn s
             name: "MagicLink".to_string(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: pw_hash.clone(),
             password_salt: Some(salt.clone()),
@@ -2975,6 +2982,7 @@ async fn e2e_router_exhaustive_error_and_edge_branches() -> Result<(), Box<dyn s
             name: "Blocked".to_string(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: pw_hash.clone(),
             password_salt: Some(salt.clone()),
@@ -3846,6 +3854,7 @@ async fn e2e_router_exhaustive_error_and_edge_branches() -> Result<(), Box<dyn s
             name: "UnvSso".into(),
             timezone: None,
             clock_format: None,
+            language: None,
             profile_pic_id: None,
             password_hash: String::new(),
             password_salt: None,

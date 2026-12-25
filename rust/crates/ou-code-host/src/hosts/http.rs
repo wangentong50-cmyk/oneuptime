@@ -410,10 +410,8 @@ impl CodeHostTransport for GuardedTransport {
             .await
             .map_err(|message| not_allowed(&message))?;
         let policy = SsrfPolicy {
-            allowed_protocols: vec!["http".to_string(), "https".to_string()],
-            allow_private_networks: !self.block_private_addresses,
-            allowlist: Vec::new(),
             opaque_errors: true,
+            ..SsrfPolicy::egress(self.block_private_addresses)
         };
         let retry = RetryConfig {
             max_attempts: 1,
@@ -429,7 +427,7 @@ impl CodeHostTransport for GuardedTransport {
             resolved_ips: addresses,
             headers: header_map(&request.headers, &host)?,
             body: body.map(Into::into),
-            certificate_check: CertificateCheck::Required,
+            certificate_check: CertificateCheck::of_process(),
             tls_options: TlsOptions::default(),
         };
         // The whole request, held to its time: the pinned client's own limit counts each
@@ -556,6 +554,7 @@ fn transport_error(error: &PinnedRequestError, host: &str) -> CodeHostHttpError 
                 Unanswered::NameMismatch(_) => {
                     certificate_error(host, "ERR_TLS_CERT_ALTNAME_INVALID")
                 }
+                Unanswered::Tls { code, .. } => unreached(code.as_deref()),
                 Unanswered::HungUp | Unanswered::Reset => unreached(Some("ECONNRESET")),
                 Unanswered::Aggregate(attempts) => {
                     // "connect EHOSTUNREACH 10.0.0.1:443": the code of the first.

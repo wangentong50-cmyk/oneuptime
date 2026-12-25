@@ -38,6 +38,9 @@ use ou_notifications::chat_ai::{
     ChatAiAnswer, ChatAiAnswerer, ChatAiCitation, ChatAiOutcome, ChatAiRequest,
 };
 use ou_notifications::chat_members::ChatWorkspace;
+use ou_notifications::chat_project::{
+    get_chosen_project, remember_chosen_project, resolve_home_member,
+};
 use ou_notifications::microsoft_teams_reaction_notes::MicrosoftTeamsReactionNotes;
 use ou_notifications::operator_slack::{
     OperatorSlackWebhooks, ProjectCreatedNotice, ProjectDeletedNotice, UserCreatedNotice,
@@ -54,10 +57,7 @@ use ou_notifications::remediation_approval::{
 };
 use ou_notifications::router::{NotificationRouterState, CHAT_AI_NOT_AVAILABLE};
 use ou_notifications::slack::{SlackClient, SlackError};
-use ou_notifications::slack_home::{
-    get_chosen_project, refresh_after_connect, remember_chosen_project, resolve_home_member,
-    summarize_for_member, SlackHomeRefreshContext,
-};
+use ou_notifications::slack_home::{refresh_after_connect, SlackHomeRefreshContext};
 use ou_notifications::teams::{
     BotFrameworkTokenVerifier, MicrosoftTeamsClient, MicrosoftTeamsCloud, TeamsCardButton,
 };
@@ -70,7 +70,7 @@ use sha2::Sha256;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::router_support::{router, send, serve, FakeProvider, Reply, TestResult};
+use crate::router_support::{router, send, serve, until, FakeProvider, Reply, TestResult};
 
 const SLACK_SECRET: &str = "batch3-slack-signing-secret";
 const SLACK_TEAM: &str = "T0BATCH3";
@@ -662,20 +662,19 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     .execute(&pool).await?;
 
     let maint_sched = Uuid::new_v4();
-    let maint_ongoing = Uuid::new_v4();
-    let maint_ended = Uuid::new_v4();
-    for (sid, name, order, is_s, is_o, is_e) in [
-        (maint_sched, "Scheduled", 1_i16, true, false, false),
-        (maint_ongoing, "Ongoing", 2_i16, false, true, false),
-        (maint_ended, "Completed", 3_i16, false, false, true),
+    for (sid, name, order) in [
+        (maint_sched, "Scheduled", 1_i16),
+        (Uuid::new_v4(), "Ongoing", 2_i16),
+        (Uuid::new_v4(), "Ended", 3_i16),
+        (Uuid::new_v4(), "Completed", 4_i16),
     ] {
         sqlx::query(
             r#"INSERT INTO "ScheduledMaintenanceState"
-               ("_id", "projectId", "name", "slug", "color", "order", "isScheduledState", "isOngoingState", "isEndedState", "createdAt", "updatedAt", "version")
-               VALUES ($1, $2, $3, $4, '#08f', $5, $6, $7, $8, NOW(), NOW(), 1)"#,
+               ("_id", "projectId", "name", "slug", "color", "order", "isScheduledState", "isOngoingState", "isEndedState", "isResolvedState", "createdAt", "updatedAt", "version")
+               VALUES ($1, $2, $3::text, $4, '#08f', $5, $3::text = 'Scheduled', $3::text = 'Ongoing', $3::text = 'Ended', $3::text = 'Completed', NOW(), NOW(), 1)"#,
         )
         .bind(sid).bind(project_a).bind(name).bind(format!("ms-{}", sid.simple()))
-        .bind(order).bind(is_s).bind(is_o).bind(is_e)
+        .bind(order)
         .execute(&pool).await?;
     }
     let maint_id = Uuid::new_v4();
@@ -744,11 +743,6 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     assert!(home.is_in_several_projects);
     assert_eq!(home.choices.len(), 2);
 
-    let summary = summarize_for_member(&service, &home.member).await;
-    assert!(summary.contains("Open incidents: *1*"), "{summary}");
-    assert!(summary.contains("Open alerts: *1*"), "{summary}");
-    assert!(summary.contains("Primary SRE"), "{summary}");
-
     // Explicit switch to Beta and refresh_after_connect.
     let home_b = resolve_home_member(
         &pool,
@@ -760,21 +754,37 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     .await
     .map_err(|e| format!("resolve_home_member beta failed: {e:?}"))?;
     assert_eq!(home_b.member.project_id, project_b);
-    let summary_b = summarize_for_member(&service, &home_b.member).await;
-    assert!(summary_b.contains("Open incidents: *0*"), "{summary_b}");
 
     let refresh_ctx = SlackHomeRefreshContext {
         pool: pool.clone(),
         service: Arc::clone(&service),
         auth_resolver: None,
         slack: slack_client,
+        product_name: "OneUptime".to_owned(),
+        dashboard_url: Some("https://oneuptime.example.com/dashboard".to_owned()),
     };
     assert!(format!("{refresh_ctx:?}").contains("SlackHomeRefreshContext"));
-    refresh_after_connect(&refresh_ctx, project_a, SLACK_RESPONDER).await;
-    assert!(slack_calls
-        .lock()
-        .iter()
-        .any(|c| c.path == "/views.publish"));
+    let homes = || -> Vec<String> {
+        let calls = slack_calls.lock();
+        let drawn = calls.iter().filter(|call| call.path == "/views.publish");
+        drawn.map(|call| call.body_text.clone()).collect()
+    };
+    for (project, shown) in [
+        (
+            project_b,
+            ["happening in *Beta Billing*", "No open incidents."],
+        ),
+        (
+            project_a,
+            ["happening in *Alpha Payments*", "Checkout outage"],
+        ),
+        (project_a, ["Switch project", "High CPU on web-1"]),
+    ] {
+        refresh_after_connect(&refresh_ctx, project, SLACK_RESPONDER).await;
+        let homes = homes();
+        let home = homes.last().ok_or("no Home was drawn")?;
+        assert!(shown.iter().all(|shown| home.contains(shown)), "{home}");
+    }
 
     // 2) Build full NotificationRouterState with mock AI, playbook, and remediation handlers.
     let mock_ai = MockChatAi::new();
@@ -809,7 +819,11 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     assert_eq!(r.json()?["challenge"], "chal-123");
 
     // app_home_opened (connected & unconnected)
-    for uid in [SLACK_RESPONDER, SLACK_STRANGER] {
+    for (uid, shown) in [
+        (SLACK_RESPONDER, "Checkout outage"),
+        (SLACK_STRANGER, "Connect your Slack account"),
+    ] {
+        let before = homes().len();
         let r = slack_post(
             &app_no_ai,
             "/api/slack/events",
@@ -823,10 +837,13 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
         )
         .await?;
         assert_eq!(r.status, StatusCode::OK);
+        until(|| homes().len() > before).await;
+        let homes = homes();
+        let home = homes.get(before).ok_or("no Home was drawn")?;
+        assert!(home.contains(uid) && home.contains(shown), "{home}");
     }
 
-    // app_mention when chat_ai is None -> posts CHAT_AI_NOT_AVAILABLE
-    let before = slack_calls.lock().len();
+    // app_mention when chat_ai is None -> tells whoever asked CHAT_AI_NOT_AVAILABLE
     let r = slack_post(
         &app_no_ai,
         "/api/slack/events",
@@ -846,10 +863,7 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     )
     .await?;
     assert_eq!(r.status, StatusCode::OK);
-    let posted_no_ai = slack_calls.lock()[before..]
-        .iter()
-        .any(|c| c.path == "/chat.postMessage" && c.body_text.contains(CHAT_AI_NOT_AVAILABLE));
-    assert!(posted_no_ai, "expected CHAT_AI_NOT_AVAILABLE reply");
+    answered(&slack_calls, "/chat.postEphemeral", CHAT_AI_NOT_AVAILABLE).await;
 
     // reaction_added (pushpin -> internal note, mega -> public note, viewer -> ephemeral refusal)
     for (uid, emoji, ts) in [
@@ -942,7 +956,7 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
             "event": {
                 "type": "message",
                 "channel_type": "im",
-                "user": SLACK_RESPONDER,
+                "user": SLACK_VIEWER,
                 "channel": "D0DM001",
                 "ts": "1700000020.000100",
                 "text": "Are monitors healthy?"
@@ -1019,7 +1033,7 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
                 "event": {
                     "type": "message",
                     "channel_type": "im",
-                    "user": SLACK_RESPONDER,
+                    "user": SLACK_VIEWER,
                     "channel": "D0DM001",
                     "ts": format!("170000002{}.000100", idx + 2),
                     "text": "status check?"
@@ -1054,6 +1068,7 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     };
 
     // SwitchHomeProject to Beta & back to Alpha, plus ShowOnCall and alert/maintenance moves
+    let before = homes().len();
     let r = post_action(json!({
         "type": "block_actions",
         "team": { "id": SLACK_TEAM },
@@ -1062,7 +1077,11 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
         "actions": [{ "action_id": "SwitchHomeProject", "value": project_b.to_string() }]
     }))
     .await?;
-    assert_eq!(r.json()?["message"], "Switched active OneUptime project.");
+    assert_eq!(r.status, StatusCode::OK);
+    until(|| homes().len() > before).await;
+    let switched = homes();
+    let home = switched.get(before).ok_or("no Home was drawn")?;
+    assert!(home.contains("happening in *Beta Billing*"), "{home}");
     assert_eq!(
         get_chosen_project(&pool, "Slack", SLACK_RESPONDER, &candidate_projects).await,
         Some(project_b)
@@ -1073,13 +1092,12 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
         "type": "block_actions",
         "team": { "id": SLACK_TEAM },
         "user": { "id": SLACK_RESPONDER },
-        "actions": [{ "action_id": "ShowOnCall", "value": "" }]
+        "response_url": format!("{slack_url}/response-hook"),
+        "actions": [{ "action_id": "ShowOnCall", "value": project_a.to_string() }]
     }))
     .await?;
-    assert!(r.json()?["message"]
-        .as_str()
-        .unwrap_or("")
-        .contains("Primary SRE"));
+    assert_eq!(r.status, StatusCode::OK);
+    answered(&slack_calls, "/response-hook", "No on-call schedules yet.").await;
 
     // Overflow unpacks selected_option.value -> AcknowledgeAlert / MarkAsOngoing
     let r = post_action(json!({
@@ -1092,19 +1110,19 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
         }]
     }))
     .await?;
-    assert_eq!(r.json()?["message"], "Alert marked as Acknowledged.");
+    assert_eq!(r.json()?["message"], "You acknowledged Alert ALT-7");
 
     for (aid, val, expected) in [
-        ("ResolveAlert", alert_id, "Alert marked as Resolved."),
+        ("ResolveAlert", alert_id, "You resolved Alert ALT-7"),
         (
             "MarkAsOngoing",
             maint_id,
-            "Scheduled maintenance marked as Ongoing.",
+            "You marked Scheduled Maintenance SM-3 as ongoing",
         ),
         (
             "MarkAsComplete",
             maint_id,
-            "Scheduled maintenance marked as Completed.",
+            "You completed Scheduled Maintenance SM-3",
         ),
     ] {
         let r = post_action(json!({
@@ -1262,16 +1280,27 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     }))
     .await?;
     assert_eq!(r.status, StatusCode::OK);
-    let rem_logs: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "WorkspaceNotificationLog" WHERE "projectId" = $1"#,
+    // Every press that did something is in Notification Logs, and none that was refused (#17478).
+    let pressed: Vec<String> = sqlx::query_scalar(
+        r#"SELECT "message" FROM "WorkspaceNotificationLog"
+           WHERE "projectId" = $1 AND "actionType" = 'ButtonPressed' ORDER BY "createdAt""#,
     )
     .bind(project_a)
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await?;
-    assert!(
-        rem_logs >= 2,
-        "expected remediation notification logs, got {rem_logs}"
-    );
+    let expected = [
+        "acknowledge_alert",
+        "resolve_alert",
+        "mark_scheduled_maintenance_as_ongoing",
+        "mark_scheduled_maintenance_as_complete",
+        "approve_security_playbook_step",
+        "reject_security_playbook_step",
+        "approve_security_playbook_step",
+        "dismiss_remediation",
+        "approve_remediation",
+    ]
+    .map(|button| format!("User pressed button: {button}"));
+    assert_eq!(pressed, expected);
 
     // --- Slack Slash Commands (/api/slack/command) ---
     mock_ai.set_outcome(ChatAiOutcome::Answered(ChatAiAnswer {
@@ -1280,19 +1309,18 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
         stop_note_in_markdown: None,
     }));
     for (uid, text, with_resp_url, expect_substr) in [
-        (SLACK_RESPONDER, "help", false, "commands"),
-        (SLACK_RESPONDER, "incident", false, "Checkout outage"),
-        (SLACK_RESPONDER, "maintenance", false, "DB Upgrade"),
-        (SLACK_RESPONDER, "oncall", false, "Primary SRE"),
-        (SLACK_RESPONDER, "page", false, "Usage"),
-        (SLACK_RESPONDER, "page Primary SRE", false, "Primary SRE"),
         (
             SLACK_RESPONDER,
-            "page UnknownPolicy",
+            "help",
             false,
-            "No on-call duty policy",
+            "Here's what /oneuptime can do",
         ),
-        (SLACK_RESPONDER, "incdent", false, "incident"),
+        (
+            SLACK_RESPONDER,
+            "incdent Checkout is down",
+            false,
+            "/oneuptime incdent is not a command. Did you mean /oneuptime incident Checkout is down?",
+        ),
         (
             SLACK_RESPONDER,
             "ask what is failing?",
@@ -1307,10 +1335,10 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
             "Checkout is degraded",
         ),
         (
-            SLACK_STRANGER,
-            "incident",
+            SLACK_RESPONDER,
+            "is checkout down?",
             false,
-            "connect your Slack account",
+            "Checkout is degraded",
         ),
     ] {
         let mut form = format!(
@@ -1342,18 +1370,67 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
         );
     }
 
+    // The other commands are answered behind the request, which Slack waits three seconds for.
+    let answers_url = format!("{slack_url}/response-hook");
+    for (uid, text, asked, told) in [
+        (
+            SLACK_RESPONDER,
+            "incident INC-42",
+            "/response-hook",
+            "Investigating",
+        ),
+        (
+            SLACK_RESPONDER,
+            "maintenance",
+            "/views.open",
+            "New Maintenance Event",
+        ),
+        (
+            SLACK_STRANGER,
+            "incident",
+            "/response-hook",
+            "Connect your Slack account in Alpha Payments to declare an incident",
+        ),
+    ] {
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("team_id", SLACK_TEAM),
+                ("user_id", uid),
+                ("command", "/oneuptime"),
+                ("channel_id", "C0INCIDENT"),
+                ("text", text),
+                ("trigger_id", "trig-command"),
+                ("response_url", answers_url.as_str()),
+            ])
+            .finish();
+        let form_type = "application/x-www-form-urlencoded";
+        let r = slack_post(&app, "/api/slack/command", &form, form_type).await?;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.text(), "", "{text}");
+        answered(&slack_calls, asked, told).await;
+    }
+
     // --- Slack External Options Load (/api/slack/options-load) ---
+    sqlx::query(
+        r#"INSERT INTO "Service" ("_id", "projectId", "name", "slug", "createdAt", "updatedAt", "version")
+           VALUES ($1, $2, 'checkout', $3, NOW(), NOW(), 1)"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(project_a)
+    .bind(format!("service-{project_a}"))
+    .execute(&pool)
+    .await?;
+    // The form they are asked for names its project.
+    let form = json!({ "oneuptime": 1, "value": "", "projectId": project_a }).to_string();
     for (action_id, query, expected_opt) in [
-        ("severity_select", "", "Critical"),
-        ("state_select", "Inv", "Investigating"),
-        ("monitor_select", "Checkout", "Checkout API"),
-        ("policy_select", "Primary", "Primary SRE"),
-        ("team_select", "Core", "Core SRE"),
+        ("affectedResources", "check", "checkout (Service)"),
+        ("another_field", "", r#"{"options":[]}"#),
     ] {
         let payload = json!({
             "type": "block_suggestion",
             "team": { "id": SLACK_TEAM },
             "user": { "id": SLACK_RESPONDER },
+            "view": { "type": "modal", "private_metadata": form },
             "action_id": action_id,
             "value": query
         });
@@ -1380,7 +1457,7 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
             "type": "block_suggestion",
             "team": { "id": SLACK_TEAM },
             "user": { "id": SLACK_STRANGER },
-            "action_id": "severity_select",
+            "action_id": "affectedResources",
             "value": ""
         })),
         "application/x-www-form-urlencoded",
@@ -1389,6 +1466,19 @@ async fn slack_home_commands_options_events_and_actions_end_to_end() -> TestResu
     assert_eq!(r.json()?["options"], json!([]));
 
     Ok(())
+}
+
+/// Waits for an answer: it is sent behind the request that asked for it. `asked` is the method or
+/// the path of the request that carries it.
+async fn answered(calls: &Mutex<Vec<RecordedCall>>, asked: &str, text: &str) {
+    let is_answered = || {
+        let calls = calls.lock();
+        calls.iter().any(|call| {
+            (call.method == asked || call.path == asked) && call.body_text.contains(text)
+        })
+    };
+    until(is_answered).await;
+    assert!(is_answered(), "not answered: {text}");
 }
 
 #[tokio::test]
@@ -1789,6 +1879,7 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
         })).await?.status,
         StatusCode::OK
     );
+    answered(&teams_calls, "POST", "to ask OneUptime AI").await;
     let app_no_ai = make_teams_app(false);
     assert_eq!(
         post_bot(&app_no_ai, json!({
@@ -1799,6 +1890,7 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
         })).await?.status,
         StatusCode::OK
     );
+    answered(&teams_calls, "POST", "does not answer questions in chat").await;
 
     mock_ai.set_pre_check(Some("Daily AI limit reached."));
     assert_eq!(
@@ -1810,6 +1902,7 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
         })).await?.status,
         StatusCode::OK
     );
+    answered(&teams_calls, "POST", "Daily AI limit reached.").await;
 
     mock_ai.set_pre_check(None);
     mock_ai.set_outcome(ChatAiOutcome::Answered(ChatAiAnswer {
@@ -1846,6 +1939,7 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
         .status,
         StatusCode::OK
     );
+    answered(&teams_calls, "PUT", "One alert open").await;
 
     // Channel mention when PUT fails -> falls back to send_activity
     *fail_put_update.lock() = true;
@@ -1874,10 +1968,11 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
         .status,
         StatusCode::OK
     );
+    answered(&teams_calls, "POST", "One alert open").await;
     *fail_put_update.lock() = false;
 
     // Personal DM with Answered, Refused, Failed (captures personalConversationId too!)
-    for (id, outcome) in [
+    for (id, outcome, said) in [
         (
             "dm-msg-1",
             ChatAiOutcome::Answered(ChatAiAnswer {
@@ -1885,12 +1980,18 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
                 citations: vec![],
                 stop_note_in_markdown: None,
             }),
+            "All good.",
         ),
         (
             "dm-msg-2",
             ChatAiOutcome::Refused("AI disabled.".to_owned()),
+            "AI disabled.",
         ),
-        ("dm-msg-3", ChatAiOutcome::Failed),
+        (
+            "dm-msg-3",
+            ChatAiOutcome::Failed,
+            "I ran into a problem answering that question",
+        ),
     ] {
         mock_ai.set_outcome(outcome);
         assert_eq!(
@@ -1903,6 +2004,7 @@ async fn teams_bot_messages_ai_feedback_approvals_and_operator_slack_end_to_end(
             })).await?.status,
             StatusCode::OK
         );
+        answered(&teams_calls, "POST", said).await;
     }
 
     // messageReaction acknowledged
@@ -2471,7 +2573,7 @@ async fn slack_and_teams_clients_and_bot_posts_channels_end_to_end() -> TestResu
     assert_eq!(hist.len(), 1);
     assert_eq!(
         slack
-            .conversations_replies("xoxb-1", "CNEW01", "1700000005.000000", 5)
+            .conversations_replies("xoxb-1", "CNEW01", "1700000005.000000")
             .await?
             .len(),
         1
@@ -2487,7 +2589,7 @@ async fn slack_and_teams_clients_and_bot_posts_channels_end_to_end() -> TestResu
         .views_open("xoxb-1", "trig-1", &json!({ "type": "modal" }))
         .await?;
     slack
-        .views_publish("xoxb-1", "U1", &json!({ "type": "home" }))
+        .views_publish("xoxb-1", "U1", &json!({ "type": "home" }), None)
         .await?;
     slack
         .usergroups_users_update("xoxb-1", "S1", &["U1".to_owned()])
@@ -2511,7 +2613,7 @@ async fn slack_and_teams_clients_and_bot_posts_channels_end_to_end() -> TestResu
         Some("alice".to_owned())
     );
     slack
-        .chat_post_ephemeral("xoxb-1", "CNEW01", "U1", "psst", None)
+        .chat_post_ephemeral("xoxb-1", "CNEW01", "U1", "psst", None, None)
         .await?;
     slack
         .post_response_url(
@@ -3218,6 +3320,16 @@ async fn slack_and_teams_clients_and_bot_posts_channels_end_to_end() -> TestResu
     Ok(())
 }
 
+/// One run of the job that reads the channels for reactions, with time for all of them. How many
+/// notes it saved.
+pub(crate) async fn save_all_notes(sync: &MicrosoftTeamsReactionNotes) -> Result<u64, sqlx::Error> {
+    let mut saved = 0;
+    for channel in sync.watched_channels().await? {
+        saved += sync.save_notes_of(&channel).await;
+    }
+    Ok(saved)
+}
+
 #[tokio::test]
 async fn teams_reaction_notes_and_message_markdown_end_to_end() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
@@ -3408,10 +3520,10 @@ async fn teams_reaction_notes_and_message_markdown_end_to_end() -> TestResult {
 
     // First sync saves 3 notes (private + public on public_inc, downgraded private on private_inc),
     // prompts unconnected user once, and replies to viewer refusal.
-    let saved_1 = sync.sync_all_projects(|| true).await?;
+    let saved_1 = save_all_notes(&sync).await?;
     assert_eq!(saved_1, 3, "expected 3 saved reaction notes");
     // Second sync is fully deduplicated -> 0 new notes.
-    let saved_2 = sync.sync_all_projects(|| true).await?;
+    let saved_2 = save_all_notes(&sync).await?;
     assert_eq!(saved_2, 0);
 
     let replies = bot_replies.lock().clone();

@@ -1,6 +1,14 @@
 use super::*;
-use crate::chat_tries::{self, may_be_taken_later, Tries};
-use ou_runtime::job_places::WaitsOutside;
+use crate::no_answer::not_reached;
+use crate::tries::{Tries, WayOut};
+
+/// The methods of Slack's Web API that would make a second message, or channel, when they are
+/// called twice.
+const MAKES_SOMETHING_NEW: [&str; 3] = [
+    "chat.postMessage",
+    "chat.postEphemeral",
+    "conversations.create",
+];
 
 // ============================================================================
 // 2. Host Pinning: Incoming Webhooks & Upload URLs
@@ -144,9 +152,19 @@ pub struct SlackUploadOutcome {
     pub error: Option<String>,
 }
 
+/// What Slack tells others of one of its members.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlackUserProfile {
+    /// The name others see: the one they chose to be shown, else their full name, else their
+    /// user name.
+    pub display_name: Option<String>,
+    /// Their email address, when the app may read it (`users:read.email`).
+    pub email: Option<String>,
+}
+
 /// Escapes `&`, `<` and `>` as Slack reads them in a message's top-level `text`,
 /// so a name such as `<!channel>` notifies nobody (Node `SlackUtil.escapeSlackText`).
-pub(super) fn escape_slack_text(text: &str) -> String {
+pub(crate) fn escape_slack_text(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -219,7 +237,7 @@ pub struct SlackClient {
     /// How many uploads are remembered; past it the oldest is forgotten
     /// (default 1,000).
     pub max_cached_uploads: usize,
-    /// Maximum retries on HTTP 429 (`Retry-After`), 408/425/5xx, or transient transport errors.
+    /// How many times a request is sent again that Slack could not take ([`WayOut::ChatRequest`]).
     pub retry_max_attempts: usize,
     /// Base delay for exponential backoff when no `Retry-After` header is present.
     pub retry_base_delay: Duration,
@@ -235,6 +253,12 @@ impl Default for SlackClient {
     }
 }
 
+/// Why what Slack answered is not taken for an answer.
+fn unreadable(error: reqwest::Error) -> String {
+    let why = error.without_url();
+    format!("Slack's answer could not be read: {why}.")
+}
+
 impl SlackClient {
     /// Creates a Slack client (pass `enforce_slack_hosts = true` in production).
     pub fn new(api_base_url: impl Into<String>, enforce_slack_hosts: bool) -> Self {
@@ -243,14 +267,15 @@ impl SlackClient {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
+        let tries = WayOut::ChatRequest.tries();
         Self {
             api_base_url: api_base_url.into(),
             enforce_slack_hosts,
             upload_cache_ttl: UPLOAD_CACHE_TTL,
             max_cached_uploads: MAX_CACHED_UPLOADS,
-            retry_max_attempts: chat_tries::RETRIES,
-            retry_base_delay: chat_tries::FIRST_WAIT,
-            retry_max_delay: chat_tries::LONGEST_WAIT,
+            retry_max_attempts: tries.most as usize - 1,
+            retry_base_delay: tries.first_wait,
+            retry_max_delay: tries.longest_wait,
             client,
             upload_cache: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -346,6 +371,27 @@ impl SlackClient {
         file_ids
     }
 
+    /// Gives Slack the images that Markdown `texts` hold, for the blocks of those texts to show: the
+    /// file of each, by its data. One that Slack does not take is its alt text there.
+    pub async fn upload_images_in(
+        &self,
+        auth_token: &str,
+        texts: &[&str],
+    ) -> HashMap<String, String> {
+        let pieces: Vec<ChatMarkdownPiece> = texts
+            .iter()
+            .flat_map(|text| ChatInlineImages::split(text).pieces)
+            .collect();
+        let images: Vec<_> = pieces
+            .iter()
+            .filter_map(|piece| match piece {
+                ChatMarkdownPiece::Image(shown) => Some((&shown.image, shown.alt_text.as_str())),
+                ChatMarkdownPiece::Markdown(_) => None,
+            })
+            .collect();
+        self.upload_inline_images(auth_token, &images).await
+    }
+
     /// Executes the 3-step Slack private upload for one raster image.
     pub async fn upload_single_image(
         &self,
@@ -412,12 +458,13 @@ impl SlackClient {
 
         // Step 2: POST raw bytes to pinned upload_url (no redirects!)
         let upload_res = self
-            .client
-            .post(upload_url)
-            .header(http::header::CONTENT_TYPE, "application/octet-stream")
-            .body(raw_bytes)
-            .send()
-            .outside()
+            .tries(WayOut::ChatRequest)
+            .response(|| {
+                self.client
+                    .post(upload_url)
+                    .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                    .body(raw_bytes.clone())
+            })
             .await;
         match upload_res {
             Ok(r) if r.status().is_success() => {}
@@ -462,19 +509,25 @@ impl SlackClient {
         }
     }
 
-    /// Whether a request Slack could not take is sent again, once it has waited as long as Slack
-    /// asks, else longer each time.
-    async fn waits_for_next_try(
-        &self,
-        attempt: &mut usize,
-        headers: Option<&reqwest::header::HeaderMap>,
-    ) -> bool {
-        let tries = Tries {
-            retries: self.retry_max_attempts,
+    /// When a request that goes out this `way` is sent again.
+    pub(crate) fn tries(&self, way: WayOut) -> Tries {
+        Tries {
+            most: u32::try_from(self.retry_max_attempts)
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
             first_wait: self.retry_base_delay,
             longest_wait: self.retry_max_delay,
-        };
-        tries.waits_for_next(attempt, headers).await
+            ..way.tries()
+        }
+    }
+
+    /// When a call of the Web API's `method` is sent again.
+    fn tries_of(&self, method: &str) -> Tries {
+        self.tries(if MAKES_SOMETHING_NEW.contains(&method) {
+            WayOut::ChatPost
+        } else {
+            WayOut::ChatRequest
+        })
     }
 
     pub(super) async fn post_form_api(
@@ -483,46 +536,25 @@ impl SlackClient {
         auth_token: &str,
         form: &[(&str, String)],
     ) -> Result<Value, String> {
-        let mut attempt = 0usize;
-        loop {
-            let resp = match self
-                .client
-                .post(url)
-                .bearer_auth(auth_token)
-                .form(form)
-                .send()
-                .outside()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if self.waits_for_next_try(&mut attempt, None).await {
-                        continue;
-                    }
-                    return Err(err.to_string());
-                }
-            };
-            let status = resp.status();
-            if !status.is_success() {
-                if may_be_taken_later(status)
-                    && self
-                        .waits_for_next_try(&mut attempt, Some(resp.headers()))
-                        .await
-                {
-                    continue;
-                }
-                return Err(format!("HTTP {}", status.as_u16()));
-            }
-            let body: Value = resp.json().await.map_err(|e| e.to_string())?;
-            if body.get("ok").and_then(Value::as_bool) != Some(true) {
-                return Err(body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown_error")
-                    .to_owned());
-            }
-            return Ok(body);
+        let method = url.rsplit('/').next().unwrap_or_default();
+        let resp = self
+            .tries_of(method)
+            .response(|| self.client.post(url).bearer_auth(auth_token).form(form))
+            .await
+            .map_err(|err| not_reached("Slack", err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
         }
+        let body: Value = resp.json().await.map_err(unreadable)?;
+        if body.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error")
+                .to_owned());
+        }
+        Ok(body)
     }
 
     /// One JSON Web API call: its answer, or its refusal.
@@ -533,58 +565,34 @@ impl SlackClient {
         payload: &Value,
     ) -> Result<Value, SlackError> {
         let url = format!("{}/{}", self.api_base_url.trim_end_matches('/'), method);
-        let mut attempt = 0usize;
-        loop {
-            let resp = match self
-                .client
-                .post(&url)
-                .bearer_auth(auth_token)
-                .json(payload)
-                .send()
-                .outside()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if self.waits_for_next_try(&mut attempt, None).await {
-                        continue;
-                    }
-                    return Err(SlackError::Transport(err.to_string()));
-                }
-            };
-            let status = resp.status();
-            // A non-2xx answer is its HTTP status whatever its body (an HTML page
-            // from a proxy included), as Node reads an `HTTPErrorResponse`.
-            if !status.is_success() {
-                if may_be_taken_later(status)
-                    && self
-                        .waits_for_next_try(&mut attempt, Some(resp.headers()))
-                        .await
-                {
-                    continue;
-                }
-                return Err(SlackError::Api {
-                    code: format!("HTTP {}", status.as_u16()),
-                    message: resp.text().await.unwrap_or_default(),
-                });
-            }
-            let body: Value = resp
-                .json()
-                .await
-                .map_err(|e| SlackError::Transport(e.to_string()))?;
-            if body.get("ok").and_then(Value::as_bool) != Some(true) {
-                let code = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown_error")
-                    .to_owned();
-                return Err(SlackError::Api {
-                    code: code.clone(),
-                    message: code,
-                });
-            }
-            return Ok(body);
+        let resp = self
+            .tries_of(method)
+            .response(|| self.client.post(&url).bearer_auth(auth_token).json(payload))
+            .await
+            .map_err(|err| SlackError::Transport(not_reached("Slack", err)))?;
+        let status = resp.status();
+        // A non-2xx answer is its HTTP status whatever its body (an HTML page
+        // from a proxy included), as Node reads an `HTTPErrorResponse`.
+        if !status.is_success() {
+            return Err(SlackError::Api {
+                code: format!("HTTP {}", status.as_u16()),
+                message: resp.text().await.unwrap_or_default(),
+            });
         }
+        let answer = resp.json().await;
+        let body: Value = answer.map_err(|err| SlackError::Transport(unreadable(err)))?;
+        if body.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown_error")
+                .to_owned();
+            return Err(SlackError::Api {
+                code: code.clone(),
+                message: code,
+            });
+        }
+        Ok(body)
     }
 
     /// Posts a Block Kit message via `chat.postMessage` (link previews off, the
@@ -795,43 +803,21 @@ impl SlackClient {
             Some(b) => json!({ "text": text, "blocks": b }),
             None => json!({ "blocks": incoming_webhook_sections(text) }),
         };
-        let mut attempt = 0usize;
-        loop {
-            let resp = match self
-                .client
-                .post(webhook_url)
-                .json(&payload)
-                .send()
-                .outside()
-                .await
-            {
-                Ok(resp) => resp,
-                Err(err) => {
-                    if self.waits_for_next_try(&mut attempt, None).await {
-                        continue;
-                    }
-                    // Its address is its password.
-                    return Err(SlackError::Transport(err.without_url().to_string()));
-                }
-            };
-            let status = resp.status();
-            if !status.is_success() {
-                if may_be_taken_later(status)
-                    && self
-                        .waits_for_next_try(&mut attempt, Some(resp.headers()))
-                        .await
-                {
-                    continue;
-                }
-                let code = status.as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(SlackError::Api {
-                    code: format!("HTTP {code}"),
-                    message: body,
-                });
-            }
-            return Ok(());
+        let resp = self
+            .tries(WayOut::ChatPost)
+            .response(|| self.client.post(webhook_url).json(&payload))
+            .await
+            .map_err(|err| SlackError::Transport(not_reached("Slack", err)))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SlackError::Api {
+                code: format!("HTTP {code}"),
+                message: body,
+            });
         }
+        Ok(())
     }
 
     /// Creates a Slack channel via `conversations.create`.
@@ -1093,7 +1079,7 @@ impl SlackClient {
             .await?;
         body.get("channel")
             .and_then(read_channel_info)
-            .ok_or_else(|| SlackError::Transport("Slack named no channel".to_owned()))
+            .ok_or_else(|| SlackError::Transport("Slack named no channel.".to_owned()))
     }
 
     /// Who is in a channel, by their Slack ids, via `conversations.members` (single page of
@@ -1231,35 +1217,59 @@ impl SlackClient {
         Ok(messages)
     }
 
-    /// Fetches raw messages in a Slack thread via `conversations.replies` (oldest-first).
+    /// The messages of a thread, the oldest first (`conversations.replies`). Slack gives them in
+    /// that order too, so all pages are read, of a long thread its first thousand messages. The
+    /// rest is not waited for long: Slack gives some apps one page a minute.
     pub async fn conversations_replies(
         &self,
         auth_token: &str,
         channel: &str,
         thread_ts: &str,
-        limit: usize,
     ) -> Result<Vec<Value>, SlackError> {
-        let url = format!(
-            "{}/conversations.replies",
-            self.api_base_url.trim_end_matches('/')
-        );
-        let form = vec![
+        const MOST_PAGES: usize = 5;
+        const WAITED_FOR_THE_REST: Duration = Duration::from_secs(20);
+        let first = self.thread_page(auth_token, channel, thread_ts, None);
+        let (mut messages, mut cursor) = first.await?;
+        let rest = async {
+            for _ in 1..MOST_PAGES {
+                let Some(next) = cursor.take() else {
+                    break;
+                };
+                let page = self.thread_page(auth_token, channel, thread_ts, Some(next));
+                let Ok((page, after)) = page.await else {
+                    break;
+                };
+                // It can start with the first message of the thread again.
+                let page = page.into_iter();
+                messages.extend(page.filter(|message| message["ts"] != thread_ts));
+                cursor = after;
+            }
+        };
+        let read = tokio::time::timeout(WAITED_FOR_THE_REST, rest).await;
+        if read.is_err() {
+            tracing::debug!("Slack gave only the first messages of a thread in time.");
+        }
+        Ok(messages)
+    }
+
+    /// A page of a thread's messages, and where the next one begins.
+    async fn thread_page(
+        &self,
+        auth_token: &str,
+        channel: &str,
+        thread_ts: &str,
+        cursor: Option<String>,
+    ) -> Result<(Vec<Value>, Option<String>), SlackError> {
+        let mut form = vec![
             ("channel", channel.to_owned()),
             ("ts", thread_ts.to_owned()),
-            ("limit", limit.clamp(1, 200).to_string()),
+            ("limit", "200".to_owned()),
         ];
-        let body = self
-            .post_form_api(&url, auth_token, &form)
-            .await
-            .map_err(|code| SlackError::Api {
-                code: code.clone(),
-                message: code,
-            })?;
-        Ok(body
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        form.extend(cursor.map(|cursor| ("cursor", cursor)));
+        let read = self.call_form(auth_token, "conversations.replies", &form);
+        let page = read.await?;
+        let messages = page.get("messages").and_then(Value::as_array).cloned();
+        Ok((messages.unwrap_or_default(), read_next_cursor(&page)))
     }
 
     /// Fetches raw recent messages in a Slack channel or DM via `conversations.history`,
@@ -1310,19 +1320,37 @@ impl SlackClient {
         .await
     }
 
-    /// Publishes a Slack App Home tab via `views.publish`.
+    /// Shows a window that is open with another `view` (`views.update`), as a form in the place
+    /// of a question.
+    pub async fn views_update(
+        &self,
+        auth_token: &str,
+        view_id: &str,
+        view: &Value,
+    ) -> Result<Value, SlackError> {
+        self.post_json_api(
+            "views.update",
+            auth_token,
+            &json!({ "view_id": view_id, "view": view }),
+        )
+        .await
+    }
+
+    /// Publishes a Slack App Home tab via `views.publish`. With the `hash` of the view it takes
+    /// the place of, Slack refuses it (`hash_conflict`) once another was published since.
     pub async fn views_publish(
         &self,
         auth_token: &str,
         user_id: &str,
         view: &Value,
+        hash: Option<&str>,
     ) -> Result<Value, SlackError> {
-        self.post_json_api(
-            "views.publish",
-            auth_token,
-            &json!({ "user_id": user_id, "view": view }),
-        )
-        .await
+        let mut request = json!({ "user_id": user_id, "view": view });
+        if let Some(hash) = hash {
+            request["hash"] = json!(hash);
+        }
+        self.post_json_api("views.publish", auth_token, &request)
+            .await
     }
 
     /// Updates the membership of a Slack user group via `usergroups.users.update`.
@@ -1400,15 +1428,35 @@ impl SlackClient {
         auth_token: &str,
         user_id: &str,
     ) -> Result<Option<String>, SlackError> {
+        let user = self.user_of(auth_token, user_id).await?;
+        Ok(first_text(&user, &["/name"]))
+    }
+
+    /// What Slack tells others of member `user_id`, via `users.info`
+    /// (`SlackUtil.getUserProfile`).
+    pub async fn users_info(
+        &self,
+        auth_token: &str,
+        user_id: &str,
+    ) -> Result<SlackUserProfile, SlackError> {
+        let user = self.user_of(auth_token, user_id).await?;
+        let names = [
+            "/profile/display_name",
+            "/profile/real_name",
+            "/real_name",
+            "/name",
+        ];
+        Ok(SlackUserProfile {
+            display_name: first_text(&user, &names),
+            email: first_text(&user, &["/profile/email"]),
+        })
+    }
+
+    async fn user_of(&self, auth_token: &str, user_id: &str) -> Result<Value, SlackError> {
         let url = format!("{}/users.info", self.api_base_url.trim_end_matches('/'));
         let form = vec![("user", user_id.trim().to_owned())];
         match self.post_form_api(&url, auth_token, &form).await {
-            Ok(body) => Ok(body
-                .pointer("/user/name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)),
+            Ok(mut body) => Ok(body["user"].take()),
             Err(code) => Err(SlackError::Api {
                 code: code.clone(),
                 message: code,
@@ -1416,7 +1464,8 @@ impl SlackClient {
         }
     }
 
-    /// Posts an ephemeral message visible only to `user` in `channel`.
+    /// Posts an ephemeral message visible only to `user` in `channel`, in the thread `thread_ts`
+    /// when there is one.
     pub async fn chat_post_ephemeral(
         &self,
         auth_token: &str,
@@ -1424,6 +1473,7 @@ impl SlackClient {
         user: &str,
         text: &str,
         blocks: Option<&[Value]>,
+        thread_ts: Option<&str>,
     ) -> Result<Value, SlackError> {
         let mut payload = Map::new();
         payload.insert("channel".to_owned(), json!(channel));
@@ -1431,6 +1481,9 @@ impl SlackClient {
         payload.insert("text".to_owned(), json!(escape_slack_text(text)));
         if let Some(b) = blocks {
             payload.insert("blocks".to_owned(), json!(b));
+        }
+        if let Some(ts) = thread_ts {
+            payload.insert("thread_ts".to_owned(), json!(ts));
         }
         self.post_json_api("chat.postEphemeral", auth_token, &Value::Object(payload))
             .await
@@ -1458,21 +1511,37 @@ impl SlackClient {
             }
         }
         let resp = self
-            .client
-            .post(response_url)
-            .json(payload)
-            .send()
-            .outside()
+            .tries(WayOut::ChatPost)
+            .response(|| self.client.post(response_url).json(payload))
             .await
-            .map_err(|e| SlackError::Transport(e.to_string()))?;
+            .map_err(|e| SlackError::Transport(not_reached("Slack", e)))?;
         if !resp.status().is_success() {
             return Err(SlackError::Api {
                 code: format!("HTTP {}", resp.status().as_u16()),
                 message: resp.text().await.unwrap_or_default(),
             });
         }
+        // An address Slack takes no longer is told in the body of a 200.
+        let body: Value = resp.json().await.unwrap_or_default();
+        if body.get("ok") == Some(&Value::Bool(false)) {
+            let code = first_text(&body, &["/error"]).unwrap_or_default();
+            return Err(SlackError::Api {
+                message: code.clone(),
+                code,
+            });
+        }
         Ok(())
     }
+}
+
+/// The first of `pointers` that is a text and not blank, trimmed.
+fn first_text(json: &Value, pointers: &[&str]) -> Option<String> {
+    pointers
+        .iter()
+        .filter_map(|pointer| json.pointer(pointer)?.as_str())
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -1555,7 +1624,8 @@ mod slack_client_unit_tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = SlackClient::new(format!("{base}/api"), false);
+        let mut client = SlackClient::new(format!("{base}/api"), false);
+        client.retry_base_delay = Duration::ZERO;
         assert_eq!(client.auth_test("xoxb").await?["team_id"], "T1");
 
         // chat_post with is_broadcast: true and thread_not_found retry via chat_post_thread_text
@@ -1603,7 +1673,7 @@ mod slack_client_unit_tests {
             .await
             .is_err());
         assert!(client
-            .conversations_replies("xoxb", "C1", "1700.0", 5)
+            .conversations_replies("xoxb", "C1", "1700.0")
             .await
             .is_err());
         assert!(client

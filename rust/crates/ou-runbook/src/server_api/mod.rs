@@ -33,12 +33,13 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ou_base_api::AuthResolver;
-use ou_cache::CacheBackend;
+use ou_cache::{keep_sent_lines, CacheBackend, ValkeyCacheBackend};
 use ou_crypto::timing_safe_equal;
 use ou_db_pg::server_products::{ProductKey, ServerProducts};
 use ou_db_pg::AuditEmitter;
+use ou_runtime::fleet_logs::{read_sent_lines, CHECK_IN_LINES_FIELD};
 use ou_runtime::log_level::{RaisedLogLevel, RAISED_LOG_LEVEL_KEY_PREFIX};
-use ou_runtime::requests::end_with_client;
+use ou_runtime::requests::{end_with_client, spawn};
 use ou_security::{
     count_rate_limit_refusal, count_rate_limit_unavailable, seconds_until_window_end,
     window_index_for, RateLimitStore, WrongComponentKeyLimit, RATE_LIMIT_TTL_MULTIPLIER,
@@ -61,14 +62,11 @@ pub const RUNBOOK_WEBHOOK_CALLS_PER_ADDRESS_PER_MINUTE: usize = 120;
 pub const RUNBOOK_WEBHOOK_RUNS_PER_MINUTE: usize = 30;
 /// Default concurrent active webhook-started executions per runbook.
 pub const RUNBOOK_WEBHOOK_MAX_ACTIVE_RUNS: usize = 10;
-/// Maximum bounded diagnostic log lines uploaded by a global Runner heartbeat.
-pub const MAX_GLOBAL_RUNNER_LOG_LINES: usize = 500;
 /// Maximum decompressed JSON body size accepted on Runner and AI agent ingest routes (50 MiB,
 /// matching Node's `RequestBodyLimit.ts` and `GzipRequestBodyMiddleware`).
 pub const MAX_INGEST_DECOMPRESSED_BODY_BYTES: usize = 50 * 1024 * 1024;
-/// How long an online AI agent may send nothing before another registration
-/// takes its place, as a refused registration tells it (Node's
-/// `KUBERNETES_AI_AGENT_TAKEOVER_AFTER_SILENT_SECONDS` and
+/// How long an online AI agent may send nothing, once another one was refused its place, before
+/// that one takes it (Node's `KUBERNETES_AI_AGENT_TAKEOVER_AFTER_SILENT_SECONDS` and
 /// `RESOURCE_AI_AGENT_TAKEOVER_AFTER_SILENT_SECONDS`).
 pub(super) const AI_AGENT_TAKEOVER_AFTER_SILENT_SECONDS: u64 = 40;
 /// Longest a `claim-next-job` long-poll may wait for a pending job (`AgentClaimLongPoll.ts`).
@@ -79,8 +77,6 @@ pub(super) const CLAIM_LONG_POLL_SLICE: Duration = Duration::from_millis(100);
 pub const DEFAULT_TRUSTED_PROXY_HOPS: usize = 1;
 /// Longest text read as an address (Node's `MAX_IP_CANDIDATE_LENGTH`, ClientIp.ts).
 pub(super) const MAX_IP_CANDIDATE_LENGTH: usize = 64;
-/// Default `Retry-After` seconds when registration is refused due to live previous instance or AI agent.
-pub const REGISTRATION_REFUSAL_RETRY_AFTER_SECS: u64 = 30;
 /// When a Kubernetes AI agent refused because its cluster's previous in-cluster Runner is online
 /// tries again (`KUBERNETES_AI_AGENT_REGISTRATION_RETRY_AFTER_SECONDS`): it clears within seconds
 /// on a helm upgrade.
@@ -92,6 +88,8 @@ pub(crate) const RUNNER_ALIVE_WINDOW_SECONDS: i64 = 5 * 60;
 /// (`DEFAULT_IDENTITY_REGISTRATION_REQUESTS_PER_MINUTE`): a registration is a handful of calls in
 /// an agent's life, so a key hammering it is abuse, not traffic. A limit set on the key wins.
 pub const DEFAULT_REGISTRATION_REQUESTS_PER_MINUTE: u64 = 30;
+/// What an agent is told whose account's own key is wrong, or works no longer.
+pub(super) const CLOUD_AI_AGENT_KEY_REFUSED_MESSAGE: &str = "This Cloud AI agent key is not the cloud account's: it was replaced by a newer one, revoked by Reset agent, never connected within a day of being made, or its account was removed. Run the agent's setup command again: Change on the account's AI agent page in OneUptime shows it.";
 /// What a key past its requests a minute is told (`TelemetryIngest`'s `TooManyRequestsException`).
 pub(super) const INGESTION_KEY_LIMIT_MESSAGE: &str =
     "Too many telemetry requests for this ingestion key. Please retry later.";
@@ -449,6 +447,33 @@ impl RegistrationSurface {
     }
 }
 
+/// What an agent registers with.
+pub(super) struct RegistrationAuth {
+    pub(super) project_id: Uuid,
+    /// The key of a cloud account's agent, when it came with one.
+    pub(super) own_key: Option<CloudAiAgentAuthResult>,
+    /// Else the project's ingestion key; none for one that only this server's memory knows.
+    pub(super) ingestion_key_id: Option<Uuid>,
+}
+
+impl RegistrationAuth {
+    fn with_own_key(key: CloudAiAgentAuthResult) -> Self {
+        Self {
+            project_id: key.project_id,
+            own_key: Some(key),
+            ingestion_key_id: None,
+        }
+    }
+
+    fn with_ingestion_key(project_id: Uuid, ingestion_key_id: Option<Uuid>) -> Self {
+        Self {
+            project_id,
+            own_key: None,
+            ingestion_key_id,
+        }
+    }
+}
+
 /// Telemetry ingestion key mapping to a project for k8s/resource agent registration.
 #[derive(Clone)]
 pub struct TelemetryIngestKeyRecord {
@@ -547,10 +572,10 @@ pub struct RunbookServerState {
     pub(super) telemetry_ingest_keys: RwLock<Vec<TelemetryIngestKeyRecord>>,
     /// In-memory Cloud AI Agent (`ouca_`) keys for unit tests without PostgreSQL.
     pub(super) cloud_ai_agent_keys: RwLock<Vec<(String, CloudAiAgentAuthResult)>>,
-    /// Where the log level a master admin raised for the global Runner is
-    /// kept (`log-level-runner`, Node's `RaisedLogLevelStore`): the cache
-    /// every replica shares. `None` answers no raise.
-    pub(super) raised_log_levels: Option<Arc<dyn CacheBackend>>,
+    /// The cache every replica shares. The log level a master admin raised for the global Runner
+    /// is read there (`log-level-runner`, Node's `RaisedLogLevelStore`), and what global Runners
+    /// logged is kept there. `None` answers no raise.
+    pub(super) shared_cache: Option<Arc<dyn CacheBackend>>,
     /// Legacy `/runbook-agent-ingest` agents observed (bounded to 1000).
     pub(super) legacy_agents_seen: RwLock<HashSet<String>>,
     /// Webhook IP & per-runbook rate limiter.
@@ -607,7 +632,7 @@ impl std::fmt::Debug for RunbookServerState {
             .field("has_auth_resolver", &self.auth_resolver.is_some())
             .field("has_rate_limit_store", &self.rate_limit_store.is_some())
             .field("rate_limit_prefix", &self.rate_limit_prefix)
-            .field("has_raised_log_levels", &self.raised_log_levels.is_some())
+            .field("has_shared_cache", &self.shared_cache.is_some())
             .field("has_audit_emitter", &self.has_audit_emitter())
             .field("has_server_products", &self.has_server_products())
             .finish_non_exhaustive()
@@ -634,7 +659,7 @@ impl RunbookServerState {
             external_mcp_servers: RwLock::new(HashMap::new()),
             telemetry_ingest_keys: RwLock::new(Vec::new()),
             cloud_ai_agent_keys: RwLock::new(Vec::new()),
-            raised_log_levels: None,
+            shared_cache: None,
             legacy_agents_seen: RwLock::new(HashSet::new()),
             webhook_limiter: SlidingMinuteLimiter::default(),
             wrong_keys: RwLock::new(Arc::new(WrongComponentKeyLimit::in_memory())),
@@ -901,20 +926,35 @@ impl RunbookServerState {
                 cloud_account_id,
                 provider: "AWS".to_string(),
                 account_id: cloud_account_id.to_string(),
+                key_hash: None,
             },
         ));
     }
 
-    /// Answers global Runners' heartbeats with the log level a master admin
-    /// raised for them, kept in `cache` (`log-level-runner`) while it holds.
+    /// Answers global Runners' heartbeats with the log level a master admin raised for them, kept
+    /// in `cache` (`log-level-runner`) while it holds, and keeps there what they logged.
     pub fn with_raised_log_levels(mut self, cache: Arc<dyn CacheBackend>) -> Self {
-        self.raised_log_levels = Some(cache);
+        self.shared_cache = Some(cache);
         self
     }
 
     /// Whether global Runners' heartbeats are answered with the raised log level.
     pub fn has_raised_log_levels(&self) -> bool {
-        self.raised_log_levels.is_some()
+        self.shared_cache.is_some()
+    }
+
+    /// Keeps the warnings and errors a global Runner sent with its `heartbeat`, where OneUptime
+    /// Health's Diagnostic Logs and the support bundle show them. The heartbeat does not wait.
+    pub(super) fn keep_lines_of_global_runner(&self, heartbeat: &Value, now: DateTime<Utc>) {
+        let lines = read_sent_lines("runner", &heartbeat[CHECK_IN_LINES_FIELD], now);
+        if lines.is_empty() {
+            return;
+        }
+        let cache = self.shared_cache.clone();
+        spawn(async move {
+            let valkey = cache.as_ref().and_then(|cache| cache.as_valkey());
+            keep_sent_lines(valkey.map(ValkeyCacheBackend::client), lines).await;
+        });
     }
 
     /// The log level a master admin raised for the global Runner, while it
@@ -925,7 +965,7 @@ impl RunbookServerState {
         &self,
         now: DateTime<Utc>,
     ) -> Option<RaisedLogLevel> {
-        let cache = self.raised_log_levels.as_ref()?;
+        let cache = self.shared_cache.as_ref()?;
         let key = format!("{RAISED_LOG_LEVEL_KEY_PREFIX}runner");
         let stored = tokio::time::timeout(Duration::from_millis(250), cache.get(&key))
             .await
@@ -970,7 +1010,7 @@ impl RunbookServerState {
         &self,
         headers: &HeaderMap,
         surface: RegistrationSurface,
-    ) -> Result<(Uuid, Option<CloudAiAgentAuthResult>), Response> {
+    ) -> Result<RegistrationAuth, Response> {
         let presented = [
             "x-oneuptime-token",
             "x-oneuptime-service-token",
@@ -1008,20 +1048,32 @@ impl RunbookServerState {
                 .find(|(k, _)| timing_safe_equal(presented.trim(), k.trim()))
                 .map(|(_, auth)| auth.clone())
             {
-                return Ok((found.project_id, Some(found)));
+                return Ok(RegistrationAuth::with_own_key(found));
             }
             if let Some(ref store) = self.pg_store {
+                let now = Utc::now();
                 let found = store
-                    .resolve_cloud_ai_agent_key(&presented, Utc::now())
+                    .resolve_cloud_ai_agent_key(&presented, now)
                     .await
                     .map_err(unread)?;
                 if let Some(found) = found {
-                    return Ok((found.project_id, Some(found)));
+                    let limit = DEFAULT_REGISTRATION_REQUESTS_PER_MINUTE;
+                    return match self
+                        .consume_registration_budget(found.cloud_account_id, limit, now)
+                        .await
+                    {
+                        Ok(()) => Ok(RegistrationAuth::with_own_key(found)),
+                        Err(retry_after) => Err(json_error_with_retry_after(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            json!({ "message": format!("This Cloud AI agent registered more than {limit} times in the last minute, so OneUptime refuses it for now. Wait for the time in the Retry-After header; if it lasts, check that only one agent runs for the account.") }),
+                            retry_after,
+                        )),
+                    };
                 }
             }
             return Err(json_error(
                 StatusCode::UNAUTHORIZED,
-                "Invalid ingestion token. Send a valid OneUptime telemetry ingestion key in the x-oneuptime-token header.",
+                CLOUD_AI_AGENT_KEY_REFUSED_MESSAGE,
             ));
         }
 
@@ -1032,7 +1084,7 @@ impl RunbookServerState {
             .find(|rec| timing_safe_equal(&presented, &rec.key))
             .map(|rec| rec.project_id)
         {
-            return Ok((project_id, None));
+            return Ok(RegistrationAuth::with_ingestion_key(project_id, None));
         }
         if let Some(ref store) = self.pg_store {
             let key = store
@@ -1059,12 +1111,12 @@ impl RunbookServerState {
                     {
                         return Err(json_error_with_retry_after(
                             StatusCode::TOO_MANY_REQUESTS,
-                            json!({ "message": INGESTION_KEY_LIMIT_MESSAGE }),
+                            error_body(INGESTION_KEY_LIMIT_MESSAGE),
                             retry_after,
                         ));
                     }
                 }
-                return Ok((key.project_id, None));
+                return Ok(RegistrationAuth::with_ingestion_key(key.project_id, key.id));
             }
         }
         Err(json_error(
@@ -1083,7 +1135,7 @@ impl RunbookServerState {
     ) -> Result<Uuid, Response> {
         self.resolve_registration_auth(headers, RegistrationSurface::KubernetesAgentRunner)
             .await
-            .map(|(project_id, _)| project_id)
+            .map(|auth| auth.project_id)
     }
 
     /// Reads a runbook from PostgreSQL (if configured) and hydrates the engine, falling back to

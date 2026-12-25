@@ -43,6 +43,12 @@ impl ProbeDaemon {
         for warning in &self.config.packet_capture.warnings {
             tracing::warn!("{warning}");
         }
+        // What to send with a report, as the docs ask (Custom Probes, Diagnosing a Disconnected
+        // Probe).
+        tracing::info!(
+            "Settings of this probe: {}",
+            self.config.startup_settings_json()
+        );
 
         // `/status/ready` says the probe is not ready until it is registered, nor while its
         // last three heartbeats failed (`ProbeReadiness`).
@@ -196,7 +202,7 @@ impl ProbeDaemon {
             runtime_state.clone(),
             ProbeControlState {
                 client: self.client.clone(),
-                network_device_poll: self.network_device_poll.clone(),
+                device_poll_places: Arc::clone(&self.device_poll_places),
             },
         );
         let control_addr = format!("{}:{}", self.config.bind_host, self.config.port);
@@ -521,36 +527,22 @@ impl ProbeDaemon {
             );
         }
 
-        // 3. Dedicated interactive monitor-test polling task.
-        {
-            let daemon = self.clone();
-            let wake = Arc::clone(&wakeups.monitor_tests);
-            let stop_sig = shutdown.clone();
-            bg_tasks.spawn(
-                async move {
-                    let mut test_tick = tokio::time::interval(daemon.poll_interval);
-                    test_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                    let mut stop = Box::pin(stop_sig.wait());
-                    loop {
-                        tokio::select! {
-                            () = &mut stop => break,
-                            _ = test_tick.tick() => {}
-                            () = wake.notified() => {}
-                        }
-                        if let Err(err) = cron_runs::counted_carrying_on(
-                            true,
-                            cron_runs::MONITOR_TEST,
-                            Box::pin(daemon.poll_and_execute_monitor_tests_once()),
-                        )
-                        .await
-                        {
-                            tracing::debug!(error = %err, "monitor test poll failed");
-                        }
-                    }
-                }
+        // 3. What somebody waits for at a page: the tests of monitors, and the diagnostics of
+        // network devices.
+        let daemon = self.clone();
+        let wake = Arc::clone(&wakeups.monitor_tests);
+        let stop_sig = shutdown.clone();
+        bg_tasks.spawn(
+            async move { daemon.keep_monitor_tests_running(&wake, &stop_sig).await }
                 .with_current_subscriber(),
-            );
-        }
+        );
+        let daemon = self.clone();
+        let wake = Arc::clone(&wakeups.diagnostics);
+        let stop_sig = shutdown.clone();
+        bg_tasks.spawn(
+            async move { daemon.keep_diagnostics_running(&wake, &stop_sig).await }
+                .with_current_subscriber(),
+        );
     }
 
     fn spawn_auxiliary_and_capture_loops(
@@ -559,7 +551,7 @@ impl ProbeDaemon {
         bg_tasks: &mut JoinSet<()>,
         shutdown: &ShutdownSignal,
     ) {
-        // 4. Dedicated fast auxiliary task (pending work, diagnostics, packet captures, agentless).
+        // 4. Dedicated fast auxiliary task (pending work, agentless).
         {
             let daemon = self.clone();
             let wakeups = wakeups.clone();
@@ -584,29 +576,21 @@ impl ProbeDaemon {
             );
         }
 
-        // 5. Dedicated minute auxiliary task (network devices & discovery scans).
-        {
-            let daemon = self.clone();
-            let wake = Arc::clone(&wakeups.network_devices);
-            let stop_sig = shutdown.clone();
-            bg_tasks.spawn(
-                async move {
-                    let mut tick = tokio::time::interval(daemon.auxiliary_minute_interval);
-                    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                    tick.tick().await;
-                    let mut stop = Box::pin(stop_sig.clone().wait());
-                    loop {
-                        tokio::select! {
-                            () = &mut stop => break,
-                            _ = tick.tick() => {}
-                            () = wake.notified() => {}
-                        }
-                        daemon.run_minute_auxiliary_tick(&stop_sig).await;
-                    }
-                }
+        // 5. The polls of network devices, and the look for discovery scans.
+        let daemon = self.clone();
+        let wake = Arc::clone(&wakeups.network_devices);
+        let stop_sig = shutdown.clone();
+        bg_tasks.spawn(
+            async move { daemon.keep_network_devices_polled(&wake, &stop_sig).await }
                 .with_current_subscriber(),
-            );
-        }
+        );
+        let daemon = self.clone();
+        let wake = Arc::clone(&wakeups.discovery_scans);
+        let stop_sig = shutdown.clone();
+        bg_tasks.spawn(
+            async move { daemon.keep_discovery_scans_running(&wake, &stop_sig).await }
+                .with_current_subscriber(),
+        );
 
         // 6. Dedicated slow auxiliary task (SNMP trap sync, capability reports, data monitors).
         {

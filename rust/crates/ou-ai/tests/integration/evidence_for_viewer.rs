@@ -25,6 +25,8 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+use crate::shared_reads::{fields, store_log_line, WithStore};
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -106,7 +108,7 @@ impl IncidentsToolReader for Incidents {
     }
 }
 
-/// Whose telemetry each person may read: `limited` the logs of `service` alone.
+/// Whose telemetry each person may read: `limited` the security events of `service` alone.
 struct Scopes {
     limited: Uuid,
     service: Uuid,
@@ -120,7 +122,7 @@ impl TelemetryReadScopes for Scopes {
         table: &str,
     ) -> Result<TelemetryScope, String> {
         if props.user_id.as_deref() == Some(self.limited.to_string().as_str())
-            && table == "LogItemV3"
+            && table == "SecurityEventItemV1"
         {
             return Ok(TelemetryScope {
                 readable_ids: Some(vec![self.service.to_string()]),
@@ -269,6 +271,9 @@ fn monitor_names(answer: &Value) -> Vec<String> {
 #[tokio::test]
 async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (_ch, store) =
+        ou_testkit::or_skip!(ou_db_ch::testing::fresh_clickhouse_tables(&["LogItemV3"]).await?);
+    crate::shared_reads::install();
     let project: Uuid = sqlx::query_scalar(
         r#"INSERT INTO "Project" (version, name, slug, "enableAi") VALUES (1, 'Evidence', $1, TRUE) RETURNING "_id""#,
     )
@@ -326,6 +331,26 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
     install_incidents_tool_reader(Arc::new(Incidents {
         monitors: vec![("Checkout API", monitors[0]), ("Billing API", monitors[1])],
     }));
+    // And two workflows, one of them labelled "checkout" too.
+    let mut workflows = Vec::new();
+    for name in ["Tell checkout", "Tell billing"] {
+        let workflow = one(
+            &pool,
+            &format!(
+                r#"INSERT INTO "Workflow" (version, "projectId", name, slug)
+                   VALUES (1, $1, '{name}', $2) RETURNING "_id""#
+            ),
+            project,
+            &format!("workflow-{}", Uuid::new_v4().simple()),
+        )
+        .await?;
+        workflows.push(workflow);
+    }
+    sqlx::query(r#"INSERT INTO "WorkflowLabel" ("workflowId", "labelId") VALUES ($1, $2)"#)
+        .bind(workflows[0])
+        .bind(checkout)
+        .execute(&pool)
+        .await?;
 
     // The incident investigated, and a private one only its owners and the admins read.
     let incident = seed_incident(&pool, project, "Checkout API 503 spike", false).await?;
@@ -341,7 +366,7 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         vec![UserPermission::allow("ProjectOwner")],
     )
     .await?;
-    // Reads every incident, and the monitors labelled "checkout".
+    // Reads every incident, and the monitors and workflows labelled "checkout".
     let pat = caller(
         &pool,
         &resolver,
@@ -349,6 +374,7 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         vec![
             UserPermission::allow("ReadProjectIncident"),
             labelled("ReadProjectMonitor"),
+            labelled("ReadWorkflow"),
         ],
     )
     .await?;
@@ -374,7 +400,7 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         ],
     )
     .await?;
-    // Reads every incident, and the logs of one service alone.
+    // Reads every incident, and the logs and security events of one service alone.
     let lou = caller(
         &pool,
         &resolver,
@@ -382,10 +408,31 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         vec![
             UserPermission::allow("ReadProjectIncident"),
             labelled("ReadTelemetryServiceLog"),
+            labelled("ReadSecurityEvent"),
         ],
     )
     .await?;
-    let service_of_lou = Uuid::new_v4();
+    let mut services = Vec::new();
+    for (name, body) in [("checkout", "pool exhausted"), ("billing", "pool drained")] {
+        let writer = one(
+            &pool,
+            &format!(
+                r#"INSERT INTO "Service" (version, "projectId", name, slug)
+                   VALUES (1, $1, '{name}', $2) RETURNING "_id""#
+            ),
+            project,
+            &format!("service-{}", Uuid::new_v4().simple()),
+        )
+        .await?;
+        store_log_line(&store, project, writer, "Error", body).await?;
+        services.push(writer);
+    }
+    let service_of_lou = services[0];
+    sqlx::query(r#"INSERT INTO "ServiceLabel" ("serviceId", "labelId") VALUES ($1, $2)"#)
+        .bind(service_of_lou)
+        .bind(checkout)
+        .execute(&pool)
+        .await?;
 
     // The run, with the tool calls its report cites, as the runner writes them.
     let run: Uuid = sqlx::query_scalar(
@@ -407,6 +454,12 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         ),
         ("C5", "who_is_told", json!({ "monitor": "Checkout API" })),
         ("C6", "who_is_told", json!({ "monitor": "Billing API" })),
+        ("C7", "query_workflows", json!({})),
+        (
+            "C8",
+            "security_entity_activity",
+            json!({ "values": ["alice"] }),
+        ),
     ];
     for (sequence, (citation, tool, arguments)) in (1_i32..).zip(calls) {
         sqlx::query(
@@ -424,7 +477,7 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         .await?;
     }
 
-    let telemetry = Arc::new(Telemetry::default());
+    let telemetry = Arc::new(WithStore(Telemetry::default(), store));
     let cache = Arc::new(ou_cache::LocalCacheBackend::new(100));
     let billing = Arc::new(AIBillingService::new(cache, Arc::new(AlwaysSucceedCharger)));
     let store: Arc<dyn AiPipelineStore> = Arc::new(PgAiPipelinesStore::with_service(
@@ -466,12 +519,23 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
     assert_eq!(rows["toolName"], json!("query_monitors"));
     assert_eq!(rows["isTruncated"], json!(false));
 
+    // The workflows, which are told in words, are read as the viewer too.
+    for (viewer, count, reads_billing) in [(&owner, 2, true), (&pat, 1, false)] {
+        let (status, rows) = post(&app, viewer, evidence("C7")).await?;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        let text = rows["text"].as_str().ok_or("the evidence has no text")?;
+        assert!(text.contains("name=Tell checkout"), "{text}");
+        assert_eq!(text.contains("Tell billing"), reads_billing, "{text}");
+        assert_eq!(rows["rowCount"], json!(count));
+    }
+
     // Who may not read monitors, or is blocked from some, is refused the tool in Node's words.
     for (viewer, citation, tool) in [
         (&ines, "C1", "query_monitors"),
         (&bea, "C1", "query_monitors"),
         (&ines, "C3", "search_logs"),
         (&ines, "C2", "get_setup_health"),
+        (&ines, "C7", "query_workflows"),
     ] {
         let (status, answer) = post(&app, viewer, evidence(citation)).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
@@ -519,15 +583,30 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
 
     // The logs are read from the resources the viewer may read, and from every one for the
     // owner.
-    let sent = |telemetry: &Telemetry| -> AnyResult<Vec<String>> {
+    for (viewer, wanted) in [
+        (&lou, vec!["pool exhausted"]),
+        (&owner, vec!["pool drained", "pool exhausted"]),
+    ] {
+        let (status, rows) = post(&app, viewer, evidence("C3")).await?;
+        assert_eq!(status, StatusCode::OK, "{rows}");
+        let text = rows["text"].as_str().ok_or("the evidence has no text")?;
+        let mut told = fields(text, "body");
+        told.sort_unstable();
+        assert_eq!(told, wanted, "{text}");
+        assert_eq!(rows["rowCount"], json!(wanted.len()));
+    }
+
+    // So are the security events, which the store is asked for.
+    let sent = |telemetry: &WithStore<Telemetry>| -> AnyResult<Vec<String>> {
         Ok(telemetry
+            .0
             .sent
             .lock()
             .map_err(|_| "poisoned")?
             .drain(..)
             .collect())
     };
-    let (status, rows) = post(&app, &lou, evidence("C3")).await?;
+    let (status, rows) = post(&app, &lou, evidence("C8")).await?;
     assert_eq!(status, StatusCode::OK, "{rows}");
     let queries = sent(&telemetry)?;
     assert_eq!(queries.len(), 1, "{queries:?}");
@@ -538,9 +617,13 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
         "{}",
         queries[0]
     );
-    assert!(queries[0].contains("FROM LogItemV3"), "{}", queries[0]);
+    assert!(
+        queries[0].contains("FROM SecurityEventItemV1"),
+        "{}",
+        queries[0]
+    );
     assert_eq!(rows["rowCount"], json!(1));
-    let (status, rows) = post(&app, &owner, evidence("C3")).await?;
+    let (status, rows) = post(&app, &owner, evidence("C8")).await?;
     assert_eq!(status, StatusCode::OK, "{rows}");
     let queries = sent(&telemetry)?;
     assert_eq!(queries.len(), 1, "{queries:?}");
@@ -562,26 +645,27 @@ async fn evidence_is_loaded_again_with_what_its_viewer_may_read() -> TestResult 
     assert_eq!(rows["rowCount"], json!(0));
     let (status, rows) = post(&app, &owner, evidence("C4")).await?;
     assert_eq!(status, StatusCode::OK, "{rows}");
-    assert_eq!(answer_of(&rows)?["incidentId"], json!(private.to_string()));
+    assert_eq!(
+        rows["text"],
+        json!(format!(
+            "Incident {private} timeline (0 entries)\n(no rows found)"
+        ))
+    );
     Ok(())
 }
 
-/// Live PostgreSQL regression test for `#16360` (`R2-T5-03`):
-/// - `draft_data_security_rule` must enforce viewer label/resource RBAC over `DataStore`, `Label`,
-///   `Team`, and `TeamMember`/`User` instead of running unscoped raw SQL.
-/// - `get_data_table_lineage` and `get_data_table_freshness` must filter hydrated upstream and
-///   downstream `DataAsset` rows through viewer RBAC and post-filter `"tables"` / `"lineages"`
-///   by `"dataAssetId"` in `evidence_for_viewer`.
+/// Live PostgreSQL regression test for `#16360` (`R2-T5-03`): `get_data_table_lineage` and
+/// `get_data_table_freshness` must filter hydrated upstream and downstream `DataAsset` rows
+/// through viewer RBAC and post-filter `"tables"` / `"lineages"` by `"dataAssetId"` in
+/// `evidence_for_viewer`.
 #[tokio::test]
-async fn draft_data_security_rule_and_data_table_lineage_enforce_viewer_rbac() -> TestResult {
+async fn data_table_lineage_enforces_viewer_rbac() -> TestResult {
     let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
     let project = Uuid::new_v4();
     let label_allowed = Uuid::new_v4();
     let label_forbidden = Uuid::new_v4();
     let store_allowed = Uuid::new_v4();
     let store_forbidden = Uuid::new_v4();
-    let team_secret = Uuid::new_v4();
-    let alice = Uuid::new_v4();
     let viewer_user = Uuid::new_v4();
     let owner_user = Uuid::new_v4();
 
@@ -593,7 +677,6 @@ async fn draft_data_security_rule_and_data_table_lineage_enforce_viewer_rbac() -
     .execute(&pool)
     .await?;
     for (uid, name, email) in [
-        (alice, "Alice Secret", "alice@secret.test"),
         (viewer_user, "Scoped Viewer", "viewer@secret.test"),
         (owner_user, "Project Owner", "owner@secret.test"),
     ] {
@@ -621,26 +704,6 @@ async fn draft_data_security_rule_and_data_table_lineage_enforce_viewer_rbac() -
         .execute(&pool)
         .await?;
     }
-    sqlx::query(
-        r#"INSERT INTO "Team" ("_id", version, "projectId", name, slug)
-           VALUES ($1, 1, $2, 'SecretTeam', $3)"#,
-    )
-    .bind(team_secret)
-    .bind(project)
-    .bind(format!("secret-team-{}", team_secret.simple()))
-    .execute(&pool)
-    .await?;
-    sqlx::query(
-        r#"INSERT INTO "TeamMember" ("_id", version, "projectId", "teamId", "userId", "hasAcceptedInvitation")
-           VALUES ($1, 1, $2, $3, $4, TRUE)"#,
-    )
-    .bind(Uuid::new_v4())
-    .bind(project)
-    .bind(team_secret)
-    .bind(alice)
-    .execute(&pool)
-    .await?;
-
     sqlx::query(
         r#"INSERT INTO "DataStore" ("_id", version, "projectId", name, "storeKey", kind, environment, sensitivity, exposure, region, "dataCategories", "isArchived")
            VALUES ($1, 1, $3, 'allowed-eu-store', 'eu-allowed', 'Postgres', 'Production', 'Confidential', 'Private', 'eu-west-1', '["Personal"]'::jsonb, FALSE),
@@ -723,111 +786,9 @@ async fn draft_data_security_rule_and_data_table_lineage_enforce_viewer_rbac() -
                 .ok_or_else(|| "for_viewer returned None".into())
         };
 
-    // 1. Label-scoped SecurityViewer (AllowedLabel ONLY, no ReadProjectLabel/ReadProjectTeam).
-    let sec_viewer = make_viewer_exec(
-        viewer_user,
-        vec![UserPermission::allow("SecurityViewer").with_labels(vec![label_allowed.to_string()])],
-    )?;
     let owner_exec = make_viewer_exec(owner_user, vec![UserPermission::allow("ProjectOwner")])?;
 
-    // 1a. Residency preview must include ONLY `allowed-eu-store` and NEVER `forbidden-us-store`.
-    let residency_args = json!({
-        "kind": "residency",
-        "name": "EU personal data",
-        "allowedRegions": ["eu-west-1"],
-        "dataCategories": ["Personal"],
-    })
-    .as_object()
-    .cloned()
-    .unwrap_or_default();
-    let viewer_res = sec_viewer
-        .execute_observability_tool(
-            &project.to_string(),
-            "draft_data_security_rule",
-            &residency_args,
-        )
-        .await?;
-    let viewer_json: Value = serde_json::from_str(&viewer_res.text)?;
-    assert_eq!(viewer_json["preview"]["matchedCount"], json!(1));
-    assert_eq!(viewer_json["preview"]["breakingCount"], json!(0));
-    assert!(
-        !viewer_res.text.contains("forbidden-us-store")
-            && !viewer_res.text.contains(&store_forbidden.to_string()),
-        "forbidden DataStore leaked to label-scoped SecurityViewer: {}",
-        viewer_res.text
-    );
-
-    let owner_res = owner_exec
-        .execute_observability_tool(
-            &project.to_string(),
-            "draft_data_security_rule",
-            &residency_args,
-        )
-        .await?;
-    let owner_json: Value = serde_json::from_str(&owner_res.text)?;
-    assert_eq!(owner_json["preview"]["matchedCount"], json!(2));
-    assert_eq!(owner_json["preview"]["breakingCount"], json!(1));
-
-    // 1b. Label & owner resolution must NOT leak unreadable Labels, Teams, or other TeamMembers.
-    let label_probe_args = json!({
-        "kind": "label",
-        "name": "Probe labels",
-        "labelsToAdd": ["AllowedLabel", "ForbiddenLabel"],
-    })
-    .as_object()
-    .cloned()
-    .unwrap_or_default();
-    let viewer_label_res = sec_viewer
-        .execute_observability_tool(
-            &project.to_string(),
-            "draft_data_security_rule",
-            &label_probe_args,
-        )
-        .await?;
-    let viewer_label_json: Value = serde_json::from_str(&viewer_label_res.text)?;
-    assert_eq!(
-        viewer_label_json["preview"]["resolvedLabels"],
-        json!([]),
-        "SecurityViewer without ReadProjectLabel must not resolve project Labels: {viewer_label_json}"
-    );
-
-    let owner_probe_args = json!({
-        "kind": "owner",
-        "name": "Probe teams and users",
-        "owners": ["SecretTeam", "alice@secret.test"],
-    })
-    .as_object()
-    .cloned()
-    .unwrap_or_default();
-    let viewer_owner_res = sec_viewer
-        .execute_observability_tool(
-            &project.to_string(),
-            "draft_data_security_rule",
-            &owner_probe_args,
-        )
-        .await?;
-    let viewer_owner_json: Value = serde_json::from_str(&viewer_owner_res.text)?;
-    assert_eq!(
-        viewer_owner_json["preview"]["resolvedOwners"],
-        json!([]),
-        "SecurityViewer without ReadProjectTeam must not probe Teams or other Users: {viewer_owner_json}"
-    );
-
-    // Owner CAN resolve those labels, teams, and users.
-    let full_owner_probe = owner_exec
-        .execute_observability_tool(
-            &project.to_string(),
-            "draft_data_security_rule",
-            &owner_probe_args,
-        )
-        .await?;
-    let full_owner_json: Value = serde_json::from_str(&full_owner_probe.text)?;
-    assert_eq!(
-        full_owner_json["preview"]["resolvedOwners"],
-        json!(["SecretTeam", "Alice Secret"])
-    );
-
-    // 2. Label-scoped DataAsset viewer (`ReadDataAsset` scoped strictly to `AllowedLabel`).
+    // Label-scoped DataAsset viewer (`ReadDataAsset` scoped strictly to `AllowedLabel`).
     let asset_viewer = make_viewer_exec(
         viewer_user,
         vec![UserPermission::allow("ReadDataAsset").with_labels(vec![label_allowed.to_string()])],

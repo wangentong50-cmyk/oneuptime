@@ -4,6 +4,7 @@
 
 use crate::client::ProbeApiClient;
 use crate::config::ProbeConfig;
+use crate::device_poll_places::DevicePollPlaces;
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
@@ -14,9 +15,7 @@ use axum::{
 };
 use ou_runtime::{build_runtime_router, RuntimeState};
 use reqwest::{Client, Url};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -49,117 +48,19 @@ const FORWARD_REFUSED: &str =
 const FORWARD_RETRYABLE: &str = "probe ingress forward returned retryable HTTP error";
 const FORWARD_FAILED: &str = "probe ingress forward transport error";
 
-/// Live network-device poll concurrency metrics exposed at `GET /metrics/network-device-poll`.
-#[derive(Debug, Clone, Default)]
-pub struct NetworkDevicePollTracker {
-    in_flight: Arc<AtomicUsize>,
-    queued: Arc<AtomicUsize>,
-    waiting: Arc<AtomicUsize>,
-    limit: usize,
-}
-
-/// JSON payload returned by `GET /metrics/network-device-poll`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkDevicePollSnapshot {
-    /// Active concurrent network device polls.
-    pub in_flight: usize,
-    /// Configured concurrency ceiling (`PROBE_NETWORK_DEVICE_POLL_CONCURRENCY`).
-    pub limit: usize,
-    /// True when all poll slots are busy.
-    pub saturated: bool,
-    /// Devices waiting for a poll slot.
-    pub queued: usize,
-}
-
-impl NetworkDevicePollTracker {
-    /// Creates a new tracker with concurrency limit `limit`.
-    pub fn new(limit: usize) -> Self {
-        Self {
-            in_flight: Arc::new(AtomicUsize::new(0)),
-            queued: Arc::new(AtomicUsize::new(0)),
-            waiting: Arc::new(AtomicUsize::new(0)),
-            limit: limit.max(1),
-        }
-    }
-
-    /// Marks one poll waiting for a slot.
-    pub fn inc_waiting(&self) {
-        self.waiting.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Marks one poll no longer waiting for a slot.
-    pub fn dec_waiting(&self) {
-        let _ = self
-            .waiting
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
-    }
-
-    /// Polls waiting now for a slot.
-    pub fn waiting(&self) -> usize {
-        self.waiting.load(Ordering::Relaxed)
-    }
-
-    /// Reads the polls running, the most that may run at once, and the polls waiting for
-    /// a slot as OneUptime's own metrics (`probe.network_device.poll.slots.*`).
-    pub fn observe_slots(&self) {
-        use ou_runtime::app_metrics::probe;
-        let in_use = self.clone();
-        probe::NETWORK_DEVICE_POLL_SLOTS_IN_USE
-            .observe(move || vec![(in_use.snapshot().in_flight as f64, Vec::new())]);
-        let limit = self.limit as f64;
-        probe::NETWORK_DEVICE_POLL_SLOTS_CAPACITY.observe(move || vec![(limit, Vec::new())]);
-        let waiting = self.clone();
-        probe::NETWORK_DEVICE_POLL_SLOTS_WAITING
-            .observe(move || vec![(waiting.waiting() as f64, Vec::new())]);
-    }
-
-    /// Marks one poll active.
-    pub fn inc_in_flight(&self) {
-        self.in_flight.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Marks one poll complete.
-    pub fn dec_in_flight(&self) {
-        let _ = self
-            .in_flight
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
-    }
-
-    /// Updates queued device count.
-    pub fn set_queued(&self, count: usize) {
-        self.queued.store(count, Ordering::Relaxed);
-    }
-
-    /// Captures the current concurrency snapshot.
-    pub fn snapshot(&self) -> NetworkDevicePollSnapshot {
-        let in_flight = self.in_flight.load(Ordering::Relaxed);
-        NetworkDevicePollSnapshot {
-            in_flight,
-            limit: self.limit,
-            saturated: in_flight >= self.limit,
-            queued: self.queued.load(Ordering::Relaxed),
-        }
-    }
-}
-
 /// Shared state for the probe control HTTP server.
 #[derive(Debug, Clone)]
-pub struct ProbeControlState {
+pub(crate) struct ProbeControlState {
     /// Control-plane API client for `/monitor/pending-count`.
-    pub client: ProbeApiClient,
-    /// Live network device poll concurrency tracker.
-    pub network_device_poll: NetworkDevicePollTracker,
+    pub(crate) client: ProbeApiClient,
+    /// The places of the network device polls.
+    pub(crate) device_poll_places: Arc<DevicePollPlaces>,
 }
 
 /// Builds the probe control Axum router including `ou_runtime` health endpoints
 /// (`/status`, `/status/live`, `/status/ready`, `/version`, `/app-name`)
 /// plus `GET /metrics/queue-size` and `GET /metrics/network-device-poll`.
-pub fn build_probe_control_router(
+pub(crate) fn build_probe_control_router(
     runtime_state: RuntimeState,
     control_state: ProbeControlState,
 ) -> Router {
@@ -191,7 +92,7 @@ async fn queue_size_handler(State(state): State<ProbeControlState>) -> Response 
 }
 
 async fn network_device_poll_handler(State(state): State<ProbeControlState>) -> Response {
-    (StatusCode::OK, Json(state.network_device_poll.snapshot())).into_response()
+    (StatusCode::OK, Json(state.device_poll_places.status())).into_response()
 }
 
 /// Shared state for the optional `IncomingRequestIngress` listener (`PROBE_INGRESS_PORT`).
@@ -273,6 +174,15 @@ pub fn build_ingress_forward_url(oneuptime_base_url: &str, secret_key: &str) -> 
     }
     let encoded: String = url::form_urlencoded::byte_serialize(secret_key.as_bytes()).collect();
     format!("{trimmed_base}/incoming-request-ingest/incoming-request/{encoded}")
+}
+
+/// `forward_url` as a log line names it: whoever has a monitor's key can report for it, so only the
+/// key's last four characters are there, by which its monitor is found.
+fn without_secret_key(forward_url: &str) -> String {
+    let (address, secret_key) = forward_url.rsplit_once('/').unwrap_or_default();
+    let shown_from = secret_key.len().saturating_sub(4);
+    let end = secret_key.get(shown_from..).filter(|_| shown_from >= 8);
+    format!("{address}/...{}", end.unwrap_or_default())
 }
 
 /// Returns `true` for 4xx responses that will fail identically on retry (all 4xx except 408 and 429).
@@ -370,6 +280,7 @@ async fn forward_with_retry(
     headers: HeaderMap,
     body: Bytes,
 ) {
+    let shown_url = without_secret_key(forward_url);
     for attempt in 0..=state.forward_retry_limit {
         let mut req = state
             .forward_http
@@ -382,14 +293,17 @@ async fn forward_with_retry(
             Ok(resp) if resp.status().is_success() => return,
             Ok(resp) if is_permanent_ingress_refusal(resp.status()) => {
                 let status = resp.status();
-                tracing::warn!(%status, url = forward_url, "{FORWARD_REFUSED}");
+                tracing::warn!(%status, url = shown_url, "{FORWARD_REFUSED}");
                 return;
             }
             Ok(resp) => {
                 let status = resp.status();
-                tracing::warn!(%status, attempt, url = forward_url, "{FORWARD_RETRYABLE}");
+                tracing::warn!(%status, attempt, url = shown_url, "{FORWARD_RETRYABLE}");
             }
-            Err(error) => tracing::warn!(%error, attempt, url = forward_url, "{FORWARD_FAILED}"),
+            Err(error) => {
+                let error = error.without_url();
+                tracing::warn!(%error, attempt, url = shown_url, "{FORWARD_FAILED}");
+            }
         }
         if attempt < state.forward_retry_limit {
             let factor = 1u32.checked_shl(attempt.min(4)).unwrap_or(16);
@@ -415,7 +329,7 @@ mod tests {
     use ou_config::EnvSource;
     use parking_lot::Mutex;
     use std::collections::VecDeque;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -534,17 +448,16 @@ mod tests {
         // Control router endpoints
         let runtime = RuntimeState::new("probe", "OneUptime", "18.7.0", "dev");
         runtime.gate().open();
-        let tracker = NetworkDevicePollTracker::new(2);
-        tracker.inc_in_flight();
-        tracker.inc_in_flight();
-        tracker.set_queued(5);
-        assert!(tracker.snapshot().saturated);
+        let places = DevicePollPlaces::new(3);
+        let round = places.begin_round();
+        let poll = places.begin_poll("device-1", round.places(1).await?);
+        round.more_are_due();
 
         let control_app = build_probe_control_router(
             runtime,
             ProbeControlState {
                 client: client.clone(),
-                network_device_poll: tracker.clone(),
+                device_poll_places: Arc::clone(&places),
             },
         );
 
@@ -585,13 +498,24 @@ mod tests {
             )
             .await?;
         assert_eq!(ndp.status(), StatusCode::OK);
-        let ndp_json: NetworkDevicePollSnapshot =
+        let mut said: serde_json::Value =
             serde_json::from_slice(&ndp.into_body().collect().await?.to_bytes())?;
-        assert_eq!(ndp_json.in_flight, 2);
-        assert_eq!(ndp_json.queued, 5);
-        assert!(ndp_json.saturated);
-        tracker.dec_in_flight();
-        assert!(!tracker.snapshot().saturated);
+        assert!(said["saturatedForMs"].take().is_u64());
+        assert_eq!(
+            said,
+            json!({
+                "inUse": 1, "capacity": 3, "free": 2, "waiting": 0, "utilization": 0.3333,
+                "isFetching": true, "saturatedForMs": null
+            })
+        );
+        drop((round, poll));
+        assert_eq!(
+            places.status(),
+            json!({
+                "inUse": 0, "capacity": 3, "free": 3, "waiting": 0, "utilization": 0,
+                "isFetching": false, "saturatedForMs": 0
+            })
+        );
 
         // IncomingRequestIngress POST preserves exact raw signed bytes + strips hop-by-hop + adds OneUptime-Probe-Id
         let mut ingress_state = IngressState::new(&cfg, client)?;
@@ -691,7 +615,7 @@ mod tests {
             unreg_rt,
             ProbeControlState {
                 client: unreg_client,
-                network_device_poll: NetworkDevicePollTracker::new(4),
+                device_poll_places: DevicePollPlaces::new(4),
             },
         );
         let q0 = unreg_ctrl
@@ -719,7 +643,7 @@ mod tests {
             dead_rt,
             ProbeControlState {
                 client: dead_client.clone(),
-                network_device_poll: NetworkDevicePollTracker::new(4),
+                device_poll_places: DevicePollPlaces::new(4),
             },
         );
         let q502 = dead_ctrl
@@ -802,7 +726,7 @@ mod tests {
     async fn transport_errors_are_logged_for_every_attempt() -> TestResult {
         let state = ingress_state(1, Duration::from_millis(1))?;
         let (logs, _guard) = capture_logs();
-        let url = "http://127.0.0.1:1/forward";
+        let url = "http://127.0.0.1:1/forward/0f1e2d3c4b5a69788796";
         forward_with_retry(
             &state,
             url,
@@ -812,7 +736,13 @@ mod tests {
         )
         .await;
         assert_eq!(logs.count(FORWARD_FAILED), 2);
-        assert_eq!(logs.count("url=\"http://127.0.0.1:1/forward\""), 2);
+        // Neither the line nor the client's own words hold the monitor's key.
+        assert_eq!(logs.count("url=\"http://127.0.0.1:1/forward/...8796\""), 2);
+        assert_eq!(logs.count("0f1e2d3c"), 0);
+        assert_eq!(
+            without_secret_key("http://a.example/in/short"),
+            "http://a.example/in/..."
+        );
         Ok(())
     }
 

@@ -21,8 +21,9 @@ ou-db-ch.workspace = true
 ou-db-pg.workspace = true
 ou-delivery-ledger.workspace = true
 ou-domain-core = { version = "18.8.0", path = "../ou-domain-core" }
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 ou-jobs.workspace = true
+ou-kubernetes = { version = "18.8.0", path = "../ou-kubernetes" }
 ou-log-redaction = { version = "18.8.0", path = "../ou-log-redaction" }
 ou-markdown.workspace = true
 ou-model-hooks = { version = "18.8.0", path = "../ou-model-hooks" }
@@ -36,7 +37,6 @@ ou-tz.workspace = true
 ou-wire.workspace = true
 ou-workers = { version = "18.8.0", path = "../ou-workers" }
 parking_lot.workspace = true
-percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -55,5 +55,6 @@ ou-db-pg = { workspace = true, features = ["testing"] }
 ou-domain-core = { version = "18.8.0", path = "../ou-domain-core", features = ["testkit"] }
 ou-model-hooks = { version = "18.8.0", path = "../ou-model-hooks" }
 ou-testkit.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

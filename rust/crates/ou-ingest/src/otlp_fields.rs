@@ -4,11 +4,14 @@
 use crate::otlp_bridge::kv_str;
 use chrono::NaiveDate;
 use ou_config::js;
+use ou_monitor::probe_flow_syslog::map_syslog_severity;
 use ou_telemetry::otlp_codec::{
-    log_severity_number_from_text, AnyValue, InstrumentationScope, KeyValue,
+    log_severity_number_from_text, AnyValue, InstrumentationScope, KeyValue, OtlpLogRecord,
+    OtlpLogsRequest, OtlpMetric, OtlpMetricsRequest, OtlpResource, OtlpSpan, OtlpTracesRequest,
+    ResourceLogs, ResourceMetrics, ResourceSpans, ScopeLogs, ScopeMetrics, ScopeSpans,
 };
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// How deep a record's fields are read: an object below is kept as its JSON.
 pub(crate) const MAX_FIELD_LEVELS: usize = 8;
@@ -28,6 +31,17 @@ pub(crate) fn severity_from_word(word: &str) -> i32 {
         "log" | "ok" | "success" => 9,
         _ => 0,
     }
+}
+
+/// The severity number of a syslog severity, 0 (emergency) to 7 (debug), sent as a number or as
+/// its digit.
+pub(crate) fn severity_from_syslog_number(value: &Value) -> Option<i32> {
+    let code = (0..=7_u8).find(|code| match value {
+        Value::Number(number) => number.as_f64() == Some(f64::from(*code)),
+        Value::String(text) => js::trim(text) == code.to_string(),
+        _ => false,
+    })?;
+    Some(map_syslog_severity(code).2)
 }
 
 /// A value as a name: text without the white space around it, or a number. `None` when it is
@@ -91,6 +105,14 @@ pub(crate) fn stated_unix_nano(value: &Value) -> Option<u64> {
         let unix_nano = u64::try_from(iso_unix_nano(js::trim(value.as_str()?))?).ok()?;
         (unix_nano > 0).then_some(unix_nano)
     })
+}
+
+/// The time that a number of milliseconds since the epoch is, in nanoseconds.
+pub(crate) fn milliseconds_unix_nano(value: &Value) -> Option<u64> {
+    let milliseconds = value.as_f64()? as u64;
+    milliseconds
+        .checked_mul(1_000_000)
+        .filter(|unix_nano| *unix_nano > 0)
 }
 
 /// An ISO 8601 date and time as nanoseconds since the epoch: `2026-11-14T08:00:00.123456789Z`,
@@ -293,9 +315,85 @@ pub(crate) fn drop_repeated(attributes: &mut Vec<KeyValue>) {
     attributes.retain(|attribute| !attribute.key.is_empty() && names.insert(attribute.key.clone()));
 }
 
+/// The resource whose attributes are `names` with an origin's `values`, but for the empty ones.
+pub(crate) fn origin_resource<const N: usize>(
+    names: &[&str; N],
+    values: &[String; N],
+) -> OtlpResource {
+    let values = values.iter().map(String::as_str);
+    OtlpResource {
+        attributes: text_attributes(names.iter().copied().zip(values)).collect(),
+        dropped_attributes_count: 0,
+    }
+}
+
 pub(crate) fn named_scope(name: &str) -> Option<InstrumentationScope> {
     Some(InstrumentationScope {
         name: name.to_string(),
         ..InstrumentationScope::default()
     })
+}
+
+/// Logs by the origin that sent them (its service, its host and so on, "" for what it does not
+/// say), with `names` as the resource attributes an origin's values become.
+pub(crate) fn logs_by_origin<const N: usize>(
+    names: &[&str; N],
+    scope: &str,
+    logs: BTreeMap<[String; N], Vec<OtlpLogRecord>>,
+) -> OtlpLogsRequest {
+    let resource_logs = logs
+        .into_iter()
+        .map(|(origin, log_records)| ResourceLogs {
+            resource: Some(origin_resource(names, &origin)),
+            scope_logs: vec![ScopeLogs {
+                scope: named_scope(scope),
+                log_records,
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        })
+        .collect();
+    OtlpLogsRequest { resource_logs }
+}
+
+/// [`logs_by_origin`] of metrics.
+pub(crate) fn metrics_by_origin<const N: usize>(
+    names: &[&str; N],
+    scope: &str,
+    metrics: BTreeMap<[String; N], Vec<OtlpMetric>>,
+) -> OtlpMetricsRequest {
+    let resource_metrics = metrics
+        .into_iter()
+        .map(|(origin, metrics)| ResourceMetrics {
+            resource: Some(origin_resource(names, &origin)),
+            scope_metrics: vec![ScopeMetrics {
+                scope: named_scope(scope),
+                metrics,
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        })
+        .collect();
+    OtlpMetricsRequest { resource_metrics }
+}
+
+/// [`logs_by_origin`] of spans.
+pub(crate) fn spans_by_origin<const N: usize>(
+    names: &[&str; N],
+    scope: &str,
+    spans: BTreeMap<[String; N], Vec<OtlpSpan>>,
+) -> OtlpTracesRequest {
+    let resource_spans = spans
+        .into_iter()
+        .map(|(origin, spans)| ResourceSpans {
+            resource: Some(origin_resource(names, &origin)),
+            scope_spans: vec![ScopeSpans {
+                scope: named_scope(scope),
+                spans,
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        })
+        .collect();
+    OtlpTracesRequest { resource_spans }
 }

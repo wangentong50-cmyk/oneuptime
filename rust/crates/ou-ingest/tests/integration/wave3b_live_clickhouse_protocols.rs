@@ -17,7 +17,7 @@ use axum::http::{Method, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use brotli::CompressorWriter as BrotliEncoder;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use hmac::{Hmac, Mac};
@@ -155,7 +155,7 @@ fn build_datadog_series_v2_proto() -> Vec<u8> {
     payload.into_bytes()
 }
 
-fn build_datadog_sketch_proto() -> Vec<u8> {
+pub(crate) fn build_datadog_sketch_proto() -> Vec<u8> {
     // SketchPayload { repeated Sketch sketches = 1; }
     let mut dog = Vec::new();
     let mut dog_hdr = ProtoWriter::new();
@@ -212,7 +212,7 @@ fn build_datadog_traces_msgpack_v04() -> Vec<u8> {
     buf
 }
 
-fn build_datadog_traces_agent_proto() -> Vec<u8> {
+pub(crate) fn build_datadog_traces_agent_proto() -> Vec<u8> {
     let now_ns = Utc::now()
         .timestamp_nanos_opt()
         .unwrap_or(1_700_000_000_000_000_000) as u64;
@@ -426,7 +426,7 @@ async fn every_compatible_and_secondary_protocol_inserts_valid_rows_into_live_cl
         100,
     ));
     let compat_app = compatible::router(state.clone());
-    let sec_app = secondary::router_with_mqtt(state.clone(), Arc::clone(&mqtt_broker));
+    let sec_app = secondary::router_with_mqtt(state.clone(), Some(Arc::clone(&mqtt_broker)));
 
     let (mut probe_state, _, _) = ProbeIngestState::in_memory();
     probe_state.ingest_buffer = Arc::clone(&wal) as Arc<dyn ou_db_ch::IngestBuffer>;
@@ -458,16 +458,11 @@ async fn every_compatible_and_secondary_protocol_inserts_valid_rows_into_live_cl
     )
     .await?;
     assert_eq!(st, StatusCode::NO_CONTENT);
-    assert_eq!(
-        hdrs.get("x-prometheus-remote-write-written-samples")
-            .and_then(|v| v.to_str().ok()),
-        Some("1")
-    );
-    assert_eq!(
-        hdrs.get("x-prometheus-remote-write-written-histograms")
-            .and_then(|v| v.to_str().ok()),
-        Some("1")
-    );
+    let written = ["samples", "histograms", "exemplars"].map(|what| {
+        let header = hdrs.get(format!("x-prometheus-remote-write-{what}-written"));
+        header.and_then(|v| v.to_str().ok()).unwrap_or("")
+    });
+    assert_eq!(written, ["1", "1", "0"]);
 
     // 2. Loki Push JSON (structured metadata 3rd tuple element + legacy entries)
     let loki_body = json!({
@@ -583,7 +578,7 @@ async fn every_compatible_and_secondary_protocol_inserts_valid_rows_into_live_cl
         "{\"type\":\"event\"}\n",
         "{\"exception\":{\"values\":[{\"type\":\"TypeError\",\"value\":\"bad null\",\"stacktrace\":{\"frames\":[{\"function\":\"pay\",\"filename\":\"pay.ts\",\"lineno\":10}]}}]},\"release\":\"shop@1.0.0\"}\n",
         "{\"type\":\"transaction\"}\n",
-        "{\"transaction\":\"POST /pay\",\"contexts\":{\"trace\":{\"trace_id\":\"0123456789abcdef0123456789abcdef\",\"span_id\":\"1111111111111111\"}},\"spans\":[{\"span_id\":\"2222222222222222\",\"op\":\"db.sql\",\"description\":\"INSERT orders\"}]}\n",
+        "{\"transaction\":\"POST /pay\",\"contexts\":{\"trace\":{\"trace_id\":\"0123456789abcdef0123456789abcdef\",\"span_id\":\"1111111111111111\"}},\"spans\":[{\"span_id\":\"2222222222222222\",\"op\":\"db.sql\",\"description\":\"INSERT orders\",\"start_timestamp\":1772366400.1,\"timestamp\":1772366400.2}]}\n",
         "{\"type\":\"log\"}\n",
         "{\"items\":[{\"body\":\"sentry log entry\",\"level\":\"error\"}]}\n",
         "{\"type\":\"check_in\"}\n",
@@ -827,11 +822,14 @@ async fn every_compatible_and_secondary_protocol_inserts_valid_rows_into_live_cl
     assert_eq!(st, StatusCode::OK);
 
     // 15. Kubernetes Cost (`KubernetesCostAllocationV1` + 4 `oneuptime.kubernetes.cost.*` metrics!)
+    let (hour_from, hour_to) = (Utc::now() - Duration::hours(1), Utc::now());
     let k8s_cost_payload = json!({
         "clusterName": "prod-eks-1",
         "currency": "USD",
         "allocations": [
             {
+                "windowStart": hour_from.to_rfc3339(),
+                "windowEnd": hour_to.to_rfc3339(),
                 "namespace": "payments",
                 "controllerKind": "deployment",
                 "controllerName": "payments-api",
@@ -842,6 +840,8 @@ async fn every_compatible_and_secondary_protocol_inserts_valid_rows_into_live_cl
                 "totalEfficiency": 0.65
             },
             {
+                "windowStart": hour_from.to_rfc3339(),
+                "windowEnd": hour_to.to_rfc3339(),
                 "namespace": "__idle__",
                 "totalCost": 1.5
             }

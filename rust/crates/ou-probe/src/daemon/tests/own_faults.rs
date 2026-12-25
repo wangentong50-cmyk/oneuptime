@@ -13,7 +13,7 @@ use ou_runtime::faults::{essential, keep_running_as, stop_on_panic};
 const CHECK_NOT_READ: &str = "The probe could not read the answer to this check.";
 
 /// What OneUptime was told: what each report is about, and its body.
-type Told = Arc<Mutex<Vec<(&'static str, Value)>>>;
+pub(super) type Told = Arc<Mutex<Vec<(&'static str, Value)>>>;
 
 fn told_of(told: &Told, what: &str) -> Vec<Value> {
     let told = told.lock();
@@ -34,12 +34,12 @@ fn checks_told(told: &Told) -> Vec<Said> {
 }
 
 /// A route that answers with `work`, whenever it is asked.
-fn hands_out(work: Value) -> MethodRouter<Told> {
+pub(super) fn hands_out(work: Value) -> MethodRouter<Told> {
     post(move || async move { Json(work) })
 }
 
 /// A route that keeps what it is told about `what`.
-fn is_told(what: &'static str) -> MethodRouter<Told> {
+pub(super) fn is_told(what: &'static str) -> MethodRouter<Told> {
     post(
         move |State(told): State<Told>, Json(body): Json<Value>| async move {
             told.lock().push((what, body));
@@ -178,10 +178,11 @@ async fn an_error_in_the_code_of_one_check_fails_it_and_ends_nothing_else() -> T
 
     // The test of a monitor is answered.
     assert_eq!(daemon.poll_and_execute_monitor_tests_once().await?, 2);
-    let tests: Vec<Said> = told_of(&told, "test")
+    let mut tests: Vec<Said> = told_of(&told, "test")
         .iter()
         .map(|body| read_result(&body["probeMonitorResponse"]))
         .collect();
+    tests.sort_by(|one, other| one.0.cmp(&other.0));
     assert_eq!(tests, expected("test"));
 
     // A device is reported too, and gives its place back.

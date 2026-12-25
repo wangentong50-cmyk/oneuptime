@@ -22,7 +22,7 @@ pub(super) enum GroupedCheck {
 
 impl GroupedCheck {
     /// The key of the response that lists the series.
-    const fn list(self) -> &'static str {
+    pub(super) const fn list(self) -> &'static str {
         match self {
             Self::Metric => "seriesBreakdown",
             Self::Logs | Self::Spans => "groupBreakdown",
@@ -73,6 +73,32 @@ impl GroupedCheck {
         }
     }
 
+    /// Whether a criteria is judged on what a series read (`isJudgedPerSeries`): one on a metric
+    /// names a value of it.
+    fn judges_series(self, criteria: &Map<String, Value>) -> bool {
+        let filters = criteria.get("filters").and_then(Value::as_array);
+        self != Self::Metric
+            || filters.is_some_and(|filters| {
+                filters.iter().any(|filter| {
+                    filter.get("checkOn").and_then(Value::as_str)
+                        == Some(extra_check_on::METRIC_VALUE)
+                })
+            })
+    }
+
+    /// Whether the check read anything of a series. One that is only known to be missing says
+    /// nothing of itself.
+    fn has_data(self, item: &Value) -> bool {
+        let results = item.get("aggregatedResults").and_then(Value::as_array);
+        self != Self::Metric
+            || results.is_some_and(|results| {
+                results.iter().any(|result| {
+                    let points = result.get("data").and_then(Value::as_array);
+                    points.is_some_and(|points| !points.is_empty())
+                })
+            })
+    }
+
     /// The value of a series the Series card shows: the newest one of what is compared, or how
     /// many it counts.
     fn value_of(self, item: &Value, compared: &ComparedResult) -> Option<f64> {
@@ -106,7 +132,7 @@ struct CheckedSeries<'a> {
 
 /// The labels of a series, and the fingerprint its records carry: the one the query gave it, else
 /// the one of its labels.
-fn identity_of(item: &Value) -> (String, Map<String, Value>) {
+pub(super) fn identity_of(item: &Value) -> (String, Map<String, Value>) {
     let labels = item.get("labels").and_then(Value::as_object).cloned();
     let labels = labels.unwrap_or_default();
     let given = item.get("fingerprint").and_then(Value::as_str);
@@ -199,7 +225,7 @@ fn resolved_groups(response: &Value) -> Option<Vec<String>> {
 
 /// Which grouped check the response is, when it is one. The check of a grouped monitor lists its
 /// series also when it found none.
-fn grouped_check(kind_of_monitor: &str, response: &Value) -> Option<GroupedCheck> {
+pub(super) fn grouped_check(kind_of_monitor: &str, response: &Value) -> Option<GroupedCheck> {
     if is_metric_backed_monitor_type(kind_of_monitor) {
         let is_grouped = response
             .get(GroupedCheck::Metric.list())
@@ -237,7 +263,25 @@ pub(super) async fn judge_step_grouped_check(
     let judged = criteria.iter_mut().filter(|criteria| criteria.is_active);
     let items = items.map_or(&[][..], Vec::as_slice);
     let rows = judge_each_series(input, check, items, judged.collect()).await?;
-    write_down_series(input, out, criteria, Some(rows));
+    let judged_on = |criteria: &Map<String, Value>| {
+        let read = items.iter().filter(|item| check.has_data(item));
+        check.judges_series(criteria).then(|| {
+            read.map(|item| {
+                let (fingerprint, labels) = identity_of(item);
+                let context = item.get("context").and_then(Value::as_object).cloned();
+                SeriesOfCheck {
+                    fingerprint,
+                    labels,
+                    context,
+                }
+            })
+            .collect()
+        })
+    };
+    let left_out = LeftOut::of(input.response);
+    let said = left_out.event(check, monitor.now);
+    out.summary.events.extend(said);
+    write_down_series(input, out, criteria, Some(rows), &judged_on, left_out);
     Ok(true)
 }
 
@@ -316,6 +360,9 @@ async fn judge_series(
             fingerprint: &series.fingerprint,
         };
         let on_series = judge_criteria_with_recovery(input, &judged_series).await?;
+        if on_series.has_recovered {
+            judged.recovered.push(series.fingerprint.clone());
+        }
         let hit = on_series.finding.as_ref().map(|finding| {
             let name = format_series_label_summary(&series.labels);
             let finding = named_finding(check.heading(), &name, finding);

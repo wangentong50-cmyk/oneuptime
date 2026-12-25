@@ -36,7 +36,7 @@ A policy pages nobody until something runs it. Every incident, alert and episode
 | --- | --- | --- |
 | The record itself | The **On-Call Policy** field when an incident or alert is created, an incident template, or the **On-Call** fold of a monitor's criteria | [Declaring an Incident](/docs/incidents/declaring-incidents) |
 | On-call rules | **Incidents → Rules → On-Call Rules** and **Alerts → Rules → On-Call Rules** add the policies of every rule that matches | [Incident on-call rules](/docs/incidents/settings#incident-on-call-rules) |
-| Grouping rules | A grouping rule runs its policies when it opens an episode | [Alert Episodes & Grouping Rules](/docs/alerts/episodes) |
+| Grouping rules | A grouping rule runs its policies when it opens an episode or opens one again | [Alert Episodes & Grouping Rules](/docs/alerts/episodes) |
 | By hand | **Execute On-Call Policy**, in the **Actions** menu of a feed, or on a Slack or Microsoft Teams message | [The incident feed](/docs/incidents/notes-owners-and-feed#the-incident-feed) |
 | Chat and workflows | `/oneuptime page` in Slack or Microsoft Teams, and a workflow's **Page an On-Call Policy** step | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Each row shows what triggered the run, when, its **Status** and who acknowledged
 Archiving takes a policy out of service and keeps everything: open the policy's **Settings** and click **Archive** on its archive card, or select policies in the list and choose **Archive**.
 
 - An archived policy pages no one. Incidents and alerts that use it skip it, and a run that is still escalating stops at its next step.
+- No one is on call for it. The people it paged get no messages about their shifts for it, **On-Call → Readiness** leaves out anyone no other policy pages, and their [on-call time](/docs/on-call/readiness#user-on-call-time) for it ends. All of this starts again once it is unarchived.
 - Rules, templates, budgets and monitor criteria that have it keep it. It can't be added to others until it is unarchived.
 - It leaves the **On-Call Policies** list for **On-Call → Advanced → Archived Policies**, where **Unarchive** puts it back in service. It keeps its name: a new policy that asks for it is told to unarchive this one instead.
 

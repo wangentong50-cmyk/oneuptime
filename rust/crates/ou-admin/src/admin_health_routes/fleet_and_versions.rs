@@ -211,11 +211,11 @@ fn summarize_fleet_probe_replicas(replicas: &[ReplicaDiagnostics], now: DateTime
 
 async fn read_live_probe_fleet(state: &AdminState, now: DateTime<Utc>) -> Option<Vec<FleetProbe>> {
     let pool = state.postgres_pool()?;
-    let valkey = state.cache_backend().and_then(|c| c.as_valkey())?;
-    match probe_fleet::read_probe_fleet(pool, valkey, now).await {
+    let cache = state.cache_backend()?;
+    match probe_fleet::read_probe_fleet(pool, cache.as_ref(), now).await {
         Ok(fleet) => Some(fleet),
         Err(err) => {
-            tracing::warn!(error = %err, "AdminHealth: could not read probe replicas from Valkey");
+            tracing::warn!(error = %err, "AdminHealth: could not read the probes' copies");
             None
         }
     }
@@ -462,7 +462,7 @@ pub(super) async fn collect_fleet(state: &AdminState) -> Value {
     let global_runners = if pg_table_exists(pool, "Runner").await {
         let rows = sqlx::query(
             r#"
-            SELECT "_id", "name", "lastAlive", "agentVersion"
+            SELECT "_id", "name", "lastAlive", "agentVersion", "connectionStatus"
             FROM "Runner"
             WHERE "deletedAt" IS NULL AND "isGlobalRunner" = true
             ORDER BY "name" ASC
@@ -477,11 +477,13 @@ pub(super) async fn collect_fleet(state: &AdminState) -> Value {
             .map(|row| {
                 let id: Uuid = row.try_get("_id").unwrap_or_default();
                 let last_alive: Option<DateTime<Utc>> = row.try_get("lastAlive").ok().flatten();
+                let status: Option<String> = row.try_get("connectionStatus").ok().flatten();
                 json!({
                     "id": id.to_string(),
                     "name": row.try_get::<String, _>("name").unwrap_or_default(),
                     "lastAlive": last_alive.map(|t| t.to_rfc3339()),
                     "version": row.try_get::<Option<String>, _>("agentVersion").ok().flatten(),
+                    "isConnected": status.as_deref() == Some("connected"),
                 })
             })
             .collect();
@@ -596,16 +598,13 @@ pub(crate) async fn collect_versions(state: &AdminState) -> Value {
             .and_then(|rows| rows.into_iter().next().map(|r| r.v));
         datastores.push(json!({ "name": "ClickHouse", "version": ch_ver }));
     }
-    if let Some(cache) = state.cache_backend() {
-        let valkey_ver = match cache.as_valkey() {
-            Some(valkey) => valkey
-                .info_section("server")
-                .await
-                .ok()
-                .as_deref()
-                .and_then(parse_valkey_server_version),
-            None => None,
-        };
+    if let Some(valkey) = state.cache_backend().and_then(|cache| cache.as_valkey()) {
+        let valkey_ver = valkey
+            .info_section("server")
+            .await
+            .ok()
+            .as_deref()
+            .and_then(parse_valkey_server_version);
         datastores.push(json!({ "name": "Valkey", "version": valkey_ver }));
     }
 
@@ -664,12 +663,11 @@ pub(crate) async fn collect_versions(state: &AdminState) -> Value {
     let global_runners = fleet["globalRunners"].as_array().map(|arr| {
         arr.iter()
             .map(|r| {
-                let is_connected = r["lastAlive"].as_str().is_some();
                 json!({
                     "id": r["id"],
                     "name": r["name"],
                     "version": r["version"],
-                    "isConnected": is_connected,
+                    "isConnected": r["isConnected"],
                 })
             })
             .collect::<Vec<_>>()

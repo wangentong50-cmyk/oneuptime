@@ -6,7 +6,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::Response;
 use axum::Router;
-use ou_cache::LocalCacheBackend;
+use ou_cache::{CacheError, LocalCacheBackend};
 use ou_db_ch::{ClickHouseClient, ClickHouseConfig, ClickHouseError};
 use ou_db_pg::{find_column, find_table, PgService, PgServiceConfig, SqlxPgExecutor};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
@@ -21,9 +21,11 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use std::future::{ready, Future};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
@@ -73,6 +75,36 @@ pub(crate) async fn seed_row(
         .execute(pool)
         .await?;
     Ok(id)
+}
+
+/// Somebody with the verified address `{name}@example.com`, on a team of their own that holds
+/// `permissions`, each for all the project unless it is limited to the label beside it.
+pub(crate) async fn seed_person(
+    pool: &PgPool,
+    project: &str,
+    name: &str,
+    permissions: &[(Value, Option<&str>)],
+) -> Result<String, sqlx::Error> {
+    let email = format!("{name}@example.com");
+    let person = json!({ "name": name, "email": email });
+    let person = seed_row(pool, project, "User", person).await?;
+    let address = json!({
+        "userId": person, "email": email, "isVerified": true, "verificationCode": "123456",
+    });
+    seed_row(pool, project, "UserEmail", address).await?;
+    let team = seed_row(pool, project, "Team", json!({ "name": name })).await?;
+    let member = json!({ "teamId": team, "userId": person, "hasAcceptedInvitation": true });
+    seed_row(pool, project, "TeamMember", member).await?;
+    for (permission, label) in permissions {
+        let mut permission = permission.clone();
+        permission["teamId"] = json!(team);
+        let held = seed_row(pool, project, "TeamPermission", permission).await?;
+        if let Some(label) = label {
+            let limit = json!({ "teamPermissionId": held, "labelId": label });
+            seed_row(pool, project, "TeamPermissionLabel", limit).await?;
+        }
+    }
+    Ok(person)
 }
 
 /// Capturing mail transport that records `(to, subject, html)` in memory.
@@ -179,6 +211,17 @@ pub(crate) fn unreachable_ch_client() -> Result<ClickHouseClient, ClickHouseErro
     ClickHouseClient::new(cfg)
 }
 
+/// The server has been up for a while: the jobs that look for what went silent ran a minute ago
+/// too. In the first minutes after a downtime they call nothing offline.
+pub(crate) async fn has_been_up(deps: &ExecutorDeps) -> Result<(), CacheError> {
+    for job in ["probe-connection-status", "runner-connection-status"] {
+        let ran = format!("{job}-ticked-recently");
+        let minute = Duration::from_secs(60);
+        deps.cache.set(&ran, "1".to_string(), minute).await?;
+    }
+    Ok(())
+}
+
 /// Builds an [`ExecutorDeps`] backed by `pool`, a fresh `PgService`, and an in-memory cache.
 pub(crate) fn test_deps(pool: PgPool) -> ExecutorDeps {
     let service = Arc::new(PgService::new(
@@ -211,6 +254,31 @@ impl Endpoint {
     pub(crate) async fn answering(
         answer: impl Fn(&str, usize) -> Response + Clone + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        Ok(Self::at(url, ready(Ok(listener)), answer))
+    }
+
+    /// The same, but it refuses every connection until `away` has gone by.
+    pub(crate) fn starting_for(
+        away: Duration,
+        answer: impl Fn(&str, usize) -> Response + Clone + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        let socket = TcpSocket::new_v4()?;
+        socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let url = format!("http://{}", socket.local_addr()?);
+        let listener = async move {
+            tokio::time::sleep(away).await;
+            socket.listen(16)
+        };
+        Ok(Self::at(url, listener, answer))
+    }
+
+    fn at(
+        url: String,
+        listener: impl Future<Output = std::io::Result<TcpListener>> + Send + 'static,
+        answer: impl Fn(&str, usize) -> Response + Clone + Send + Sync + 'static,
+    ) -> Self {
         let asked: Arc<Mutex<Vec<Asked>>> = Arc::default();
         let keep = {
             let asked = Arc::clone(&asked);
@@ -229,12 +297,12 @@ impl Endpoint {
                 answered
             }
         };
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async move {
-            let _ = axum::serve(listener, Router::new().fallback(keep)).await;
+            if let Ok(listener) = listener.await {
+                let _ = axum::serve(listener, Router::new().fallback(keep)).await;
+            }
         });
-        Ok(Self { url, asked })
+        Self { url, asked }
     }
 
     /// Answers 503 until `away` has gone by, as an endpoint that restarts, and then 200.

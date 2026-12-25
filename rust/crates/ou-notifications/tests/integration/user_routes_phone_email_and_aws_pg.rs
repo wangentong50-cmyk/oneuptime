@@ -43,8 +43,7 @@ use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_senders::{
     send_confirm_status_page_subscription, send_manage_status_page_subscription,
     send_private_user_invitation, send_subscribed_to_status_page, send_team_member_invitation,
-    send_transactional_template, PrivateUserInvitationEmail, StatusPageSubscriptionEmail,
-    TeamInvitationEmail,
+    PrivateUserInvitationEmail, StatusPageSubscriptionEmail, TeamInvitationEmail,
 };
 use ou_notifications::email_service::{
     EmailSendError, EmailSendOptions, MailService, MailTransports,
@@ -821,6 +820,23 @@ async fn user_routes_smtp_test_server_test_and_phone_numbers_end_to_end() -> Tes
         .await?
         .json()?;
     assert_eq!(push_refused["result"], "refused");
+    // Push turned off for the whole server: Expo, which would refuse it, is not asked.
+    let turn_push_off = |is_off: bool| {
+        sqlx::query(r#"UPDATE "GlobalConfig" SET "disablePushNotifications" = $1 WHERE "_id" = $2"#)
+            .bind(is_off)
+            .bind(gc_uuid)
+            .execute(&pool)
+    };
+    turn_push_off(true).await?;
+    let push_off = post_json_with_headers(&app, "/server-test/push", &ma_refs, &json!({}))
+        .await?
+        .json()?;
+    assert_eq!(push_off["result"], "not-set-up");
+    assert_eq!(
+        push_off["message"],
+        "Push notifications are turned off under Settings > Push Notifications."
+    );
+    turn_push_off(false).await?;
     expo_all_fail.store(false, Ordering::SeqCst);
 
     // /server-test/send across email, sms, call, unsupported
@@ -1320,19 +1336,7 @@ async fn email_events_senders_and_settings_end_to_end() -> TestResult {
         &opts,
     )
     .await?;
-    let mut tx_vars = Map::new();
-    tx_vars.insert("subject".to_owned(), json!("Advisory"));
-    tx_vars.insert("message".to_owned(), json!("Please upgrade."));
-    send_transactional_template(
-        &mail,
-        "ops@example.test",
-        "Advisory",
-        "SimpleMessage.hbs",
-        tx_vars,
-        &opts,
-    )
-    .await?;
-    assert_eq!(sent.lock().len(), 6);
+    assert_eq!(sent.lock().len(), 5);
 
     // 3) `email_settings`: `is_aws_role_arn` & `project_smtp_config_to_email_server`
     assert!(is_aws_role_arn(

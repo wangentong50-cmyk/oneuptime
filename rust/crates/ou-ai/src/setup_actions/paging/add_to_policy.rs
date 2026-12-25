@@ -381,18 +381,21 @@ impl SetupAction for AddToOnCallPolicy {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
         let Some(policy) = pick_policy_to_add_to(arg_string(&args, "policy"), &policies) else {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
         let Ok(levels) = read_policy_levels(ctx, policy.id).await else {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
         let level_number = read_level_number(&args);
@@ -400,6 +403,7 @@ impl SetupAction for AddToOnCallPolicy {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         }
 
@@ -424,6 +428,7 @@ impl SetupAction for AddToOnCallPolicy {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
 
@@ -582,7 +587,9 @@ impl SetupAction for AddToOnCallPolicy {
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect(),
+                ..CardWords::default()
             },
+            not_run_without_approval: None,
         }
     }
 
@@ -787,6 +794,7 @@ impl SetupAction for AddToOnCallPolicy {
                     "policyName": addition.policy_name
                 })),
             }),
+            record_seen: None,
         })
     }
 }

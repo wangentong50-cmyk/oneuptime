@@ -2,19 +2,13 @@
 //! (`OnCallTestPageService.readFirstLevel`, `readEscalationRules` and `readLevel`, and
 //! `WhoIsToldService.readLaterLevels`), without paging anybody: each level's people, each
 //! team's accepted members and whoever is on call in its schedules - a user override sending a
-//! person's page to who covers them, or skipping them while they are away - nobody twice, and
-//! the targets that reach nobody, with why.
-//!
-//! Only what a break reads of a target that reaches nobody is kept: why, as a code. The names
-//! the card words it with are not read.
+//! person's page to who covers them, or skipping them while they are away - nobody twice, each
+//! with what brought the page to them, and the targets that reach nobody, with why.
 
-use super::model::NotPagedCode;
-use crate::schedule_math::{
-    schedule_on_call_hours, LayerInput, ScheduleResolution, UserOverrideRecord,
-    ON_CALL_HOURS_SETTLE_SECONDS,
-};
+use super::targets::{NotPaged, ReachedThrough};
+use crate::schedule_math::{off_hours_until, LayerInput, ScheduleResolution, UserOverrideRecord};
 use crate::state::{DomainError, IncidentsDomainState};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -23,17 +17,23 @@ use uuid::Uuid;
 /// How many rows of a kind are read for a project (`LIMIT_PER_PROJECT`).
 const LIMIT_PER_PROJECT: i64 = 10_000;
 
-/// How far ahead a schedule's on-call hours are looked for (`ON_CALL_HOURS_LOOKAHEAD_DAYS`).
-const ON_CALL_HOURS_LOOKAHEAD_DAYS: i64 = 62;
+/// Somebody a level pages, and why them (`PolicyLevelTarget`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelTarget {
+    /// Who, by id.
+    pub user_id: String,
+    /// What brings the page to them; `None` for one the level names themselves.
+    pub reached_through: Option<ReachedThrough>,
+}
 
 /// Who one level pages right now (`PolicyLevel`): the people, in the order it pages them, and
 /// why each of its targets that reaches nobody does.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Level {
-    /// The people, by id, each once.
-    pub targets: Vec<String>,
+    /// The people, each once.
+    pub targets: Vec<LevelTarget>,
     /// Why each target that reaches nobody does.
-    pub not_paged: Vec<NotPagedCode>,
+    pub not_paged: Vec<NotPaged>,
 }
 
 /// A policy's first level, and how many levels it has (`readFirstLevel`).
@@ -50,17 +50,21 @@ pub struct FirstLevel {
 pub struct LaterLevel {
     /// Its place: 2 and up.
     pub order: i64,
+    /// How many minutes the level before it waits for an answer.
+    pub escalate_after_in_minutes: Option<i64>,
     /// Who it pages.
     pub level: Level,
 }
 
-/// One escalation rule of a policy: its id and its place.
+/// One escalation rule of a policy: its id, its place, and how long it waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EscalationRuleRow {
     /// Its id.
     pub id: String,
     /// Its place, when it has one.
     pub order: Option<i64>,
+    /// How many minutes it waits for an answer before the next one is paged.
+    pub escalate_after_in_minutes: Option<i64>,
 }
 
 fn failed(what: &'static str) -> impl FnOnce(sqlx::Error) -> DomainError {
@@ -78,7 +82,7 @@ pub async fn read_escalation_rules(
     policy: Uuid,
 ) -> Result<Vec<EscalationRuleRow>, DomainError> {
     let rows = sqlx::query(
-        r#"SELECT "_id"::text AS "id", "order"
+        r#"SELECT "_id"::text AS "id", "order", "escalateAfterInMinutes"
            FROM "OnCallDutyPolicyEscalationRule"
            WHERE "projectId" = $1 AND "onCallDutyPolicyId" = $2 AND "deletedAt" IS NULL
            ORDER BY "order" ASC, "_id" ASC
@@ -100,6 +104,11 @@ pub async fn read_escalation_rules(
                 .unwrap_or_default(),
             order: row
                 .try_get::<Option<i32>, _>("order")
+                .ok()
+                .flatten()
+                .map(i64::from),
+            escalate_after_in_minutes: row
+                .try_get::<Option<i32>, _>("escalateAfterInMinutes")
                 .ok()
                 .flatten()
                 .map(i64::from),
@@ -131,20 +140,37 @@ pub fn sort_policy_levels(levels: &[EscalationRuleRow]) -> Vec<&EscalationRuleRo
     kept
 }
 
+/// An escalation rule after a policy's first, before whom it pages is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterRule {
+    /// Its id.
+    pub id: String,
+    /// The place it is at, or its turn when it has none.
+    pub order: i64,
+    /// How many minutes the rule before it waits for an answer.
+    pub escalate_after_in_minutes: Option<i64>,
+}
+
 /// The levels after a policy's first, as `readLaterLevels` takes them: the rules by place, one
-/// without a place last, each but the first with the place it is at (or its turn, without one).
-pub fn later_levels_of(rules: &[EscalationRuleRow]) -> Vec<(String, i64)> {
+/// without a place last, each but the first with how long the one before it waits.
+pub fn later_levels_of(rules: &[EscalationRuleRow]) -> Vec<LaterRule> {
     let mut sorted: Vec<&EscalationRuleRow> = rules.iter().collect();
     // A stable sort, as JavaScript's.
     sorted.sort_by_key(|rule| rule.order.unwrap_or(i64::MAX));
+    let before = sorted.iter();
     sorted
         .iter()
         .enumerate()
         .skip(1)
-        .filter(|(_, rule)| !rule.id.is_empty())
-        .map(|(index, rule)| {
+        .zip(before)
+        .filter(|((_, rule), _)| !rule.id.is_empty())
+        .map(|((index, rule), before)| {
             let turn = i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1);
-            (rule.id.clone(), rule.order.unwrap_or(turn))
+            LaterRule {
+                id: rule.id.clone(),
+                order: rule.order.unwrap_or(turn),
+                escalate_after_in_minutes: before.escalate_after_in_minutes,
+            }
         })
         .collect()
 }
@@ -159,28 +185,28 @@ pub async fn read_first_level(
     let level_count = rules.len();
     let first = sort_policy_levels(rules)
         .first()
-        .map(|rule| rule.id.clone())
-        .and_then(|id| uuid(&id));
-    let Some(first) = first else {
+        .and_then(|rule| Some((uuid(&rule.id)?, rule.order.unwrap_or(1))));
+    let Some((first, order)) = first else {
         return Ok(FirstLevel {
             level: Level {
                 targets: Vec::new(),
-                not_paged: vec![NotPagedCode::PolicyHasNoLevels],
+                not_paged: vec![NotPaged::PolicyHasNoLevels],
             },
             level_count,
         });
     };
     Ok(FirstLevel {
-        level: reader.read_level(policy, first).await?,
+        level: reader.read_level(policy, first, order).await?,
         level_count,
     })
 }
 
 /// A user override in force that decides what happens to a person's pages (`AwayOverride`):
-/// who covers them, none while they are skipped.
+/// who covers them, none while they are skipped, and when it ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AwayOverride {
     cover_user_id: Option<String>,
+    ends_at: DateTime<Utc>,
 }
 
 /// One override as `getAwayOverride` reads it.
@@ -223,37 +249,8 @@ fn pick_away_override(overrides: &[OverrideRow], policy: &str) -> Option<AwayOve
             .route_alerts_to_user_id
             .clone()
             .filter(|id| !id.is_empty()),
+        ends_at: winner.record.ends_at,
     })
-}
-
-/// Whether a schedule nobody is on call in is in its off hours at `at`
-/// (`ScheduleOnCallHours.getOffHoursAt`): it covers only its layers' active hours, and they
-/// begin later - within the days paging looks ahead. The first seconds of the hours count as
-/// off hours until they settle.
-pub fn is_off_hours_at(
-    covers_only_active_hours: bool,
-    layers: &[LayerInput],
-    at: DateTime<Utc>,
-) -> bool {
-    if !covers_only_active_hours || layers.is_empty() {
-        return false;
-    }
-    let from = at - Duration::seconds(60);
-    let until = at
-        .checked_add_signed(Duration::days(ON_CALL_HOURS_LOOKAHEAD_DAYS))
-        .unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let windows = schedule_on_call_hours(layers, from, until);
-    let millis = |moment: DateTime<Utc>| moment.timestamp_millis();
-    if let Some((start, end)) = windows
-        .iter()
-        .find(|(start, end)| *start <= at && at < *end)
-    {
-        let settled_at = *start + Duration::seconds(ON_CALL_HOURS_SETTLE_SECONDS);
-        // Hours that began seconds ago: nobody may be on call yet.
-        return millis(*start) > millis(from) && at < settled_at && settled_at < *end;
-    }
-    // The next start after `at` (`getNextStart`): none inside, so any start ahead.
-    windows.iter().any(|(start, _)| millis(*start) > millis(at))
 }
 
 /// A schedule's layers as a level reads them (`getScheduleLayerProps`): the people in them who
@@ -264,6 +261,10 @@ struct ScheduleLayers {
     layers: Vec<LayerInput>,
     covers_only_active_hours: bool,
 }
+
+/// A schedule an escalation rule pages: its id, its name, and whether the rule pages who is next
+/// in its rotation instead of who is on call.
+type ScheduleOfRule = (Option<String>, Option<String>, Option<bool>);
 
 /// Reads levels for one resolve, each schedule's layers and each project's overrides once
 /// (`ScheduleLayerReads`).
@@ -488,70 +489,63 @@ impl<'a> LevelReader<'a> {
         .collect())
     }
 
-    /// Who one level of a policy pages right now (`readLevel`): its people, each team's
-    /// accepted members and whoever is on call in its schedules - a user override sending a
-    /// person's page to who covers them, or skipping them while they are away - and nobody
-    /// twice; with why each target that reaches nobody does.
-    pub async fn read_level(&mut self, policy: Uuid, rule: Uuid) -> Result<Level, DomainError> {
-        struct Candidate {
-            user_id: String,
-            applies_override: bool,
+    /// What a level is to say of people it does not page itself: their names as the project's
+    /// people read them (`readName`), by lower-cased id. Somebody only invited to the project is
+    /// called by the name typed for them, else by the address they were invited at, never by
+    /// their account's own name, which the project does not see until they join.
+    async fn names_in_project(
+        &self,
+        people: &HashSet<String>,
+    ) -> Result<HashMap<String, String>, DomainError> {
+        let ids: Vec<Uuid> = people.iter().filter_map(|id| uuid(id)).collect();
+        if ids.is_empty() {
+            return Ok(HashMap::new());
         }
-        let mut not_paged: Vec<NotPagedCode> = Vec::new();
-        let mut candidates: Vec<Candidate> = Vec::new();
-
-        let teams: Vec<Option<Uuid>> = sqlx::query_scalar(
-            r#"SELECT "teamId" FROM "OnCallDutyPolicyEscalationRuleTeam"
-               WHERE "onCallDutyPolicyEscalationRuleId" = $1 AND "deletedAt" IS NULL
-               ORDER BY "createdAt" ASC, "_id" ASC LIMIT $2"#,
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            r#"SELECT u."_id"::text,
+                      CASE WHEN i."isOnlyInvited"
+                           THEN COALESCE(i."name", i."email", NULLIF(BTRIM(u."email"), ''))
+                           ELSE COALESCE(NULLIF(BTRIM(u."name"), ''), NULLIF(BTRIM(u."email"), ''))
+                      END
+               FROM "User" u
+               LEFT JOIN LATERAL (
+                 SELECT COALESCE(BOOL_AND(m."hasAcceptedInvitation" IS NOT TRUE), false)
+                          AS "isOnlyInvited",
+                        (ARRAY_AGG(BTRIM(m."inviteeName") ORDER BY m."createdAt" DESC)
+                          FILTER (WHERE BTRIM(m."inviteeName") <> ''))[1] AS "name",
+                        (ARRAY_AGG(BTRIM(m."inviteeEmail") ORDER BY m."createdAt" DESC)
+                          FILTER (WHERE BTRIM(m."inviteeEmail") <> ''))[1] AS "email"
+                 FROM "TeamMember" m
+                 WHERE m."projectId" = $2 AND m."userId" = u."_id" AND m."deletedAt" IS NULL
+               ) i ON true
+               WHERE u."_id" = ANY($1) AND u."deletedAt" IS NULL"#,
         )
-        .bind(rule)
-        .bind(LIMIT_PER_PROJECT)
+        .bind(&ids)
+        .bind(self.project)
         .fetch_all(self.pool)
         .await
-        .map_err(failed("the teams of an escalation rule"))?;
-        for team in teams.iter().flatten() {
-            let members = self.team_members(*team).await?;
-            if members.is_empty() {
-                not_paged.push(NotPagedCode::TeamHasNoMembers);
-            }
-            candidates.extend(members.into_iter().map(|user_id| Candidate {
-                user_id,
-                applies_override: true,
-            }));
-        }
+        .map_err(failed("the names of people an escalation rule pages"))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, name)| Some((id.to_lowercase(), name?)))
+            .collect())
+    }
 
-        let users: Vec<Option<String>> = sqlx::query_scalar(
-            r#"SELECT "userId"::text FROM "OnCallDutyPolicyEscalationRuleUser"
-               WHERE "onCallDutyPolicyEscalationRuleId" = $1 AND "deletedAt" IS NULL
-               ORDER BY "createdAt" ASC, "_id" ASC LIMIT $2"#,
-        )
-        .bind(rule)
-        .bind(LIMIT_PER_PROJECT)
-        .fetch_all(self.pool)
-        .await
-        .map_err(failed("the people of an escalation rule"))?;
-        candidates.extend(users.iter().flatten().map(|user_id| Candidate {
-            user_id: user_id.clone(),
-            applies_override: true,
-        }));
-
-        let schedules: Vec<(Option<String>, Option<bool>)> = sqlx::query_as(
-            r#"SELECT "onCallDutyPolicyScheduleId"::text, "pageNextInRotation"
-               FROM "OnCallDutyPolicyEscalationRuleSchedule"
-               WHERE "onCallDutyPolicyEscalationRuleId" = $1 AND "deletedAt" IS NULL
-               ORDER BY "createdAt" ASC, "_id" ASC LIMIT $2"#,
-        )
-        .bind(rule)
-        .bind(LIMIT_PER_PROJECT)
-        .fetch_all(self.pool)
-        .await
-        .map_err(failed("the schedules of an escalation rule"))?;
+    /// Who the schedules of an escalation rule bring a page to right now, as each says it
+    /// itself, its user overrides applied; and why each that brings it to nobody does.
+    async fn read_schedules(
+        &mut self,
+        policy: Uuid,
+        schedules: &[ScheduleOfRule],
+        not_paged: &mut Vec<NotPaged>,
+    ) -> Result<Vec<LevelTarget>, DomainError> {
+        let mut targets = Vec::new();
         let policy_text = policy.to_string();
-        for (schedule_id, next_in_rotation) in &schedules {
+        for (schedule_id, name, next_in_rotation) in schedules {
             let Some(schedule_id) = schedule_id.as_deref().filter(|id| !id.is_empty()) else {
                 continue;
             };
+            let name = name.clone().unwrap_or_default();
             let read = self.schedule(schedule_id).await?;
             let layers = read
                 .as_ref()
@@ -575,11 +569,11 @@ impl<'a> LevelReader<'a> {
                     })
                     .flatten();
                 match next {
-                    Some(user_id) => candidates.push(Candidate {
+                    Some(user_id) => targets.push(LevelTarget {
                         user_id,
-                        applies_override: false,
+                        reached_through: ReachedThrough::ScheduleNextInRotation(name).if_named(),
                     }),
-                    None => not_paged.push(NotPagedCode::NobodyNextInRotation),
+                    None => not_paged.push(NotPaged::NobodyNextInRotation(name)),
                 }
                 continue;
             }
@@ -594,68 +588,194 @@ impl<'a> LevelReader<'a> {
                 })
                 .flatten();
             match on_call {
-                // The schedule applied its overrides already.
-                Some(user_id) => candidates.push(Candidate {
+                Some(user_id) => targets.push(LevelTarget {
                     user_id,
-                    applies_override: false,
+                    reached_through: ReachedThrough::Schedule(name).if_named(),
                 }),
                 None => {
                     // Nobody is meant to be on call in its off hours (#12654).
-                    let is_off_hours = read.as_ref().is_some_and(|read| {
-                        is_off_hours_at(read.covers_only_active_hours, &read.layers, self.now)
+                    let begins_at = read.as_ref().and_then(|read| {
+                        off_hours_until(read.covers_only_active_hours, &read.layers, self.now)
                     });
-                    not_paged.push(if is_off_hours {
-                        NotPagedCode::OffHours
-                    } else {
-                        NotPagedCode::NobodyOnCall
+                    not_paged.push(match begins_at {
+                        Some(begins_at) => NotPaged::OffHours(name, begins_at),
+                        None => NotPaged::NobodyOnCall(name),
                     });
                 }
             }
         }
+        Ok(targets)
+    }
+
+    /// Who the level at `order` of a policy pages right now (`readLevel`): its people, each
+    /// team's accepted members and whoever is on call in its schedules - a user override sending
+    /// a person's page to who covers them, or skipping them while they are away - and nobody
+    /// twice; with why each target that reaches nobody does.
+    pub async fn read_level(
+        &mut self,
+        policy: Uuid,
+        rule: Uuid,
+        order: i64,
+    ) -> Result<Level, DomainError> {
+        struct Candidate {
+            target: LevelTarget,
+            applies_override: bool,
+        }
+        let mut not_paged: Vec<NotPaged> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
+
+        let teams: Vec<(Option<Uuid>, Option<String>)> = sqlx::query_as(
+            r#"SELECT r."teamId", t."name"
+               FROM "OnCallDutyPolicyEscalationRuleTeam" r
+               LEFT JOIN "Team" t ON t."_id" = r."teamId" AND t."deletedAt" IS NULL
+               WHERE r."onCallDutyPolicyEscalationRuleId" = $1 AND r."deletedAt" IS NULL
+               ORDER BY r."createdAt" ASC, r."_id" ASC LIMIT $2"#,
+        )
+        .bind(rule)
+        .bind(LIMIT_PER_PROJECT)
+        .fetch_all(self.pool)
+        .await
+        .map_err(failed("the teams of an escalation rule"))?;
+        for (team, name) in &teams {
+            let Some(team) = team else {
+                continue;
+            };
+            let name = name.clone().unwrap_or_default();
+            let members = self.team_members(*team).await?;
+            if members.is_empty() {
+                not_paged.push(NotPaged::TeamHasNoMembers(name));
+                continue;
+            }
+            candidates.extend(members.into_iter().map(|user_id| Candidate {
+                target: LevelTarget {
+                    user_id,
+                    reached_through: ReachedThrough::Team(name.clone()).if_named(),
+                },
+                applies_override: true,
+            }));
+        }
+
+        let users: Vec<Option<String>> = sqlx::query_scalar(
+            r#"SELECT "userId"::text FROM "OnCallDutyPolicyEscalationRuleUser"
+               WHERE "onCallDutyPolicyEscalationRuleId" = $1 AND "deletedAt" IS NULL
+               ORDER BY "createdAt" ASC, "_id" ASC LIMIT $2"#,
+        )
+        .bind(rule)
+        .bind(LIMIT_PER_PROJECT)
+        .fetch_all(self.pool)
+        .await
+        .map_err(failed("the people of an escalation rule"))?;
+        candidates.extend(users.iter().flatten().map(|user_id| Candidate {
+            target: LevelTarget {
+                user_id: user_id.clone(),
+                reached_through: None,
+            },
+            applies_override: true,
+        }));
+
+        let schedules: Vec<ScheduleOfRule> = sqlx::query_as(
+            r#"SELECT r."onCallDutyPolicyScheduleId"::text, s."name", r."pageNextInRotation"
+               FROM "OnCallDutyPolicyEscalationRuleSchedule" r
+               LEFT JOIN "OnCallDutyPolicySchedule" s
+                 ON s."_id" = r."onCallDutyPolicyScheduleId" AND s."deletedAt" IS NULL
+               WHERE r."onCallDutyPolicyEscalationRuleId" = $1 AND r."deletedAt" IS NULL
+               ORDER BY r."createdAt" ASC, r."_id" ASC LIMIT $2"#,
+        )
+        .bind(rule)
+        .bind(LIMIT_PER_PROJECT)
+        .fetch_all(self.pool)
+        .await
+        .map_err(failed("the schedules of an escalation rule"))?;
+        // The schedules applied their overrides already.
+        candidates.extend(
+            self.read_schedules(policy, &schedules, &mut not_paged)
+                .await?
+                .into_iter()
+                .map(|target| Candidate {
+                    target,
+                    applies_override: false,
+                }),
+        );
 
         let overridden: Vec<Uuid> = candidates
             .iter()
             .filter(|candidate| candidate.applies_override)
-            .filter_map(|candidate| uuid(&candidate.user_id))
+            .filter_map(|candidate| uuid(&candidate.target.user_id))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
         let away = self.away_overrides(&overridden, policy).await?;
-        let mut paged: Vec<String> = Vec::new();
-        for candidate in &candidates {
-            let mut user_id = candidate.user_id.clone();
-            if candidate.applies_override {
-                match away.get(&candidate.user_id.to_lowercase()) {
-                    Some(AwayOverride {
-                        cover_user_id: None,
-                    }) => {
-                        not_paged.push(NotPagedCode::AwayWithNobodyCovering);
-                        continue;
+        // Who is paged, and who covers for them: whether they are members is asked of these.
+        let after_overrides: Vec<String> = candidates
+            .iter()
+            .flat_map(|candidate| {
+                let their_own = &candidate.target.user_id;
+                match away
+                    .get(&their_own.to_lowercase())
+                    .filter(|_| candidate.applies_override)
+                {
+                    Some(away) => away
+                        .cover_user_id
+                        .iter()
+                        .flat_map(|cover| [cover.clone(), their_own.clone()])
+                        .collect(),
+                    None => vec![their_own.clone()],
+                }
+            })
+            .collect();
+        let members = self.project_members(&after_overrides).await?;
+        let named: HashSet<String> = away
+            .keys()
+            .cloned()
+            .chain(
+                after_overrides
+                    .iter()
+                    .map(|id| id.to_lowercase())
+                    .filter(|id| !members.contains(id)),
+            )
+            .collect();
+        let names = self.names_in_project(&named).await?;
+        let name_of = |id: &str| names.get(&id.to_lowercase()).cloned().unwrap_or_default();
+
+        let mut seen: HashSet<String> = HashSet::new();
+        // Whom a line says nothing reaches: named twice, by a team and themselves, once.
+        let mut said: HashSet<String> = HashSet::new();
+        let mut targets: Vec<LevelTarget> = Vec::new();
+        for candidate in candidates {
+            let mut target = candidate.target;
+            let own_id = target.user_id.to_lowercase();
+            let away = away.get(&own_id).filter(|_| candidate.applies_override);
+            if let Some(away) = away {
+                let Some(cover) = away.cover_user_id.clone() else {
+                    if said.insert(own_id.clone()) {
+                        let who = name_of(&target.user_id);
+                        not_paged.push(NotPaged::AwayWithNobodyCovering(who, away.ends_at));
                     }
-                    Some(AwayOverride {
-                        cover_user_id: Some(cover),
-                    }) => user_id = cover.clone(),
-                    None => {}
+                    continue;
+                };
+                if members.contains(&cover.to_lowercase()) || !members.contains(&own_id) {
+                    let who = name_of(&target.user_id);
+                    target = LevelTarget {
+                        user_id: cover,
+                        reached_through: ReachedThrough::CoveringFor(who).if_named(),
+                    };
+                } else if said.insert(cover.to_lowercase()) {
+                    // A cover who left the project: the page goes to the person themselves.
+                    not_paged.push(NotPaged::NotProjectMember(name_of(&cover)));
                 }
             }
-            paged.push(user_id);
-        }
-        let members = self.project_members(&paged).await?;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut targets: Vec<String> = Vec::new();
-        for user_id in paged {
-            let key = user_id.to_lowercase();
+            let key = target.user_id.to_lowercase();
             if !seen.insert(key.clone()) {
                 continue;
             }
             if !members.contains(&key) {
-                not_paged.push(NotPagedCode::NotProjectMember);
+                not_paged.push(NotPaged::NotProjectMember(name_of(&target.user_id)));
                 continue;
             }
-            targets.push(user_id);
+            targets.push(target);
         }
         if teams.is_empty() && users.is_empty() && schedules.is_empty() {
-            not_paged.push(NotPagedCode::LevelNamesNobody);
+            not_paged.push(NotPaged::LevelNamesNobody(order));
         }
         Ok(Level { targets, not_paged })
     }
@@ -664,15 +784,13 @@ impl<'a> LevelReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schedule_math::{
-        DailyRestriction, LayerConfig, RestrictionTimes, RestrictionType, RotationInterval,
-        RotationUnit, WallClockTime,
-    };
+    use chrono::Duration;
 
     fn rule(id: &str, order: Option<i64>) -> EscalationRuleRow {
         EscalationRuleRow {
             id: id.to_string(),
             order,
+            escalate_after_in_minutes: order.map(|order| order * 10),
         }
     }
 
@@ -692,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn later_levels_are_every_rule_after_the_first_by_place_one_without_a_place_last() {
+    fn later_levels_are_every_rule_after_the_first_by_place_with_how_long_the_one_before_waits() {
         let rules = [
             rule("first", Some(1)),
             rule("none", None),
@@ -700,14 +818,24 @@ mod tests {
             rule("", Some(7)),
             rule("second", Some(2)),
         ];
+        let later = |id: &str, order: i64, escalate_after_in_minutes: Option<i64>| LaterRule {
+            id: id.to_string(),
+            order,
+            escalate_after_in_minutes,
+        };
+        // The one without a place is last; one without an id is left out, and its wait counts.
         assert_eq!(
             later_levels_of(&rules),
             vec![
-                ("second".to_string(), 2),
-                ("third".to_string(), 5),
-                ("none".to_string(), 5),
+                later("second", 2, Some(10)),
+                later("third", 5, Some(20)),
+                later("none", 5, Some(70)),
             ]
         );
+    }
+
+    fn now() -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap_or_default()
     }
 
     fn away(
@@ -717,7 +845,7 @@ mod tests {
         starts_in_minutes: i64,
         created_minutes_ago: i64,
     ) -> OverrideRow {
-        let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap_or_default();
+        let now = now();
         OverrideRow {
             id: id.to_string(),
             record: UserOverrideRecord {
@@ -751,7 +879,8 @@ mod tests {
         assert_eq!(
             decided,
             Some(AwayOverride {
-                cover_user_id: Some("carol".to_string())
+                cover_user_id: Some("carol".to_string()),
+                ends_at: now() + Duration::hours(5),
             })
         );
         // Then the one that starts first, then the one added first.
@@ -766,56 +895,17 @@ mod tests {
         assert_eq!(
             decided,
             Some(AwayOverride {
-                cover_user_id: Some("dan".to_string())
+                cover_user_id: Some("dan".to_string()),
+                ends_at: now() + Duration::hours(5),
             })
         );
         // A skip: nobody covers.
         assert_eq!(
             pick_away_override(&[away("1", Some(""), None, -5, 9)], policy),
             Some(AwayOverride {
-                cover_user_id: None
+                cover_user_id: None,
+                ends_at: now() + Duration::hours(5),
             })
         );
-    }
-
-    fn office_hours_layer(start: DateTime<Utc>) -> LayerInput {
-        LayerInput {
-            layer_id: "l".to_string(),
-            priority: 1,
-            users: vec!["ana".to_string()],
-            config: LayerConfig {
-                start_date_time_of_layer: start,
-                hand_off_time: start,
-                rotation: RotationInterval::new(RotationUnit::Day, 1),
-                restriction_times: RestrictionTimes {
-                    restriction_type: RestrictionType::Daily,
-                    day_restriction_times: Some(DailyRestriction {
-                        start_time: WallClockTime::new(8, 0, 0),
-                        end_time: WallClockTime::new(16, 0, 0),
-                    }),
-                    weekly_restriction_times: Vec::new(),
-                },
-                timezone: Some("UTC".to_string()),
-            },
-            holidays: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_schedule_is_in_its_off_hours_only_when_it_covers_its_active_hours_and_they_begin_later() {
-        let monday = DateTime::parse_from_rfc3339("2026-12-14T00:00:00Z")
-            .map(|at| at.with_timezone(&Utc))
-            .unwrap_or_default();
-        let layers = [office_hours_layer(monday - Duration::days(7))];
-        let evening = monday + Duration::hours(20);
-        let noon = monday + Duration::hours(12);
-        assert!(is_off_hours_at(true, &layers, evening));
-        assert!(!is_off_hours_at(true, &layers, noon));
-        // Around the clock, and with no layers, there are no off hours.
-        assert!(!is_off_hours_at(false, &layers, evening));
-        assert!(!is_off_hours_at(true, &[], evening));
-        // The first seconds of the hours, before they settle, are off hours still.
-        let opening = monday + Duration::hours(8) + Duration::seconds(2);
-        assert!(is_off_hours_at(true, &layers, opening));
     }
 }

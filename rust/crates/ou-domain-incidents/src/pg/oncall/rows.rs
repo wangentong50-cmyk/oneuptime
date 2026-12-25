@@ -1,14 +1,33 @@
 //! Row decoders and schedule layer JSON helpers for [`PgOnCallStore`].
 
 use super::*;
+use parking_lot::Mutex;
+use std::sync::LazyLock;
 
 // ---------------------------------------------------------------------------------------
 // Layers as Node keeps them
 // ---------------------------------------------------------------------------------------
 
 pub(super) fn parse_tz(name: Option<&str>) -> Tz {
-    name.and_then(|name| name.parse::<Tz>().ok())
+    name.and_then(|name| name.trim().parse::<Tz>().ok())
         .unwrap_or(Tz::UTC)
+}
+
+/// Says in the log, once for each schedule while the server runs, that its hours are read in UTC
+/// because nobody knows its time zone. Only one saved before zones were checked has such a zone.
+fn say_when_zone_is_unknown(schedule_id: &str, timezone: Option<&str>) {
+    static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    let zone = timezone.map(str::trim).unwrap_or_default();
+    if zone.is_empty() || zone.parse::<Tz>().is_ok() {
+        return;
+    }
+    if SAID.lock().insert(schedule_id.to_string()) {
+        tracing::warn!(
+            schedule_id = %schedule_id,
+            timezone = %zone,
+            "The time zone of an on-call schedule is none, so its hours are read in UTC; choose one on its Layers page"
+        );
+    }
 }
 
 pub(super) fn unit_name(unit: RotationUnit) -> &'static str {
@@ -223,6 +242,7 @@ pub(super) struct ScheduleRow {
 impl ScheduleRow {
     pub(super) fn into_record(self) -> Result<OnCallScheduleRecord, DomainError> {
         let tz = parse_tz(self.timezone.as_deref());
+        say_when_zone_is_unknown(&self.id, self.timezone.as_deref());
         let layers = self
             .layers
             .into_iter()
@@ -454,6 +474,8 @@ pub(super) struct ExecutionLogRow {
     pub(super) triggered_by_workflow_id: Option<String>,
     #[serde(default)]
     pub(super) triggered_by_workflow_name: Option<String>,
+    pub(super) triggered_by_user_id: Option<String>,
+    pub(super) page_again_number: Option<i32>,
 }
 
 pub(super) fn record_kind_of(name: &str) -> TriggeredRecordKind {
@@ -521,6 +543,8 @@ impl ExecutionLogRow {
             is_observer_page: self.is_observer_page,
             triggered_by_workflow_id: self.triggered_by_workflow_id,
             triggered_by_workflow_name: self.triggered_by_workflow_name,
+            triggered_by_user_id: self.triggered_by_user_id,
+            page_again_number: self.page_again_number.unwrap_or(0),
         })
     }
 }
@@ -532,8 +556,7 @@ pub(super) const EXECUTION_LOG_SELECT: &str = r#"SELECT jsonb_build_object('id',
             WHEN e."triggeredByIncidentEpisodeId" IS NOT NULL THEN jsonb_build_array('incidentEpisode', e."triggeredByIncidentEpisodeId")
             WHEN e."triggeredByAlertEpisodeId" IS NOT NULL THEN jsonb_build_array('alertEpisode', e."triggeredByAlertEpisodeId")
             ELSE jsonb_build_array('testPage', e."_id") END,
-        'triggerTitle', COALESCE(e."pageMessage",
-            (SELECT i."title" FROM "Incident" i WHERE i."_id" = e."triggeredByIncidentId"),
+        'triggerTitle', COALESCE((SELECT i."title" FROM "Incident" i WHERE i."_id" = e."triggeredByIncidentId"),
             (SELECT a."title" FROM "Alert" a WHERE a."_id" = e."triggeredByAlertId"),
             (SELECT x."title" FROM "IncidentEpisode" x WHERE x."_id" = e."triggeredByIncidentEpisodeId"),
             (SELECT y."title" FROM "AlertEpisode" y WHERE y."_id" = e."triggeredByAlertEpisodeId")),
@@ -558,7 +581,8 @@ pub(super) const EXECUTION_LOG_SELECT: &str = r#"SELECT jsonb_build_object('id',
         'walksEscalation', COALESCE(e."testPageWalksEscalation", false),
         'isObserverPage', COALESCE(e."isObserverPage", false),
         'triggeredByWorkflowId', e."triggeredByWorkflowId",
-        'triggeredByWorkflowName', e."triggeredByWorkflowName")
+        'triggeredByWorkflowName', e."triggeredByWorkflowName",
+        'triggeredByUserId', e."triggeredByUserId", 'pageAgainNumber', e."pageAgainNumber")
     FROM "OnCallDutyPolicyExecutionLog" e"#;
 
 #[derive(Deserialize)]

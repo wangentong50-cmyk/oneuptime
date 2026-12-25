@@ -154,7 +154,7 @@ async fn run(
         .execute(ExecuteWorkflowRequest {
             workflow_id: WORKFLOW.to_string(),
             workflow_log_id: None,
-            data: json!({}),
+            data: json!({}).into(),
             is_test_run: false,
             is_dry_run: false,
             call_chain: Vec::new(),
@@ -195,7 +195,7 @@ fn email_graph(settings: Value) -> WorkflowGraph {
             ),
         ],
         edges: vec![
-            edge("manual-1", "out", "send-email-1"),
+            edge("manual-1", "success", "send-email-1"),
             edge("send-email-1", "success", "sent"),
             edge("send-email-1", "error", "failed"),
         ],

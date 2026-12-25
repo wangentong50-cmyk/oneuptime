@@ -12,6 +12,7 @@ pub(super) struct TimelineHooks {
     pub(super) project_llm: ou_ai::ProjectLlmRelay,
     pub(super) feeds: RecordFeeds,
     pub(super) cache: Option<Arc<dyn CacheBackend>>,
+    pub(super) run_starter: RunStarterRelay,
     pub(super) analytics: Arc<dyn MeasurementAndAnalyticsSink>,
     pub(super) form_follow_up_state_changes: FormFollowUpStateChangeRelay,
 }
@@ -102,11 +103,21 @@ impl ModelHooks for TimelineHooks {
         };
         let project_id = project_of(data, create_by.props.tenant_id.as_deref()).unwrap_or_default();
         let side_effects = lifecycle::extract_and_check_state_change_side_effects(
+            ctx,
             names.kind,
             &project_id,
+            &record_id,
             &create_by.misc_data_props,
             &create_by.props,
-        )?;
+        )
+        .await?;
+        let said = match self.record {
+            Record::Incident => "Incident state created by ",
+            Record::Alert => "Alert state created by ",
+        };
+        let dashboard = &self.feeds.dashboard_url;
+        name_who_changed_state(ctx, dashboard, &mut create_by, &project_id, said).await?;
+        let data = &mut create_by.data;
         let lock = TimelineStateLock::acquire(names.timeline_table, &record_id).await;
         let starts_at = timeline_starts_at(data.get("startsAt"));
         data.insert("startsAt".to_string(), starts_at.clone());
@@ -173,11 +184,14 @@ impl ModelHooks for TimelineHooks {
             data.insert("endsAt".to_string(), ends_at.clone());
         }
         if self.record == Record::Incident {
+            let is_told_by_note =
+                is_told_by_its_note(ctx, names.kind, &project_id, &side_effects).await?;
             decide_subscribers(
                 data,
                 "shouldStatusPageSubscribersBeNotified",
                 "subscriberNotificationStatus",
                 SUBSCRIBERS_SKIPPED_ON_STATE_CHANGE_MESSAGE,
+                is_told_by_note,
             );
         }
         let carried = TimelineCreate {
@@ -193,82 +207,61 @@ impl ModelHooks for TimelineHooks {
         ))
     }
 
-    /// Node's `onCreateSuccess`: the rows either side end where it starts and start where it
-    /// ends, and a row that does not end moves its record to its state - for whoever changed
-    /// it (`StateChangeFollowOn.getEventWriteProps`) - before the record's lock is let go,
-    /// followed by notes/root-cause side effects, on-call updates, linked-alert sync, SLA,
-    /// monitor release, reminders, and activity feeds.
+    /// The row before it ends where it starts, and a row that does not end moves its record to its
+    /// state, for whoever changed it (`StateChangeFollowOn.getEventWriteProps`).
+    async fn on_create_permitted(
+        &self,
+        ctx: HookContext<'_>,
+        on_create: &mut OnCreate,
+    ) -> Result<(), DbError> {
+        move_with_line(ctx, self.record.names().delete_spec(), on_create).await
+    }
+
+    /// Node's `onCreateSuccess`: the record's lock is let go, followed by notes/root-cause side
+    /// effects, on-call updates, linked-alert sync, SLA, monitor release, reminders, and activity
+    /// feeds.
     async fn on_create_success(
         &self,
         ctx: HookContext<'_>,
         on_create: &mut OnCreate,
-        created: PgRow,
+        mut created: PgRow,
     ) -> Result<PgRow, DbError> {
         let names = self.record.names();
-        let held = on_create.carry_forward.take::<TimelineCreate>();
-        let state_before = held
-            .as_ref()
-            .and_then(|held| held.state_before(names.timeline_state_keys[0]));
-        let has_state_after = held.as_ref().is_some_and(|held| held.after.is_some());
-        let timelines = table(names.timeline_table)?;
-        let root = InteractionProps::root();
-        let value_of = |column: &str| created.get(column).cloned().unwrap_or(Value::Null);
-        let by_id = |row: &PgRow| object([("_id", json!(id_of(row, "_id")))]);
-        let had_before = matches!(
-            &held,
-            Some(TimelineCreate {
-                before: Some(_),
-                ..
-            })
-        );
-        if let Some(TimelineCreate {
-            before: Some(before),
-            after,
-            ..
-        }) = &held
-        {
-            let ends = object([("endsAt", value_of("startsAt"))]);
-            ctx.service
-                .update_one_by(timelines, by_id(before), ends, &root)
-                .await?;
-            if let Some(after) = after {
-                let starts = object([("startsAt", value_of("endsAt"))]);
-                ctx.service
-                    .update_one_by(timelines, by_id(after), starts, &root)
-                    .await?;
+        let held = match on_create.carry_forward.take::<TimelineCreate>() {
+            Some(held) => Some(held),
+            None => {
+                let by = &on_create.create_by.props;
+                go_on_with_line(ctx, names.delete_spec(), &mut created, by).await?
             }
-        }
+        };
+        let Some(held) = held else {
+            return Ok(created);
+        };
         let [state_column, _] = names.timeline_state_keys;
+        let state_before = held.state_before(state_column);
+        let has_state_after = held.after.is_some();
+        let had_before = held.before.is_some();
         let rec_id_str = id_of(&created, names.record_column);
         let state_id_str = id_of(&created, state_column);
         let proj_id_str = id_of(&created, "projectId");
         let is_current = !is_set(&created, "endsAt");
-        if is_current {
-            let record = object([("_id", json!(&rec_id_str))]);
-            let state = object([(names.state_keys[0], json!(&state_id_str))]);
-            let props = follow_on_props(&on_create.create_by.props);
-            ctx.service
-                .update_one_by(table(names.table)?, record, state, &props)
-                .await?;
-        }
 
         // Let go of before the follow-ups, so that what they write (linked alerts, notes, SLAs,
         // monitors) never waits for it.
-        let side_effects = if let Some(carried) = held {
-            carried.lock.release().await;
-            carried.side_effects
-        } else {
-            StateTransitionSideEffects::default()
-        };
+        held.lock.release().await;
+        let side_effects = held.side_effects;
 
-        let is_root_cause_written = lifecycle::apply_state_change_side_effects(
+        let unsaved = lifecycle::apply_state_change_side_effects(
             ctx,
-            names.kind,
-            &proj_id_str,
-            &rec_id_str,
-            created.get("startsAt"),
-            &on_create.create_by.props,
-            &side_effects,
+            lifecycle::SavedStateChange {
+                kind: names.kind,
+                project_id: &proj_id_str,
+                record_id: &rec_id_str,
+                state_id: &state_id_str,
+                row: &created,
+                create_by: &on_create.create_by,
+                effects: &side_effects,
+            },
         )
         .await;
         let grading = lifecycle::ResolveGrading {
@@ -277,8 +270,9 @@ impl ModelHooks for TimelineHooks {
             written_root_cause: side_effects
                 .written_root_cause
                 .clone()
-                .filter(|_| is_root_cause_written),
+                .filter(|_| !unsaved.has(lifecycle::Part::RootCause)),
         };
+        on_create.shortfall = unsaved.into_answer();
 
         let mut incident_stage = lifecycle::IncidentStage::default();
         if is_current {
@@ -293,29 +287,28 @@ impl ModelHooks for TimelineHooks {
                     Record::Incident => TriggeredRecordKind::Incident,
                     Record::Alert => TriggeredRecordKind::Alert,
                 };
-                if let Err(err) = on_record_state_changed(
-                    pool,
-                    Some(run_feed(pool, ctx, &self.feeds, self.cache.as_deref())),
-                    RecordStateChange {
-                        kind,
-                        project_id: proj_uuid,
-                        record_id: rec_uuid,
-                        state_id: state_uuid,
-                        previous_state_id: state_before
-                            .as_deref()
-                            .and_then(|id| Uuid::parse_str(id).ok()),
-                    },
-                    Utc::now(),
-                )
-                .await
-                {
-                    tracing::error!(
+                let change = RecordStateChange {
+                    kind,
+                    project_id: proj_uuid,
+                    record_id: rec_uuid,
+                    state_id: state_uuid,
+                    previous_state_id: state_before
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                    changed_by_user_id: changed_by(&created, &on_create.create_by.props),
+                };
+                let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+                match on_record_state_changed(pool, Some(feed), change, Utc::now()).await {
+                    Ok(true) => self.run_starter.answer_pages(change).await,
+                    Ok(false) => {}
+                    Err(err) => tracing::error!(
                         record_id = %rec_uuid,
                         project_id = %proj_uuid,
                         error = %err,
                         "Failed to update on-call runs on state change"
-                    );
+                    ),
                 }
+                self.run_starter.acknowledge_episodes_in_background(change);
 
                 match self.record {
                     Record::Incident => {
@@ -328,7 +321,7 @@ impl ModelHooks for TimelineHooks {
                                 new_state_id: state_uuid,
                                 starts_at,
                                 had_before,
-                                actor_user_id: on_create.create_by.props.user_id.as_deref(),
+                                changed_by_user_id: change.changed_by_user_id,
                                 checked_monitor: checked_monitor(&on_create.create_by),
                                 grading: &grading,
                             },
@@ -355,15 +348,20 @@ impl ModelHooks for TimelineHooks {
             props: &on_create.create_by.props,
             members_moved: 0,
         };
-        let posted_as = feeds::tell_state_changed(
-            ctx,
-            &self.feeds,
-            self.postgres.as_ref(),
-            &on_create.create_by.misc_data_props,
-            &id_of(&created, "_id"),
-            &change,
-        )
-        .await;
+        let is_told = is_told_already(ctx, &self.feeds, on_create, &created, &change).await?;
+        let posted_as = if is_told {
+            None
+        } else {
+            feeds::tell_state_changed(
+                ctx,
+                &self.feeds,
+                self.postgres.as_ref(),
+                &on_create.create_by.misc_data_props,
+                &id_of(&created, "_id"),
+                &change,
+            )
+            .await
+        };
         let ws_record_for_calls = change.record.clone();
         let by = TakenAlongBy {
             record: change.record,
@@ -406,7 +404,8 @@ impl ModelHooks for TimelineHooks {
         // When `!had_before` no neighbour row was updated, so emit the initial measurement &
         // analytics refresh here; when `had_before` is true, the neighbour update triggers
         // `on_update_success` which emits the refresh once (matching Node `if (!movedANeighbour)`).
-        if !had_before {
+        // A create that is gone on with may have found nothing to update.
+        if !had_before || on_create.resumed.is_some() {
             if let (Ok(proj_uuid), Ok(rec_uuid)) =
                 (Uuid::parse_str(&proj_id_str), Uuid::parse_str(&rec_id_str))
             {
@@ -499,22 +498,7 @@ impl ModelHooks for TimelineHooks {
         ctx: HookContext<'_>,
         delete_by: DeleteBy,
     ) -> Result<OnDelete, DbError> {
-        let names = self.record.names();
-        timeline_on_before_delete(
-            ctx,
-            delete_by,
-            TimelineDeleteSpec {
-                timeline_table: names.timeline_table,
-                record_column: names.record_column,
-                state_column: names.timeline_state_keys[0],
-                parent_table: names.table,
-                parent_state_column: names.state_keys[0],
-                state_table: Some(names.state_table),
-                kind: names.kind,
-                updates_resolved_at: false,
-            },
-        )
-        .await
+        timeline_on_before_delete(ctx, delete_by, self.record.names().delete_spec()).await
     }
 
     async fn on_delete_success(
@@ -523,21 +507,11 @@ impl ModelHooks for TimelineHooks {
         on_delete: &mut OnDelete,
         deleted_ids: &[Uuid],
     ) -> Result<(), DbError> {
-        let names = self.record.names();
         let deleted = timeline_on_delete_success(
             ctx,
             on_delete,
             deleted_ids,
-            TimelineDeleteSpec {
-                timeline_table: names.timeline_table,
-                record_column: names.record_column,
-                state_column: names.timeline_state_keys[0],
-                parent_table: names.table,
-                parent_state_column: names.state_keys[0],
-                state_table: Some(names.state_table),
-                kind: names.kind,
-                updates_resolved_at: false,
-            },
+            self.record.names().delete_spec(),
         )
         .await?;
         if let Some(deleted) = deleted {
@@ -620,11 +594,14 @@ impl ModelHooks for ScheduledMaintenanceStateTimelineHooks {
 
         let project_id = project_of(data, create_by.props.tenant_id.as_deref()).unwrap_or_default();
         let side_effects = lifecycle::extract_and_check_state_change_side_effects(
+            ctx,
             StateTimelineRecordKind::ScheduledMaintenance,
             &project_id,
+            &scheduled_maintenance_id,
             &create_by.misc_data_props,
             &create_by.props,
-        )?;
+        )
+        .await?;
         let lock = TimelineStateLock::acquire(
             "ScheduledMaintenanceStateTimeline",
             &scheduled_maintenance_id,
@@ -702,11 +679,14 @@ impl ModelHooks for ScheduledMaintenanceStateTimelineHooks {
             data.insert("endsAt".to_string(), ends_at.clone());
         }
 
+        let kind = StateTimelineRecordKind::ScheduledMaintenance;
+        let is_told_by_note = is_told_by_its_note(ctx, kind, &project_id, &side_effects).await?;
         decide_subscribers(
             data,
             "shouldStatusPageSubscribersBeNotified",
             "subscriberNotificationStatus",
             SUBSCRIBERS_SKIPPED_ON_SCHEDULED_MAINTENANCE_STATE_CHANGE_MESSAGE,
+            is_told_by_note,
         );
 
         let carried = TimelineCreate {
@@ -722,59 +702,40 @@ impl ModelHooks for ScheduledMaintenanceStateTimelineHooks {
         ))
     }
 
+    async fn on_create_permitted(
+        &self,
+        ctx: HookContext<'_>,
+        on_create: &mut OnCreate,
+    ) -> Result<(), DbError> {
+        move_with_line(ctx, SCHEDULED_MAINTENANCE_DELETE_SPEC, on_create).await
+    }
+
     async fn on_create_success(
         &self,
         ctx: HookContext<'_>,
         on_create: &mut OnCreate,
-        created: PgRow,
+        mut created: PgRow,
     ) -> Result<PgRow, DbError> {
-        let held = on_create.carry_forward.take::<TimelineCreate>();
-        let state_before = held
-            .as_ref()
-            .and_then(|held| held.state_before("scheduledMaintenanceStateId"));
-        let has_state_after = held.as_ref().is_some_and(|held| held.after.is_some());
-        let timelines = table("ScheduledMaintenanceStateTimeline")?;
-        let root = InteractionProps::root();
-        let value_of = |column: &str| created.get(column).cloned().unwrap_or(Value::Null);
-        let by_id = |row: &PgRow| object([("_id", json!(id_of(row, "_id")))]);
-
-        let had_before = matches!(
-            &held,
-            Some(TimelineCreate {
-                before: Some(_),
-                ..
-            })
-        );
-        if let Some(TimelineCreate {
-            before: Some(before),
-            after,
-            ..
-        }) = &held
-        {
-            let ends = object([("endsAt", value_of("startsAt"))]);
-            ctx.service
-                .update_one_by(timelines, by_id(before), ends, &root)
-                .await?;
-            if let Some(after) = after {
-                let starts = object([("startsAt", value_of("endsAt"))]);
-                ctx.service
-                    .update_one_by(timelines, by_id(after), starts, &root)
-                    .await?;
+        let held = match on_create.carry_forward.take::<TimelineCreate>() {
+            Some(held) => Some(held),
+            None => {
+                let (spec, by) = (
+                    SCHEDULED_MAINTENANCE_DELETE_SPEC,
+                    &on_create.create_by.props,
+                );
+                go_on_with_line(ctx, spec, &mut created, by).await?
             }
-        }
-
+        };
+        let Some(held) = held else {
+            return Ok(created);
+        };
+        let state_before = held.state_before("scheduledMaintenanceStateId");
+        let has_state_after = held.after.is_some();
+        let had_before = held.before.is_some();
         let maint_id = id_of(&created, "scheduledMaintenanceId");
         let state_id = id_of(&created, "scheduledMaintenanceStateId");
         let project_id = id_of(&created, "projectId");
         let is_current = !is_set(&created, "endsAt");
-        if is_current {
-            let record = object([("_id", json!(&maint_id))]);
-            let state = object([("currentScheduledMaintenanceStateId", json!(&state_id))]);
-            let props = follow_on_props(&on_create.create_by.props);
-            ctx.service
-                .update_one_by(table("ScheduledMaintenance")?, record, state, &props)
-                .await?;
-        }
         if !project_id.is_empty() {
             invalidate_maintenance_suppression_projects(
                 self.cache.as_ref(),
@@ -783,23 +744,23 @@ impl ModelHooks for ScheduledMaintenanceStateTimelineHooks {
             .await;
         }
 
-        let side_effects = if let Some(carried) = held {
-            carried.lock.release().await;
-            carried.side_effects
-        } else {
-            StateTransitionSideEffects::default()
-        };
+        held.lock.release().await;
+        let side_effects = held.side_effects;
 
-        lifecycle::apply_state_change_side_effects(
+        let unsaved = lifecycle::apply_state_change_side_effects(
             ctx,
-            StateTimelineRecordKind::ScheduledMaintenance,
-            &project_id,
-            &maint_id,
-            created.get("startsAt"),
-            &on_create.create_by.props,
-            &side_effects,
+            lifecycle::SavedStateChange {
+                kind: StateTimelineRecordKind::ScheduledMaintenance,
+                project_id: &project_id,
+                record_id: &maint_id,
+                state_id: &state_id,
+                row: &created,
+                create_by: &on_create.create_by,
+                effects: &side_effects,
+            },
         )
         .await;
+        on_create.shortfall = unsaved.into_answer();
 
         if is_current {
             if let (Some(ref pool), Ok(proj_uuid), Ok(event_id), Ok(state_id), Ok(timeline_id)) = (
@@ -837,7 +798,9 @@ impl ModelHooks for ScheduledMaintenanceStateTimelineHooks {
             props: &on_create.create_by.props,
             members_moved: 0,
         };
-        self.feeds.tell_state_changed(ctx.service, change).await;
+        if !is_told_already(ctx, &self.feeds, on_create, &created, &change).await? {
+            self.feeds.tell_state_changed(ctx.service, change).await;
+        }
         // Notify followers of any public form request tied to this scheduled maintenance when its
         // current state moves — never on its initial state (`A4-T3-02`).
         if is_current
@@ -850,7 +813,7 @@ impl ModelHooks for ScheduledMaintenanceStateTimelineHooks {
                 .notify_state_change(&project_id, "ScheduledMaintenance", &maint_id, &state_id)
                 .await;
         }
-        if !had_before {
+        if !had_before || on_create.resumed.is_some() {
             if let (Ok(proj_uuid), Ok(ev_uuid)) =
                 (Uuid::parse_str(&project_id), Uuid::parse_str(&maint_id))
             {

@@ -1,15 +1,18 @@
 //! The settings one SMS or call goes out on, through a provider that is not Twilio.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::twiml_speech::prompt_timeout_seconds;
 use super::{
-    GatewayActionLinks, ProviderSettings, TelephonyProviderKind, TwimlStep,
-    TWILIO_CALLBACK_RETRY_FRAGMENT,
+    CallSentence, GatewayActionLinks, GatewayInLanguage, ProviderSettings, TelephonyProviderKind,
+    TwimlStep, TWILIO_CALLBACK_RETRY_FRAGMENT,
 };
 use crate::delivery_reports::with_provider_config;
+use crate::installation_brand::InstallationBrand;
 use crate::router::alt_callbacks::{alt_provider_status_callback_url, pressed_key_url};
 use crate::smpp_snpp::{SmppSettings, SnppSettings, DEFAULT_SMPP_PORT, DEFAULT_SNPP_PORT};
 
@@ -36,6 +39,15 @@ pub struct AlternativeCallGather {
 }
 
 impl AlternativeCallGather {
+    /// The question with the installation's name in what it says.
+    pub(crate) fn in_the_name_of(mut self, brand: &InstallationBrand) -> Self {
+        let said = [&mut self.intro_message, &mut self.no_input_message];
+        for said in said.into_iter().flatten() {
+            *said = brand.text(said).into_owned();
+        }
+        self
+    }
+
     /// The question a call that says `steps` asks, when it waits for a key.
     pub fn of(steps: &[TwimlStep]) -> Option<Self> {
         steps.iter().find_map(|step| match step {
@@ -52,6 +64,23 @@ impl AlternativeCallGather {
                 intro_message: (!intro_message.trim().is_empty()).then(|| intro_message.clone()),
                 no_input_message: no_input_message.clone(),
             }),
+            // These providers read out one text, so the question comes behind all that is said.
+            TwimlStep::SayAndAsk {
+                sentences,
+                question,
+                action_url,
+                timeout_seconds,
+                no_input_message,
+            } => {
+                let said = CallSentence::in_one_text(sentences);
+                Some(Self {
+                    num_digits: 1,
+                    timeout_seconds: *timeout_seconds,
+                    action_url: (!action_url.trim().is_empty()).then(|| action_url.clone()),
+                    intro_message: Some(format!("{said} {question}")),
+                    no_input_message: Some(no_input_message.clone()),
+                })
+            }
             _ => None,
         })
     }
@@ -104,6 +133,8 @@ pub struct MessageAbout {
     pub is_sensitive: bool,
     /// The pages that acknowledge, escalate and resolve it.
     pub links: Option<GatewayActionLinks>,
+    /// What a call says in the language of the person it calls, when that is not English.
+    pub in_language: Option<GatewayInLanguage>,
 }
 
 /// One SMS or call, for the settings to be made ready for it
@@ -119,6 +150,8 @@ pub struct OutgoingMessage<'a> {
     /// What a call says, step by step, and in which language.
     pub steps: &'a [TwimlStep],
     pub language: &'a str,
+    /// Whether the provider of a call is to say if voicemail answered it, which it may charge for.
+    pub detects_voicemail: bool,
 }
 
 /// Configuration for dispatching through any alternative telephony provider.
@@ -154,6 +187,8 @@ pub struct AlternativeProviderConfig {
     pub call_id: Option<String>,
     /// Optional structured DTMF keypad gather settings (`A4-T3-16`).
     pub dtmf_gather: Option<AlternativeCallGather>,
+    /// Whether Telnyx, Vonage and Plivo report if voicemail answered the call.
+    pub detects_voicemail: bool,
     /// Optional per-project SIP PBX override (`{ pbxHost, pbxPort, transport, domain, username, password, fromNumber }`).
     pub sip_override: Option<Value>,
     /// How long, in milliseconds, a server the settings name is waited for.
@@ -189,6 +224,7 @@ impl Default for AlternativeProviderConfig {
             use_tls: false,
             call_id: None,
             dtmf_gather: None,
+            detects_voicemail: false,
             sip_override: None,
             timeout_ms: None,
             custom_ca_pem: None,
@@ -218,6 +254,7 @@ impl std::fmt::Debug for AlternativeProviderConfig {
             .field("use_tls", &self.use_tls)
             .field("call_id", &self.call_id)
             .field("has_status_callback", &self.status_callback_url.is_some())
+            .field("detects_voicemail", &self.detects_voicemail)
             .field("has_sip_override", &self.sip_override.is_some())
             .field("timeout_ms", &self.timeout_ms)
             .field("has_custom_ca_pem", &self.custom_ca_pem.is_some())
@@ -389,6 +426,7 @@ impl AlternativeProviderConfig {
                 ))
             });
         }
+        self.detects_voicemail = message.detects_voicemail && is_call;
         self.about = message.about;
         // The providers speak English when they are told no language.
         let language = message.language.trim();
@@ -413,6 +451,21 @@ impl AlternativeProviderConfig {
         }
         self.call_id = Some(log_id);
         self
+    }
+
+    /// These settings with the installation's name in all that they have a call say.
+    pub(super) fn in_the_name_of(&self, brand: &InstallationBrand) -> Cow<'_, Self> {
+        let says_nothing = self.dtmf_gather.is_none() && self.about.in_language.is_none();
+        if says_nothing || brand.product_name.is_none() {
+            return Cow::Borrowed(self);
+        }
+        let mut named = self.clone();
+        let asked = named.dtmf_gather.take();
+        named.dtmf_gather = asked.map(|asked| asked.in_the_name_of(brand));
+        if let Some(call) = &mut named.about.in_language {
+            call.message = brand.text(&call.message).into_owned();
+        }
+        Cow::Owned(named)
     }
 
     /// The account messages go out on, by a name of its own.
@@ -571,6 +624,43 @@ mod tests {
                 action_url: Some("https://oneuptime.example.com/gather".to_owned()),
                 intro_message: Some("Press 1 to acknowledge".to_owned()),
                 no_input_message: Some("Goodbye".to_owned()),
+            })
+        );
+    }
+
+    /// They read one text out, so the question follows all that is said.
+    #[test]
+    fn other_providers_are_given_a_page_and_its_question_as_one_text() {
+        let sentence = |text: &str| CallSentence {
+            text: text.to_owned(),
+            ..CallSentence::default()
+        };
+        let page = TwimlStep::SayAndAsk {
+            sentences: vec![
+                sentence("A new incident has been created: INC-42."),
+                CallSentence {
+                    is_after_question: true,
+                    is_repeated: true,
+                    ..sentence(" Checkout is down. ")
+                },
+                sentence(" "),
+            ],
+            question: "Press 1 to acknowledge.".to_owned(),
+            action_url: "https://oneuptime.example.com/gather".to_owned(),
+            timeout_seconds: 10,
+            no_input_message: "You did not press a key.".to_owned(),
+        };
+        assert_eq!(
+            AlternativeCallGather::of(&[page]),
+            Some(AlternativeCallGather {
+                num_digits: 1,
+                timeout_seconds: 10,
+                action_url: Some("https://oneuptime.example.com/gather".to_owned()),
+                intro_message: Some(
+                    "A new incident has been created: INC-42. Checkout is down. Press 1 to acknowledge."
+                        .to_owned()
+                ),
+                no_input_message: Some("You did not press a key.".to_owned()),
             })
         );
     }

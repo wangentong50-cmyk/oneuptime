@@ -20,6 +20,7 @@ use super::{
     arg_string, create_permissions, ActionFailure, ActionResult, PlannedCall, Prepared,
     SetupAction, SetupActionContext, SetupRefusal, ToolRefusal,
 };
+use crate::tool_serialize::{serialize_rows, HIDE_ALL};
 
 /// The tool's name (`PUBLISH_STATUS_PAGE_TOOL_NAME`).
 pub const PUBLISH_STATUS_PAGE: &str = "publish_status_page";
@@ -468,7 +469,9 @@ impl SetupAction for PublishStatusPage {
                 description,
                 named_arguments: vec!["name".to_string()],
                 described_arguments: vec!["monitors".to_string()],
+                ..CardWords::default()
             },
+            not_run_without_approval: None,
         }
     }
 
@@ -638,6 +641,7 @@ impl SetupAction for PublishStatusPage {
                     .map(|(monitor, _)| monitor.name.as_str())
                     .collect::<Vec<_>>(),
             )),
+            record_seen: None,
         })
     }
 }
@@ -850,6 +854,7 @@ impl SetupAction for AddMonitorsToStatusPage {
             return Prepared {
                 arguments: args,
                 words: CardWords::default(),
+                not_run_without_approval: None,
             };
         };
         let mut description = Vec::new();
@@ -948,7 +953,9 @@ impl SetupAction for AddMonitorsToStatusPage {
                 description,
                 named_arguments,
                 described_arguments: vec!["monitors".to_string()],
+                ..CardWords::default()
             },
+            not_run_without_approval: None,
         }
     }
 
@@ -1012,25 +1019,15 @@ impl SetupAction for AddMonitorsToStatusPage {
                 .join(", ")
         };
         let name = status_page.name.clone();
-        let mut row = vec![
-            format!("id={}", status_page.id),
-            format!("name={name}"),
-            format!("added={}", quoted(&result.added)),
+        let failed = result.failed.iter();
+        let failed = failed.map(|(monitor, reason)| format!("{} ({reason})", monitor.name));
+        let row = vec![
+            ("id", json!(status_page.id)),
+            ("name", json!(name)),
+            ("added", json!(quoted(&result.added))),
+            ("alreadyShown", json!(quoted(&result.already_shown))),
+            ("notAdded", json!(failed.collect::<Vec<_>>().join("; "))),
         ];
-        if !result.already_shown.is_empty() {
-            row.push(format!("alreadyShown={}", quoted(&result.already_shown)));
-        }
-        if !result.failed.is_empty() {
-            row.push(format!(
-                "notAdded={}",
-                result
-                    .failed
-                    .iter()
-                    .map(|(monitor, reason)| format!("{} ({reason})", monitor.name))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ));
-        }
         let headline = if result.added.is_empty() {
             format!("Nothing was added to the status page \"{name}\".")
         } else {
@@ -1098,8 +1095,8 @@ impl SetupAction for AddMonitorsToStatusPage {
         };
         Ok(ActionResult {
             text_for_llm: format!(
-                "{headline}{already}{not_added}{not_found}\n- {}",
-                row.join(" | ")
+                "{headline}{already}{not_added}{not_found}\n{}",
+                serialize_rows(&[row], HIDE_ALL).text
             ),
             row_count: 1,
             citation: Sentence::of(
@@ -1122,6 +1119,7 @@ impl SetupAction for AddMonitorsToStatusPage {
                 })),
                 test_page: None,
             }),
+            record_seen: None,
         })
     }
 }

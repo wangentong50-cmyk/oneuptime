@@ -14,7 +14,6 @@ use ou_db_pg::testing::fresh_pool;
 use ou_domain_core::InMemoryCoreStore;
 use ou_monitor::criteria_types::monitor_type;
 use ou_monitor::evaluator::Evaluation;
-use ou_monitor::monitor_log::ClickHouseMonitorLogWriter;
 use ou_monitor::telemetry_monitor::TelemetryMonitorEvaluator;
 use ou_testkit::{TestClickHouseDatabase, TestPgDatabase};
 use serde_json::{json, Value};
@@ -60,12 +59,11 @@ impl Project {
         let seeded = seed_project_fixture(&pool).await?;
         let lock = Arc::new(LocalCacheBackend::new(100));
         let (evaluator, store) = build_evaluator_and_store(&pool, lock)?;
-        let log = ClickHouseMonitorLogWriter::new(clickhouse.clone());
         Ok(Some(Self {
             telemetry: TelemetryMonitorEvaluator::new(
                 pool.clone(),
                 clickhouse.clone(),
-                evaluator.with_monitor_log_writer(Arc::new(log)),
+                evaluator.with_clickhouse(clickhouse.clone()),
             ),
             _databases: (pg_database, ch_database),
             pool,
@@ -195,13 +193,19 @@ impl Project {
 }
 
 /// `count` times, evenly over the five minutes before `end`.
-fn over_five_minutes(end: DateTime<Utc>, count: i32) -> impl Iterator<Item = DateTime<Utc>> {
+pub(super) fn over_five_minutes(
+    end: DateTime<Utc>,
+    count: i32,
+) -> impl Iterator<Item = DateTime<Utc>> {
     let step = ChronoDuration::minutes(5) / count;
     (1..=count).map(move |number| end - step * number)
 }
 
 /// The hour and a half around the time `weeks` ago, five minutes at a time.
-fn around_weeks_ago(now: DateTime<Utc>, weeks: i64) -> impl Iterator<Item = DateTime<Utc>> {
+pub(super) fn around_weeks_ago(
+    now: DateTime<Utc>,
+    weeks: i64,
+) -> impl Iterator<Item = DateTime<Utc>> {
     let last_end = now - ChronoDuration::weeks(weeks) + ChronoDuration::minutes(45);
     (0..18).map(move |number| last_end - ChronoDuration::minutes(5 * number))
 }
@@ -215,7 +219,7 @@ pub(super) fn unusual(check_on: &str, filter_type: &str) -> Value {
 }
 
 /// A metric step over the five minutes before now.
-fn averages_of(service: Uuid, metric: &str, group_by: &[&str]) -> (&'static str, Value) {
+pub(super) fn averages_of(service: Uuid, metric: &str, group_by: &[&str]) -> (&'static str, Value) {
     let config = json!({
         "rollingTime": "Past 5 Minutes",
         "telemetryServiceIds": [service.to_string()],

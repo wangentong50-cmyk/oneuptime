@@ -292,6 +292,8 @@ async fn oncall_api_routes_cover_current_policies_overrides_test_pages_ladders_h
             is_observer_page: true,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         })
         .await;
     let ulog_id = Uuid::new_v4().to_string();
@@ -556,17 +558,22 @@ async fn oncall_api_routes_cover_current_policies_overrides_test_pages_ladders_h
     let (st, v) = send(
         Method::POST,
         "/on-call-readiness/send-setup-reminder".to_string(),
-        Some(json!({"userId": member})),
+        Some(json!({"userIds": [member]})),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "reminder 1={v}");
-    let (st2, _) = send(
+    assert_eq!(v["results"][0]["outcome"], "Sent", "reminder 1={v}");
+    let (st, v) = send(
         Method::POST,
         "/on-call-readiness/send-setup-reminder".to_string(),
-        Some(json!({"userId": member})),
+        Some(json!({"userIds": [member]})),
     )
     .await;
-    assert_eq!(st2, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(st, StatusCode::OK, "reminder 2={v}");
+    assert_eq!(
+        v["results"][0]["outcome"], "SkippedThrottled",
+        "reminder 2={v}"
+    );
 
     let (st, v) = send(
         Method::GET,
@@ -981,6 +988,8 @@ async fn wave10_oncall_api_validation_billing_test_page_and_ladder_edges() {
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         })
         .await;
     let _ = oncall_store
@@ -1012,6 +1021,8 @@ async fn wave10_oncall_api_validation_billing_test_page_and_ladder_edges() {
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         })
         .await;
     for (idx, st) in ["Error", "Not Answered"].iter().enumerate() {

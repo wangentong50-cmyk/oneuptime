@@ -1,6 +1,7 @@
 //! Self-hosted Call & SMS Gateway payload builder, HTTP client, and status callback verification.
 
 use super::*;
+use crate::installation_brand::installation_brand;
 use crate::messaging_push::non_redirecting_client;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ou_http_kit::{sign_oneuptime_webhook, verify_sha256_signature};
@@ -119,13 +120,14 @@ pub fn build_call_and_sms_gateway_payload(input: &GatewayPayloadInput) -> Value 
             "inLanguage": null,
         });
     }
+    let brand = installation_brand();
     let in_language = match (input.event, &input.in_language) {
         (CallAndSmsGatewayEvent::Call, Some(il))
             if !il.language.trim().is_empty() && !il.message.trim().is_empty() =>
         {
             json!({
                 "language": il.language.trim(),
-                "message": fit_gateway_message(&il.message),
+                "message": fit_gateway_message(&brand.text(&il.message)),
             })
         }
         _ => Value::Null,
@@ -142,7 +144,7 @@ pub fn build_call_and_sms_gateway_payload(input: &GatewayPayloadInput) -> Value 
     payload.insert("to".to_owned(), json!(input.to));
     payload.insert(
         "message".to_owned(),
-        Value::from(fit_gateway_message(&input.message)),
+        Value::from(fit_gateway_message(&brand.text(&input.message))),
     );
     payload.insert("isSensitive".to_owned(), Value::from(input.is_sensitive));
     payload.insert(
@@ -234,7 +236,9 @@ impl CallAndSmsGatewayClient {
 
         for attempt in 0..=self.retry_delays.len() {
             if attempt > 0 {
-                tokio::time::sleep(self.retry_delays[attempt - 1]).await;
+                tokio::time::sleep(self.retry_delays[attempt - 1])
+                    .outside()
+                    .await;
             }
             attempts += 1;
             let res = self
@@ -256,7 +260,7 @@ impl CallAndSmsGatewayClient {
                         delivered: true,
                         status_code: Some(code),
                         attempts,
-                        message: format!("Sent to {CALL_AND_SMS_GATEWAY_NAME} (HTTP {code})."),
+                        message: sent_to_gateway(code),
                     };
                 }
                 Ok(resp) => {
@@ -291,6 +295,11 @@ impl CallAndSmsGatewayClient {
             message,
         }
     }
+}
+
+/// That a gateway took a message, by what it answered (`getSentToCallAndSmsGatewayMessage`).
+pub(super) fn sent_to_gateway(status: u16) -> String {
+    format!("Sent to {CALL_AND_SMS_GATEWAY_NAME} (HTTP {status}).")
 }
 
 /// Verifies a dual-lock Call & SMS Gateway status callback: checks BOTH

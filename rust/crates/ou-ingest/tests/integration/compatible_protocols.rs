@@ -1,3 +1,6 @@
+use crate::wave3b_live_clickhouse_protocols::{
+    build_datadog_sketch_proto, build_datadog_traces_agent_proto,
+};
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -417,9 +420,7 @@ async fn datadog_all_14_endpoints_and_root_dd_api_key_guard() -> TestResult {
         .method(Method::POST)
         .uri("/datadog/api/beta/sketches")
         .header("dd-api-key", "dd-key")
-        .body(Body::from(
-            r#"{"sketches":[{"metric":"req.latency","avg":42.0}]}"#,
-        ))?;
+        .body(Body::from(build_datadog_sketch_proto()))?;
     assert_eq!(send(&app, req).await?.0, StatusCode::ACCEPTED);
 
     let req = Request::builder()
@@ -483,7 +484,23 @@ async fn datadog_all_14_endpoints_and_root_dd_api_key_guard() -> TestResult {
     }
 
     // 6. Traces: agent v0.2 + tracer PUT/POST v0.3, v0.4, v0.5 (with Basic/Bearer)
-    let trace_body = r#"[[{"name":"http.request","service":"api","trace_id":101,"span_id":202,"duration":500000}]]"#;
+    let json_traces = r#"[[{"name":"http.request","service":"api","trace_id":101,"span_id":202,"duration":500000}]]"#;
+    // v0.5: a table of texts, and spans of twelve fields that name them by their place in it.
+    let v05_traces = [
+        &[0x92_u8, 0x93, 0xa0, 0xa3][..],
+        b"api",
+        &[0xac],
+        b"http.request",
+        &[
+            0x91, 0x91, 0x9c, 1, 2, 2, 101, 0xcc, 202, 0, 0, 0, 0, 0x80, 0x80, 0,
+        ],
+    ]
+    .concat();
+    let traces_for = |uri: &str| match uri {
+        "/datadog/api/v0.2/traces" => build_datadog_traces_agent_proto(),
+        "/datadog/v0.5/traces" => v05_traces.clone(),
+        _ => json_traces.as_bytes().to_vec(),
+    };
     let basic = format!("Basic {}", BASE64_STD.encode("dd:dd-key"));
     for (method, uri, auth_hdr, auth_val) in [
         (
@@ -513,7 +530,7 @@ async fn datadog_all_14_endpoints_and_root_dd_api_key_guard() -> TestResult {
             .method(method)
             .uri(uri)
             .header(auth_hdr, auth_val)
-            .body(Body::from(trace_body))?;
+            .body(Body::from(traces_for(uri)))?;
         // Node's answers: the Agent's 202, v0.3's "OK", and v0.4/v0.5's
         // sampling rates by service.
         let (status, _, answer) = send(&app, req).await?;
@@ -532,7 +549,7 @@ async fn datadog_all_14_endpoints_and_root_dd_api_key_guard() -> TestResult {
         .method(Method::POST)
         .uri("/datadog/api/v0.2/traces")
         .header("dd-api-key", "dd-key")
-        .body(Body::from(trace_body))?;
+        .body(Body::from(build_datadog_traces_agent_proto()))?;
     assert_eq!(send(&app, req).await?.0, StatusCode::TOO_MANY_REQUESTS);
     Ok(())
 }
@@ -547,7 +564,7 @@ async fn sentry_envelope_and_store_allow_browser_key_and_route_signals() -> Test
 
     // 1. Envelope via X-Sentry-Auth containing exception + transaction + log message
     let exc_item = r#"{"exception":{"values":[{"type":"TypeError","value":"undefined is not a function"}]},"release":"1.2.3","environment":"prod"}"#;
-    let tx_item = r#"{"transaction":"GET /checkout","contexts":{"trace":{"trace_id":"abc","span_id":"def"}},"spans":[{"op":"db"}]}"#;
+    let tx_item = r#"{"transaction":"GET /checkout","contexts":{"trace":{"trace_id":"abc","span_id":"def"}},"spans":[{"span_id":"123","op":"db","start_timestamp":1700000000,"timestamp":1700000001},{"op":"no id, no time"}]}"#;
     let msg_item =
         r#"{"message":{"formatted":"user clicked pay"},"level":"warning","platform":"javascript"}"#;
     let envelope = format!(
@@ -939,36 +956,39 @@ async fn compatible_protocols_edge_cases_and_error_paths() -> TestResult {
         );
     }
     assert_eq!(buf.rows_for_table("LogItemV3").len() - logs_before, 3);
-    // Datadog traces: tracerPayloads object with spans[] using traceId/spanId, and single span object
-    assert_eq!(
-        send(
+    // The Agent's traces are protobuf and v0.5 is MessagePack: anything else is refused.
+    for (uri, body, error) in [
+        (
+            "/datadog/api/v0.2/traces",
+            r#"{"tracerPayloads":[{"spans":[{"traceId":"t1","spanId":"s1","name":"op"}]}]}"#,
+            "The body is not a Datadog AgentPayload protobuf.",
+        ),
+        (
+            "/datadog/v0.4/traces",
+            r#"{"name":"single-span"}"#,
+            "The body is not an array of traces, each an array of spans.",
+        ),
+        (
+            "/datadog/v0.5/traces",
+            r#"{"name":"single-span"}"#,
+            "The body is not a v0.5 payload: [strings, traces], each span an array of 12 fields.",
+        ),
+    ] {
+        let (status, _, answer) = send(
             &app,
             Request::builder()
                 .method(Method::POST)
-                .uri("/datadog/api/v0.2/traces")
+                .uri(uri)
                 .header("dd-api-key", "compat-edge-key")
-                .body(Body::from(
-                    json!({"tracerPayloads": [{"spans": [{"traceId": "t1", "spanId": "s1", "name": "op"}]}]})
-                        .to_string(),
-                ))?,
+                .body(Body::from(body))?,
         )
-        .await?
-        .0,
-        StatusCode::ACCEPTED
-    );
-    assert_eq!(
-        send(
-            &app,
-            Request::builder()
-                .method(Method::POST)
-                .uri("/datadog/v0.5/traces")
-                .header("dd-api-key", "compat-edge-key")
-                .body(Body::from(json!({"name": "single-span"}).to_string()))?,
-        )
-        .await?
-        .0,
-        StatusCode::OK
-    );
+        .await?;
+        assert_eq!(
+            (status, serde_json::from_slice::<Value>(&answer)?),
+            (StatusCode::BAD_REQUEST, json!({ "errors": [error] })),
+            "{uri}"
+        );
+    }
 
     // 5. Sentry edge cases: x-oneuptime-token fallback, auto event_id, malformed item header,
     //    truncated payload, unknown item type, trailing newline
@@ -1443,6 +1463,119 @@ async fn remote_write_refuses_what_node_refuses_and_keeps_the_rest() -> TestResu
     Ok(())
 }
 
+/// One series of remote write 2.0, `up` of the job `api`.
+fn prom_v2_request(samples: &[(f64, i64)]) -> Vec<u8> {
+    let mut series = ProtoWriter::new();
+    series.write_bytes_field(1, &[1, 2, 3, 4]);
+    for (value, ms) in samples {
+        let mut sample = ProtoWriter::new();
+        sample.write_f64_field(1, *value);
+        sample.write_varint_field(2, *ms as u64);
+        series.write_bytes_field(2, &sample.into_bytes());
+    }
+    let mut request = ProtoWriter::new();
+    for symbol in ["", "__name__", "up", "job", "api"] {
+        request.write_string_field(4, symbol);
+    }
+    request.write_bytes_field(5, &series.into_bytes());
+    request.into_bytes()
+}
+
+/// A sender of remote write 2.0 reads in the specification's headers how much was written, and
+/// takes an answer without them for nothing. One that sends another message is told what is read.
+#[tokio::test]
+async fn remote_write_answers_as_its_specification_asks() -> TestResult {
+    let (state, store, buffer, _, _) = TelemetryState::in_memory();
+    store.upsert_key(TelemetryKeyPolicy::server("k1", "proj-1", "prom-key"));
+    let app = compatible::router(state);
+    let t = 1_700_000_000_000;
+    let v1 = prom_request(&[prom_series(&[("__name__", "up")], &[(1.0, t)])]);
+    let v2 = "application/x-protobuf;proto=io.prometheus.write.v2.Request";
+    let reads = "application/x-protobuf;proto=prometheus.WriteRequest, \
+                 application/x-protobuf;proto=io.prometheus.write.v2.Request";
+    let none = ["", "", ""];
+    for (content_type, coding, body, status, written, accepted) in [
+        (
+            v2,
+            "",
+            prom_v2_request(&[(1.0, t), (2.0, t)]),
+            204,
+            ["2", "0", "0"],
+            ["", ""],
+        ),
+        (
+            v2,
+            "",
+            prom_v2_request(&[(1.0, t), (2.0, -1)]),
+            400,
+            ["1", "0", "0"],
+            ["", ""],
+        ),
+        (
+            "application/x-protobuf",
+            "",
+            v1.clone(),
+            204,
+            none,
+            ["", ""],
+        ),
+        (
+            "application/x-protobuf;proto=prometheus.WriteRequest",
+            "",
+            v1.clone(),
+            204,
+            none,
+            ["", ""],
+        ),
+        (
+            "application/x-protobuf;proto=foo.Bar",
+            "",
+            v1.clone(),
+            415,
+            none,
+            [reads, "snappy"],
+        ),
+        (
+            "application/x-protobuf",
+            "lz4",
+            v1,
+            415,
+            none,
+            [reads, "snappy"],
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/prometheus/api/v1/write")
+            .header("authorization", "Bearer prom-key")
+            .header("content-type", content_type)
+            .header("content-encoding", coding)
+            .body(Body::from(body))?;
+        let (answered, headers, _) = send(&app, request).await?;
+        let said = |name: &str| {
+            let value = headers.get(name).and_then(|value| value.to_str().ok());
+            value.unwrap_or("").to_string()
+        };
+        let counts = ["samples", "histograms", "exemplars"]
+            .map(|what| said(&format!("x-prometheus-remote-write-{what}-written")));
+        assert_eq!(
+            (
+                answered.as_u16(),
+                counts,
+                [said("accept"), said("accept-encoding")]
+            ),
+            (
+                status,
+                written.map(str::to_string),
+                accepted.map(str::to_string)
+            ),
+            "{content_type} {coding}"
+        );
+    }
+    assert_eq!(buffer.rows_for_table("MetricItemV3").len(), 5);
+    Ok(())
+}
+
 #[tokio::test]
 async fn loki_pushes_are_read_as_node_reads_them() -> TestResult {
     let (state, store, buffer, _, _) = TelemetryState::in_memory();
@@ -1776,10 +1909,12 @@ async fn datadog_series_are_read_as_node_reads_them() -> TestResult {
         json!({"status": "ok"})
     );
     let rows = buffer.rows_for_table("MetricItemV3");
-    let points: Vec<(&str, f64)> = rows
+    let mut points: Vec<(&str, f64)> = rows
         .iter()
         .filter_map(|r| Some((r["name"].as_str()?, r["value"].as_f64()?)))
         .collect();
+    // Each series keeps its order; which of the two comes first says nothing.
+    points.sort_by_key(|(name, _)| *name);
     assert_eq!(
         points,
         [
@@ -1824,8 +1959,13 @@ async fn datadog_series_are_read_as_node_reads_them() -> TestResult {
     }
     assert_eq!(
         user_attrs(&rows[0]["attributes"]),
-        json!({"host.name": "h1", "env": "prod,dev", "team": "core", "datadog.tags": "bare,:x"})
+        json!({"env": "prod,dev", "team": "core", "datadog.tags": "bare,:x"})
     );
+    let from = |row: &Value| {
+        ["host.name", "deployment.environment.name"]
+            .map(|name| row["attributes"][format!("resource.{name}")].clone())
+    };
+    assert_eq!(from(&rows[0]), [json!("h1"), json!("prod")]);
     assert_eq!(
         user_attrs(&rows[6]["attributes"]),
         json!({"a": "1,2", "datadog.tags": "b"})
@@ -1859,8 +1999,9 @@ async fn datadog_series_are_read_as_node_reads_them() -> TestResult {
     );
     assert_eq!(
         user_attrs(&v2_rows[0]["attributes"]),
-        json!({"host.name": "h2", "tier": "web"})
+        json!({"device": "sda", "tier": "web"})
     );
+    assert_eq!(from(&v2_rows[0]), [json!("h2"), Value::Null]);
 
     // A bare array of series is read too; anything else is refused as Node
     // refuses it, with {"errors": [...]}.
@@ -1896,10 +2037,8 @@ async fn datadog_series_are_read_as_node_reads_them() -> TestResult {
 }
 
 #[tokio::test]
-async fn datadog_trace_batches_that_are_not_json_are_answered_and_not_stored() -> TestResult {
-    // Tracers send msgpack (here an array of one empty trace); Node decodes
-    // it, Rust does not yet (handle_datadog_traces says so): the batch is
-    // answered as taken, and nothing of it is stored.
+async fn a_datadog_trace_without_spans_is_answered_and_stores_nothing() -> TestResult {
+    // An array of one empty trace, in the MessagePack tracers send.
     let (state, store, buffer, _, _) = TelemetryState::in_memory();
     store.upsert_key(TelemetryKeyPolicy::server("k1", "proj-1", "dd-key"));
     let app = compatible::router(state);
@@ -1919,24 +2058,27 @@ async fn datadog_trace_batches_that_are_not_json_are_answered_and_not_stored() -
 }
 
 #[tokio::test]
-async fn datadog_sketches_that_are_not_json_store_nothing() -> TestResult {
+async fn datadog_sketches_are_read_as_protobuf() -> TestResult {
     let (state, store, buffer, _, _) = TelemetryState::in_memory();
     store.upsert_key(TelemetryKeyPolicy::server("k1", "proj-1", "dd-key"));
     let app = compatible::router(state);
 
-    // The Agent's sketches are protobuf, which is not read yet
-    // (datadog_sketches says so): answered as taken, nothing stored.
-    for body in [vec![0x0a_u8, 0x00], br#"{"other":[]}"#.to_vec()] {
+    // A sketch without a name is none; what is no protobuf is refused.
+    let refusal = r#"{"errors":["The body is not a Datadog SketchPayload protobuf."]}"#;
+    for (body, expected) in [
+        (vec![0x0a_u8, 0x00], (StatusCode::ACCEPTED, "{}")),
+        (
+            br#"{"sketches":[{"metric":"req.latency","avg":42.0}]}"#.to_vec(),
+            (StatusCode::BAD_REQUEST, refusal),
+        ),
+    ] {
         let req = Request::builder()
             .method(Method::POST)
             .uri("/datadog/api/beta/sketches")
             .header("dd-api-key", "dd-key")
             .body(Body::from(body))?;
         let (status, _, answer) = send(&app, req).await?;
-        assert_eq!(
-            (status, answer.as_slice()),
-            (StatusCode::ACCEPTED, &b"{}"[..])
-        );
+        assert_eq!((status, String::from_utf8(answer)?.as_str()), expected);
     }
     assert!(buffer.rows_for_table("MetricItemV3").is_empty());
     Ok(())
@@ -2563,11 +2705,12 @@ async fn a4_t4_14_sentry_envelope_translates_span_profile_and_profile_chunk_item
                 "trace_id": trace_id,
                 "span_id": "9988776655443322",
                 "parent_span_id": root_span_id,
-                "op": "cache.get",
-                "description": "GET cart:42",
-                "status": "internal_error",
+                "name": "GET cart:42",
+                "status": "error",
+                "is_segment": false,
                 "start_timestamp": 1_772_366_400.26,
-                "timestamp": 1_772_366_400.30
+                "end_timestamp": 1_772_366_400.30,
+                "attributes": { "sentry.op": { "type": "string", "value": "cache.get" } }
             }
         ]
     });
@@ -2674,7 +2817,7 @@ async fn a4_t4_14_sentry_envelope_translates_span_profile_and_profile_chunk_item
                 })
         })
         .ok_or("v2 profile_chunk sample row")?;
-    assert_eq!(v2_row["frameTypes"], json!(["python"]));
+    assert_eq!(v2_row["frameTypes"], json!(["cpython"]));
     assert!(
         v2_row["value"].as_i64().unwrap_or(0) > 0,
         "profile_chunk sample must have positive interval value: {v2_row}"

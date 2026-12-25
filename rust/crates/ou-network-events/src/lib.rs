@@ -14,18 +14,22 @@
 //! - [`attribute`]: the attributes an event is stored with.
 //! - [`device_vendor`]: who made a network device, as the syslog parsers read it.
 //! - [`log`]: a log completed as a network event (`markNetworkEvent`).
+//! - [`own_mac`]: which of its interfaces' MAC addresses a device is known by.
 //! - [`snmp_trap`]: the standard SNMP traps (linkDown, linkUp, coldStart, warmStart) as events.
 //! - [`rmon_alarm`]: the traps of a switch's own thresholds, and the counters they are about.
 //! - [`syslog`]: a syslog message's own format read, and the event it is named.
+//! - [`vendor_health_template`]: which OIDs and tables tell of the health of a maker's device.
 
 pub mod attribute;
 pub mod device_vendor;
 pub mod event_type;
 pub mod log;
+pub mod own_mac;
 pub mod rmon_alarm;
 pub mod snmp_trap;
 pub mod syslog;
 pub mod text;
+pub mod vendor_health_template;
 
 pub use attribute::{
     NetworkEventAttribute, MAX_NETWORK_EVENT_MESSAGE_LENGTH, MAX_NETWORK_EVENT_SUBJECT_LENGTH,

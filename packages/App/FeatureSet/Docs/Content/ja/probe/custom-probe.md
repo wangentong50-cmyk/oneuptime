@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## プローブを更新する
 
 プローブは、起動したイメージのリリースを実行します。更新するには、同じプローブ ID とキーで、OneUptime が動かしているリリースのイメージ `oneuptime/probe:{{PROBE_IMAGE_TAG}}` からもう一度起動します。`oneuptime/probe:release` イメージは常に最新のリリースで、セルフホストの OneUptime より新しいことがあります。
@@ -636,7 +647,7 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 
 コンテナー内では、ホストネットワークを使うか公開しない限り、ポートに他のマシンから届くことはありません。
 
-Syslog レシーバーが転送するメッセージは 1 分あたり最大 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` 件 (既定値は `600`) です。それを超えても、ネットワークイベントとして読み取ったメッセージはさらに同じ数まで転送し、残りは破棄して、破棄した件数をログに出します。
+Syslog レシーバーが転送するメッセージは 1 分あたり最大 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` 件 (既定値は `600`) です。それを超えても、その 10 分の 1 未満しか送っていないデバイスのメッセージはさらに同じ数まで、ネットワークイベントとして読み取ったメッセージもさらに同じ数まで転送します。残りは破棄して、破棄した件数と最も多く送ったアドレスをログに出します。
 
 OneUptime に接続できない間は、プローブが OneUptime より先に起動した場合も含めて、プローブは届いた SNMP トラップ、Syslog メッセージ、フローレコードを保持し、OneUptime が応答すると古いものから順に送信します。保持するのは最大でトラップ 2,000 件、メッセージ 5,000 件、フローレコード 15,000 件で、サイズが大きい場合はこれより少なくなります。それを超えると最も古いものから破棄し、破棄した件数をログに出します。これらはプローブのメモリにしかないため、プローブを再起動すると失われます。
 
@@ -653,11 +664,11 @@ OneUptime に接続できない間は、プローブが OneUptime より先に�
 :::steps
 #### 起動時に出力される環境ブロックを読む
 
-どのプローブも起動時に、使用している OneUptime の URL、リクエストの期限、プロキシの設定、継承した DNS リゾルバー、Node と OS のバージョン、TLS の検証を無効にしているかどうかを含む JSON ブロックを一つ表示します。プローブのページの **起動時の設定** にも表示されます。問題を報告するときは、必ずこのブロックを含めてください。
+どのプローブも起動時に、 `Settings of this probe` で始まる 1 行に自分の設定を表示します。使用している OneUptime の URL、リクエストの期限、プロキシの設定、継承した DNS リゾルバー、プローブのバージョン、動作している OS が含まれます。プローブのページの **起動時の設定** にも表示されます。問題を報告するときは、必ずこの設定を含めてください。
 
 #### 失敗レポートを見つける
 
-OneUptime へのリクエストが失敗するたびに、 `stalledAt` と `whatThisMeans` を含むブロックがログに出ます。 `stalledAt` は、リクエストが通過できなかった段階です。
+OneUptime へのリクエストが失敗するたびに、 `stalledAt` とその意味を含む行がログに出ます。 `stalledAt` は、リクエストが通過できなかった段階です。
 
 | `stalledAt` | 意味 |
 | --- | --- |
@@ -668,8 +679,6 @@ OneUptime へのリクエストが失敗するたびに、 `stalledAt` と `what
 | `WaitingForServerResponse` | リクエストは届きましたが、サーバーから何も返ってきませんでした。 **プローブのネットワークは正常です** 。OneUptime サーバー、そのロードバランサー、リバースプロキシを確認してください。 |
 | `ResponseBody` | サーバーは応答を始めましたが、途中で止まりました。 |
 | `Unknown` | プローブはリクエストがどこで止まったかを判別できませんでした。次は下の接続の自己テストを読んでください。 |
-
-同じブロックには `deadlineOverrunInMs` も含まれます。45000ms の期限が実時間で 45000ms を大きく超えていた場合は、プローブのプロセス自体がブロックされていました。ネットワークを調べる前に、ブロック内の `probeProcess.eventLoopMaxDriftInMs` を確認してください。
 
 #### 接続の自己テストを読む
 

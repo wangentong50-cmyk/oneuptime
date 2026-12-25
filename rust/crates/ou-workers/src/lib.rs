@@ -1,6 +1,6 @@
 //! Background worker runtime, cron scheduler, distributed cron lease manager,
 //! single-SQL owner-notification dispatcher, KEDA queue-backlog metrics router,
-//! and complete 351-core + 21-enterprise job catalog (`ou-workers`).
+//! and complete 353-core + 21-enterprise job catalog (`ou-workers`).
 //!
 //! Built natively on PostgreSQL (`ou-jobs`) and `ou-cache` with zero BullMQ or
 //! Redis queue code and zero `unsafe` blocks.
@@ -22,11 +22,13 @@ pub mod execution;
 pub mod external_calendars;
 pub mod job_failures;
 mod job_metrics;
+mod job_wakeups;
 pub mod kubernetes_compliance;
 pub mod monitor_destination;
 pub mod monitor_resources;
 pub mod network_settings;
 pub mod not_ported;
+pub mod notices_on_their_way;
 pub mod owner_dispatch;
 pub mod owner_words;
 mod pg_queue;
@@ -71,6 +73,7 @@ pub mod executors {
     pub mod instance_capacity;
     pub mod instance_health_notification;
     pub mod llm_budgets;
+    mod missed_calls;
     pub mod monitor_status_follow_up;
     pub mod monitor_status_timelines;
     pub mod monitors;
@@ -80,6 +83,7 @@ pub mod executors {
     pub mod owner_events;
     pub mod owner_notifications;
     pub mod platform_jobs;
+    mod postmortem_mentions;
     pub mod probe_major_release;
     pub mod retention;
     pub mod runner_status;
@@ -115,8 +119,8 @@ pub use crate::cron::{
 };
 pub use crate::driver::{DriverSettings, StalledJob, WorkerRunReport};
 pub use crate::executors::support::{
-    BrandingSource, ExecutorDeps, InstallationHealthSource, OneUptimeBranding,
-    RecordOnCallPolicyStarter, TelemetryImporter,
+    AutoImportRuleMonitors, BrandingSource, ExecutorDeps, InstallationHealthSource,
+    OneUptimeBranding, RecordOnCallPolicyStarter, TelemetryImporter,
 };
 pub use crate::process_registry::PgProcessRegistry;
 pub use crate::run_history::PgRunRecorder;

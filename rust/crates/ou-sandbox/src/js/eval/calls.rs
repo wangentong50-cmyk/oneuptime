@@ -3,6 +3,16 @@
 use super::event_loop::TimerAction;
 use super::*;
 
+/// A SyntaxError in a text that a running script makes code of, which it can catch.
+fn thrown(error: SandboxError) -> SandboxError {
+    match error {
+        SandboxError::SyntaxError(message) => {
+            SandboxError::RuntimeError(format!("SyntaxError: {message}"))
+        }
+        other => other,
+    }
+}
+
 impl Evaluator {
     pub(super) async fn eval_arg_list(
         &self,
@@ -488,9 +498,9 @@ impl Evaluator {
     pub(super) fn construct_regexp(&self, args: Vec<JsValue>) -> Result<JsValue, SandboxError> {
         let (pattern, flags) = match (args.first(), args.get(1)) {
             (Some(JsValue::RegExp(re)), None | Some(JsValue::Undefined)) => {
-                (re.source.clone(), re.flags.clone())
+                (re.source.to_string(), re.flags.clone())
             }
-            (Some(JsValue::RegExp(re)), Some(f)) => (re.source.clone(), f.to_js_string()),
+            (Some(JsValue::RegExp(re)), Some(f)) => (re.source.to_string(), f.to_js_string()),
             (None | Some(JsValue::Undefined), f) => (
                 String::new(),
                 f.filter(|v| !matches!(v, JsValue::Undefined))
@@ -504,51 +514,56 @@ impl Evaluator {
                     .unwrap_or_default(),
             ),
         };
-        let re = JsRegExp::compile(&pattern, &flags).map_err(|err| match err {
-            SandboxError::SyntaxError(msg) => {
-                SandboxError::RuntimeError(format!("SyntaxError: {msg}"))
-            }
-            other => other,
-        })?;
-        Ok(JsValue::RegExp(re))
+        let re = JsRegExp::compile_with_host(&pattern, &flags, &self.host);
+        Ok(JsValue::RegExp(re.map_err(thrown)?))
     }
 
     pub(super) fn construct_function(&self, args: Vec<JsValue>) -> Result<JsValue, SandboxError> {
-        let (params_src, body_src) = match args.split_last() {
-            None => (String::new(), String::new()),
-            Some((body, param_args)) => {
-                let params = param_args
-                    .iter()
-                    .map(JsValue::to_js_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
-                (params, body.to_js_string())
-            }
+        const NAME: &str = "anonymous";
+        let mut text = format!("function {NAME}");
+        let params_start = text.len();
+        text.push('(');
+        let (body, params) = match args.split_last() {
+            Some((body, params)) => (Some(body), params),
+            None => (None, args.as_slice()),
         };
-        let params = parse_param_list_str(&params_src)?;
-        let body = parse_body(&body_src)?;
+        for (index, param) in params.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            self.push_text_of(&mut text, param)?;
+        }
+        text.push_str("\n)");
+        let params = params_start..text.len();
+        text.push_str(" {");
+        let body_start = text.len();
+        text.push('\n');
+        if let Some(body) = body {
+            self.push_text_of(&mut text, body)?;
+        }
+        text.push('\n');
+        let body = body_start..text.len();
+        text.push('}');
+        let code = parse_function(&Source::new(text), params, body).map_err(thrown)?;
         let root_env = self
             .root_env
             .lock()
             .as_ref()
             .and_then(Weak::upgrade)
             .unwrap_or_else(EnvFrame::root);
-        let source = format!("function anonymous({params_src}\n) {{\n{body_src}\n}}");
         let func = Arc::new(JsFunction {
-            name: Some("anonymous".to_string()),
-            params: Arc::new(params),
-            body: Arc::new(body),
+            name: Some(NAME.to_string()),
+            code: Arc::new(code),
             closure: self.closure_over(&root_env),
             is_arrow: false,
             is_async: false,
             is_generator: false,
-            source: Some(Arc::new(source)),
             bound_this: None,
             bound_args: Vec::new(),
             super_class: None,
             prototype_obj: Some(SharedCell::new_object(JsObjectData::new())),
             props: Arc::new(OnceLock::new()),
-            charged: JsFunction::charge(params_src.len().saturating_add(body_src.len())),
+            charged: JsFunction::charge(NAME.len()),
         });
         Ok(JsValue::Function(func))
     }
@@ -621,8 +636,10 @@ impl Evaluator {
                 self.construct_proxy_or_promise(callee_expr, handle, args, depth)
                     .await
             }
-            JsValue::Native(NativeHandle::UrlNs) => construct_url(&args),
-            JsValue::Native(NativeHandle::UrlSearchParamsNs) => construct_url_search_params(&args),
+            JsValue::Native(NativeHandle::UrlNs) => self.construct_url(&args),
+            JsValue::Native(NativeHandle::UrlSearchParamsNs) => {
+                self.construct_url_search_params(&args)
+            }
             JsValue::Native(NativeHandle::TextEncoderNs) => Ok(construct_text_encoder()),
             JsValue::Native(NativeHandle::TextDecoderNs) => Ok(construct_text_decoder(&args)),
             JsValue::Native(NativeHandle::ArrayNs) => self.construct_array(args),
@@ -781,24 +798,12 @@ impl Evaluator {
             JsValue::Native(NativeHandle::NativeMethod(pair))
                 if matches!(pair.0, NativeHandle::IntlNs) =>
             {
-                let locale = args
-                    .first()
-                    .filter(|v| !matches!(v, JsValue::Undefined))
-                    .map(JsValue::to_js_string)
-                    .unwrap_or_else(|| "en-US".to_string());
-                let opts = args.get(1);
-                match pair.1.as_str() {
-                    "DateTimeFormat" => Ok(JsValue::Native(NativeHandle::IntlFormat(Arc::new(
-                        build_intl_date_time_format(locale, opts),
-                    )))),
-                    "NumberFormat" => Ok(JsValue::Native(NativeHandle::IntlFormat(Arc::new(
-                        build_intl_number_format(locale, opts),
-                    )))),
-                    _ => Err(SandboxError::RuntimeError(format!(
+                self.construct_intl_format(&pair.1, &args)?.ok_or_else(|| {
+                    SandboxError::RuntimeError(format!(
                         "TypeError: Intl.{} is not a constructor",
                         pair.1
-                    ))),
-                }
+                    ))
+                })
             }
             JsValue::Native(NativeHandle::PromiseNs) => {
                 let executor = args.into_iter().next().unwrap_or(JsValue::Undefined);
@@ -969,7 +974,7 @@ impl Evaluator {
             if func.is_generator {
                 return self.new_generator(func, scope, depth);
             }
-            let ended = self.exec_block(&func.body, scope, depth + 1).await;
+            let ended = self.exec_block(&func.code.body, scope, depth + 1).await;
             self.call_result(ended)
         })
     }
@@ -984,9 +989,9 @@ impl Evaluator {
         depth: usize,
     ) -> Result<(), SandboxError> {
         let evaluator = self.shared()?;
-        let body = Arc::clone(&func.body);
+        let code = Arc::clone(&func.code);
         let code = Code::new(async move {
-            let ended = evaluator.exec_block(&body, scope, depth + 1).await;
+            let ended = evaluator.exec_block(&code.body, scope, depth + 1).await;
             let ended = evaluator.call_result(ended);
             evaluator.settle_with(&promise, ended, depth + 1).await?;
             Ok(JsValue::Undefined)
@@ -1048,7 +1053,7 @@ impl Evaluator {
         }
 
         let mut arg_iter = all_args.into_iter();
-        for param in func.params.iter() {
+        for param in &func.code.params {
             if param.rest {
                 let rest_arr = JsValue::array(arg_iter.collect());
                 self.bind_pattern(
@@ -1080,7 +1085,7 @@ impl Evaluator {
             .await?;
         }
 
-        self.hoist_scope_declarations(&func.body, scope)
+        self.hoist_scope_declarations(&func.code.body, scope)
     }
 
     pub(super) async fn call_builtin_fn(
@@ -1461,13 +1466,11 @@ impl Evaluator {
                 );
                 let bound = Arc::new(JsFunction {
                     name,
-                    params: Arc::clone(&func.params),
-                    body: Arc::clone(&func.body),
+                    code: Arc::clone(&func.code),
                     closure: Arc::clone(&func.closure),
                     is_arrow: func.is_arrow,
                     is_async: func.is_async,
                     is_generator: func.is_generator,
-                    source: Some(Arc::new("function () { [native code] }".to_string())),
                     bound_this: Some(func.bound_this.clone().unwrap_or(bound_this)),
                     bound_args,
                     super_class: func.super_class.clone(),
@@ -1499,7 +1502,7 @@ impl Evaluator {
             "exec" => {
                 let text = args.first().unwrap_or(&JsValue::Undefined).to_js_string();
                 Ok(match re.exec_with_host(&text, &self.host)? {
-                    Some(m) => match_to_js_array(m, &text),
+                    Some(m) => match_to_js_array(m, JsValue::string(text)),
                     None => JsValue::Null,
                 })
             }

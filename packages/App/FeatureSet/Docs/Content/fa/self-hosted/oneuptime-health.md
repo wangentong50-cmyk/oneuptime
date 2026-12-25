@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse پاسخ نمی‌دهد
 
-ClickHouse لاگ‌ها، متریک‌ها، ترِیس‌ها و نتایج مانیتورها را نگه می‌دارد. تا وقتی پاسخ نمی‌دهد، هیچ‌کدام ذخیره نمی‌شوند. علت‌های معمول: کانتینر یا پادش متوقف شده، دیسکش پر است، یا حافظه‌اش تمام شده.
+ClickHouse لاگ‌ها، متریک‌ها، ترِیس‌ها و نتایج مانیتورها را نگه می‌دارد. تا وقتی پاسخ نمی‌دهد، هیچ‌کدام ذخیره نمی‌شوند. مانیتورهای لاگ، متریک و ترِیس منتظر آن می‌مانند. همهٔ مانیتورهای دیگر، حوادث و فراخوانی آنکال ادامه می‌یابند. OneUptime بدون آن هم راه‌اندازی می‌شود و همین که پاسخ دهد از آن استفاده می‌کند. علت‌های معمول: کانتینر یا پادش متوقف شده، دیسکش پر است، یا حافظه‌اش تمام شده.
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey پاسخ نمی‌دهد
 
-Valkey کش OneUptime، شمارنده‌های محدودیت نرخ و قفل‌های آن را نگه می‌دارد و به‌روزرسانی‌های زنده را منتقل می‌کند. تا وقتی پاسخ ندهد، به‌روزرسانی‌های زنده متوقف می‌شوند و هیچ‌کس نمی‌تواند وارد شود، چون تلاش‌ها را نمی‌توان شمرد. مانیتورها، فراخوانی آنکال و دیگر کارهای پس‌زمینه ادامه می‌یابند. علت‌های معمول: کانتینر یا پادش متوقف شده، حافظه‌اش تمام شده، یا رمز عبوری که OneUptime با آن وصل می‌شود رمز عبور Valkey نیست.
+Valkey کش OneUptime، شمارنده‌های محدودیت نرخ و قفل‌های آن را نگه می‌دارد و به‌روزرسانی‌های زنده را منتقل می‌کند. تا وقتی پاسخ ندهد، به‌روزرسانی‌های زنده متوقف می‌شوند و هیچ‌کس نمی‌تواند وارد شود، چون تلاش‌ها را نمی‌توان شمرد. مانیتورها، فراخوانی آنکال و دیگر کارهای پس‌زمینه ادامه می‌یابند. OneUptime بدون آن هم راه‌اندازی می‌شود و همین که پاسخ دهد از آن استفاده می‌کند. علت‌های معمول: کانتینر یا پادش متوقف شده، حافظه‌اش تمام شده، یا رمز عبوری که OneUptime با آن وصل می‌شود رمز عبور Valkey نیست.
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 `DATABASE_SSL_REJECT_UNAUTHORIZED=true` را تنظیم کنید، CA امضاکنندهٔ گواهی PostgreSQL را در `DATABASE_SSL_CA` بگذارید، مگر آنکه یک CA عمومی آن را امضا کرده باشد، و `npm start` را اجرا کنید. وقتی گواهی پذیرفته نشود، OneUptime وصل نمی‌شود، و لاگ برنامه دلیلش را می‌گوید:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 ببینید برنامه از مقادیر شما چه می‌گیرد:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 `externalPostgres.ssl.verify: true` را تنظیم کنید، با CA امضاکنندهٔ گواهی PostgreSQL در `externalPostgres.ssl.ca`، مگر آنکه یک CA عمومی آن را امضا کرده باشد، و `helm upgrade` را اجرا کنید. وقتی گواهی پذیرفته نشود، OneUptime وصل نمی‌شود، و برنامه و Job مهاجرت دلیلش را در لاگ می‌نویسند:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ kubectl exec my-oneuptime-valkey-0 -c valkey -- date -u
 
 پراب نمی‌تواند پینگ ICMP بومی بفرستد، پس مانیتورهای پینگ به روش جایگزین روی می‌آورند یا ناموفق می‌شوند. پراب به قابلیت `NET_RAW` نیاز دارد، یا به یک `net.ipv4.ping_group_range` که کاربر آن را در بر بگیرد.
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-پراب‌های OneUptime، یعنی `probe-1` و `probe-2`، قابلیت `NET_RAW` را دارند. پرابی که خودتان اجرا می‌کنید: `--cap-add NET_RAW` را به `docker run` آن، یا `cap_add: [NET_RAW]` را به سرویس Compose آن اضافه کنید.
+پراب‌های OneUptime، یعنی `probe-1` و `probe-2`، قابلیت `NET_RAW` را دارند. اگر یافته از `no-new-privileges` نام می‌برد، فایل‌های Compose شما از ایمیج پراب قدیمی‌ترند: `npm run update` را اجرا کنید که هر دو را به یک نسخه می‌رساند. پرابی که خودتان اجرا می‌کنید: `--cap-add NET_RAW` را به `docker run` آن، یا `cap_add: [NET_RAW]` را به سرویس Compose آن اضافه کنید.
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-چارت به پراب‌هایش `NET_RAW` می‌دهد. سطح یا سیاستی از Pod Security admission که آن را حذف کند نمی‌گذارد پینگ‌ها کار کنند: آن را برای پادهای پراب مجاز کنید، یا sysctl `net.ipv4.ping_group_range` را در security context پادهای آن روی `0 2147483647` بگذارید.
+چارت به پراب‌هایش `NET_RAW` می‌دهد و sysctl `net.ipv4.ping_group_range` را برای پادهایشان روی `0 2147483647` می‌گذارد، تا حتی جایی که سیاستی این قابلیت را حذف می‌کند پینگ کنند. اگر پرابی باز هم نمی‌تواند پینگ کند، این sysctl را به `probes.<name>.podSecurityContext.sysctls` در مقادیر Helm خود اضافه کنید: فهرستی که آنجا تنظیم کنید جای فهرست چارت را می‌گیرد.
 :::
 
 ### مرورگر شبیه‌سازی پراب

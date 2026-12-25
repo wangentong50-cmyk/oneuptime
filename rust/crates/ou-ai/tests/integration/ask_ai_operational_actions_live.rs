@@ -14,7 +14,10 @@ use axum::Router;
 use http_body_util::BodyExt as _;
 use ou_ai::ask_ai::actions::READ_ONLY_TOLD_MODEL;
 use ou_ai::ask_ai::{CHAT_TITLE_FEATURE, OBSERVABILITY_CHAT_FEATURE};
+use ou_ai::data_security_actions::{install_data_security_buttons, DataSecurityButtons, PressedBy};
 use ou_ai::service::{AiLogRequest, AiLogResponse, ProjectLlm};
+use ou_ai::setup_actions::words::{ActionEffects, CardWords, Sentence};
+use ou_ai::setup_actions::{ActionFailure, ActionResult, Prepared, SetupRefusal};
 use ou_ai::store::{AiPipelineStore, LlmLogRecord, LlmLogStatus, PgAiPipelinesStore};
 use ou_ai::unified_approval::{
     build_unified_approval_router, AskAiApprovals, UnifiedApprovalState,
@@ -33,6 +36,98 @@ use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Failure = Box<dyn std::error::Error>;
+
+/// Stands in for the code behind Data Security's buttons, which this crate cannot reach: it
+/// writes a decision into the issue, and only an accepted risk asks first in every mode.
+#[derive(Debug)]
+struct StandInButtons;
+
+fn accepts_the_risk(args: &Map<String, Value>) -> bool {
+    args.get("change").and_then(Value::as_str) == Some("accept-risk")
+}
+
+#[async_trait]
+impl DataSecurityButtons for StandInButtons {
+    fn title(&self, _action: &str, args: &Map<String, Value>) -> Sentence {
+        Sentence::plain(if accepts_the_risk(args) {
+            "Accept the risk of an issue"
+        } else {
+            "Reopen an issue"
+        })
+    }
+
+    fn asks_in_every_mode(
+        &self,
+        _action: &str,
+        args: &Map<String, Value>,
+        _words: &CardWords,
+    ) -> bool {
+        accepts_the_risk(args)
+    }
+
+    async fn prepare(
+        &self,
+        _action: &str,
+        args: Map<String, Value>,
+        _by: PressedBy<'_>,
+    ) -> Prepared {
+        Prepared {
+            words: CardWords {
+                title: Some(Sentence::plain(
+                    "Accept the risk of Store exposed on prod-db",
+                )),
+                effects: Some(ActionEffects {
+                    changes: vec![Sentence::plain("The issue stops counting as open.")],
+                    ..ActionEffects::default()
+                }),
+                ..CardWords::default()
+            },
+            arguments: args,
+            not_run_without_approval: None,
+        }
+    }
+
+    async fn check(
+        &self,
+        _action: &str,
+        _args: &Map<String, Value>,
+        _by: PressedBy<'_>,
+    ) -> Option<SetupRefusal> {
+        None
+    }
+
+    async fn run(
+        &self,
+        _action: &str,
+        args: &Map<String, Value>,
+        by: PressedBy<'_>,
+    ) -> Result<ActionResult, ActionFailure> {
+        let issue = args.get("dataSecurityIssueId").and_then(Value::as_str);
+        let status = if accepts_the_risk(args) {
+            "Accepted"
+        } else {
+            "Open"
+        };
+        sqlx::query(
+            r#"UPDATE "DataSecurityIssue" SET "status" = $3
+               WHERE "_id" = $1::uuid AND "projectId" = $2"#,
+        )
+        .bind(issue)
+        .bind(by.project_id)
+        .bind(status)
+        .execute(by.pool)
+        .await
+        .map_err(|error| ActionFailure::Failed(error.to_string()))?;
+        Ok(ActionResult {
+            text_for_llm: format!("The issue is {status}."),
+            row_count: 1,
+            citation: Sentence::plain("Changed an issue"),
+            citation_target: None,
+            card: None,
+            record_seen: None,
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 enum ScriptReply {
@@ -242,6 +337,7 @@ impl OpsHarness {
             &mut hooks,
             &ou_model_hooks::ModelHookDeps::new().with_postgres(pool.clone()),
         )?;
+        crate::record_defaults::register(&mut hooks, &pool)?;
         let service = Arc::new(PgService::new(
             Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
             PgServiceConfig {
@@ -459,8 +555,8 @@ async fn operational_actions_pause_in_ask_for_approval_execute_on_approve_and_in
     .execute(&h.pool)
     .await?;
     sqlx::query(
-        r#"INSERT INTO "Incident" ("_id", version, "projectId", title, slug, "currentIncidentStateId", "incidentSeverityId", "declaredAt")
-           VALUES ($1, 1, $2, 'Primary DB spike', $3, $4, $5, NOW())"#,
+        r#"INSERT INTO "Incident" ("_id", version, "projectId", title, slug, "currentIncidentStateId", "incidentSeverityId", "declaredAt", "incidentNumber", "incidentNumberWithPrefix")
+           VALUES ($1, 1, $2, 'Primary DB spike', $3, $4, $5, NOW(), 7, 'INC-7')"#,
     )
     .bind(incident_id)
     .bind(h.project)
@@ -504,12 +600,13 @@ async fn operational_actions_pause_in_ask_for_approval_execute_on_approve_and_in
     assert_eq!(pending.len(), 2, "{pending:?}");
     assert_eq!(pending[0]["toolName"], "acknowledge_incident");
     assert_eq!(pending[0]["status"], "Pending");
-    assert_eq!(
-        pending[0]["title"],
-        format!("Acknowledge incident {incident_id}")
-    );
+    // The person is asked about records by the names they know them by.
+    assert_eq!(pending[0]["title"], "Acknowledge incident INC-7");
     assert_eq!(pending[1]["toolName"], "create_incident_note");
-    assert_eq!(pending[1]["title"], "Add internal note to incident");
+    assert_eq!(
+        pending[1]["title"],
+        "Add private internal note to incident INC-7"
+    );
     let notes_before: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*) FROM "IncidentInternalNote" WHERE "incidentId" = $1"#,
     )
@@ -586,7 +683,7 @@ async fn operational_actions_pause_in_ask_for_approval_execute_on_approve_and_in
     assert_eq!(item["engine"], json!("AskAi"));
     assert_eq!(
         item["title"],
-        json!(format!("Page on-call policy {policy_id}"))
+        json!("Page on-call policy \"Primary SRE\" for incident INC-7")
     );
     assert_eq!(item["canCurrentUserApprove"], json!(true), "{item}");
     let (decide_status, decided) = h
@@ -657,6 +754,7 @@ async fn operational_actions_auto_run_vs_always_ask_read_only_and_rbac_refusal()
     let incident_id = Uuid::new_v4();
     let store_id = Uuid::new_v4();
     let ds_issue_id = Uuid::new_v4();
+    install_data_security_buttons(Arc::new(StandInButtons));
 
     let h = OpsHarness::new(
         pool,
@@ -820,6 +918,19 @@ async fn operational_actions_auto_run_vs_always_ask_read_only_and_rbac_refusal()
     assert_eq!(
         still_open, "Open",
         "must not mutate before explicit approval"
+    );
+    // The card names the issue and its store, and says what accepting the risk changes.
+    let actions3 = h.tool_actions_of(msg3).await?;
+    assert_eq!(actions3.len(), 1, "{actions3:?}");
+    assert_eq!(actions3[0]["status"], "Pending");
+    assert_eq!(
+        actions3[0]["title"],
+        "Accept the risk of Store exposed on prod-db"
+    );
+    assert_eq!(
+        actions3[0]["words"]["effects"]["changes"][0]["template"],
+        "The issue stops counting as open.",
+        "{actions3:?}"
     );
     let (status, reply) = h
         .post_as(

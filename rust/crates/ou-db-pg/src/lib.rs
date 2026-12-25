@@ -10,24 +10,28 @@ mod archived_picks;
 pub mod baseline;
 pub mod bridge_18x;
 pub(crate) mod bridge_custom;
+pub mod copied_values;
 pub mod create_scope;
 pub mod creator_owner;
 mod criteria_switch;
 pub mod data_check_health;
 pub mod data_store_kinds;
 pub mod disk_full_writes;
+mod empty_values;
 pub mod encrypted_json;
 pub mod enterprise_features;
 mod file_references;
 pub mod grant_ceiling;
 pub mod heap_future;
 pub mod hooks;
+mod id_values;
 pub mod instance_change_events;
 pub mod job_with_record;
 mod kept_columns;
 pub mod kept_values;
 pub mod labelled_references;
 pub mod list_order;
+mod longest_texts;
 pub mod metadata;
 pub mod metrics;
 pub mod migration_lock;
@@ -39,6 +43,7 @@ pub mod node_takeover;
 pub mod on_call_run_feed;
 pub mod owned_scope;
 mod parent_write;
+mod parts_of_parents;
 pub mod password_file;
 pub mod pending_invitee_profiles;
 pub mod permission_refresh;
@@ -64,8 +69,10 @@ pub mod rehash_on_use;
 mod related_columns;
 pub mod relation_id;
 pub mod release;
+pub mod rows_kept;
 pub mod rule_emptied_limits;
 pub mod schema_migrations;
+pub mod seal;
 pub mod server_products;
 pub mod service;
 pub mod session;
@@ -76,12 +83,15 @@ pub mod stored_boolean;
 pub mod table_permission;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod time_zones;
+pub mod tls;
 pub mod trial_features;
 mod typed_columns;
 pub mod typed_values;
 pub mod unique_constraints;
 mod update_scope;
 pub mod workspace_messaging;
+pub mod writes_with_record;
 pub mod written_rows;
 
 pub use access_changes::{AccessChange, AccessChangeAnnouncer, AccessChangeRelay};
@@ -97,7 +107,9 @@ pub use hooks::{
     HookRegistryError, ModelHooks, OnCreate, OnDelete, OnFind, OnUpdate, PgHookRegistry, UpdateBy,
     WriteStep,
 };
+pub use id_values::invalid_id_in_query;
 pub use labelled_references::LabelJoin;
+pub use longest_texts::check_text_length;
 pub use migration_lock::{AdvisoryLockPolicy, AdvisoryLockTimeout};
 pub use milestones::{
     deterministic_uuid_v8, is_notification_delivered_status, ActivationMilestone,
@@ -125,8 +137,8 @@ pub use query_timeout::{
     PgConnFuture, TimedTransaction,
 };
 pub use release::{
-    applied_rust_migrations, apply_pending_bridge_migrations, run_release_migrations,
-    rust_schema_migrations,
+    applied_rust_migrations, apply_pending_bridge_migrations, first_rust_migration_at,
+    run_release_migrations, rust_schema_migrations,
 };
 pub use schema_migrations::{
     plan_schema_migrations, run_schema_migrations, run_schema_migrations_then,
@@ -137,16 +149,17 @@ pub use sql_script::split_statements;
 
 pub use criteria_switch::reminder_rule_is_on_sql;
 pub use metadata::{
-    find_column, find_link_table_relation, find_relation, find_table, has_markdown_columns,
-    is_count_by_group_column, is_excluded_for_read, is_owner_only_column, is_parent_read_optional,
-    is_retired_column, is_scope_exempt_permission, is_server_owned_on_create,
-    is_server_owned_on_update, join_table_columns, list_order_spec, list_relation_columns,
-    operational_wildcard_for, parent_access_rule, parent_list_rule, table_name_to_join_fk,
-    target_table_of, BillingPlanGate, BillingPlanGateRegistry, ColumnBillingPlanGate,
-    LinkTableRelation, ListOrderSpec, OwnerTableEntry, OwnerTableRegistry, ParentAccessRule,
-    ParentListRule, TableBillingLeftoverPolicy, COUNT_BY_GROUP_COLUMN_TYPES,
-    EXCLUDED_COLUMNS_FOR_READ, LINK_TABLE_RELATIONS, LIST_ORDER_SPECS, NUMBERED_LIST_TABLES,
-    OPERATIONAL_RESOURCE_WILDCARDS, OWNER_ONLY_COLUMNS, RETIRED_COLUMNS,
+    can_show_markdown_files, custom_field_definition_table, find_column, find_link_table_relation,
+    find_relation, find_table, is_count_by_group_column, is_excluded_for_read,
+    is_owner_only_column, is_parent_read_optional, is_retired_column, is_scope_exempt_permission,
+    is_server_owned_on_create, is_server_owned_on_update, join_table_columns, list_order_spec,
+    list_relation_columns, markdown_columns, operational_wildcard_for, parent_access_rule,
+    parent_list_rule, table_name_to_join_fk, target_table_of, BillingPlanGate,
+    BillingPlanGateRegistry, ColumnBillingPlanGate, LinkTableRelation, ListOrderSpec,
+    OwnerTableEntry, OwnerTableRegistry, ParentAccessRule, ParentListRule,
+    TableBillingLeftoverPolicy, COUNT_BY_GROUP_COLUMN_TYPES, CUSTOM_FIELDS_COLUMN,
+    CUSTOM_FIELD_RECORD_KINDS, EXCLUDED_COLUMNS_FOR_READ, LINK_TABLE_RELATIONS, LIST_ORDER_SPECS,
+    NUMBERED_LIST_TABLES, OPERATIONAL_RESOURCE_WILDCARDS, OWNER_ONLY_COLUMNS, RETIRED_COLUMNS,
     SCHEMA_COLUMN_BILLING_GATES, SCHEMA_TABLE_BILLING_GATES, SCOPE_EXEMPT_PERMISSIONS,
     SYSTEM_SERVER_OWNED_COLUMNS,
 };
@@ -188,17 +201,18 @@ pub use read_replica::{
 };
 pub use record_actor::{RecordActor, RecordActorType, LAST_MODIFIED_COLUMNS};
 pub use rehash_on_use::RehashOnUse;
+pub use related_columns::{is_read_through_a_relation, is_sorted_by_through_a_relation};
 pub use service::{
     bind_sqlx_params, can_emit_workflow_for_record, compile_list_lock, compile_list_write,
     compute_move_in_list, parse_list_changes, AggregateBy, AuditEmitter, AuditEvent, AuditUpdate,
     CountByGroupExecRequest, CountByGroupResult, CountByGroupRow, CountExecRequest, CountResult,
-    CreateResult, DeleteExecRequest, FindExecRequest, FindResult, InsertExecRequest, ListChange,
-    ListChanges, ListPlace, LockListExecRequest, LockedList, M2mWrite, ModelEventEmitters,
-    MoveInListResult, MovedRow, NamedSql, NoopPgHooks, OneRowOfWrite, PgDriverErrorInfo,
-    PgExecutor, PgHooks, PgRow, PgService, PgServiceConfig, PostgresErrorTranslator,
-    PubSubRealtimeEmitter, RealtimeEvent, RealtimeEventEmitter, RealtimeWriteDecision,
-    SignInSettingsClearedAudit, Slug, SqlxPgExecutor, UpdateExecRequest, WorkflowTriggerEmitter,
-    WorkflowTriggerEvent, SLUG_SUFFIX_LENGTH,
+    CreateResult, DeleteExecRequest, FindExecRequest, FindResult, InsertExecRequest,
+    InsertExecResult, ListChange, ListChanges, ListPlace, LockListExecRequest, LockedList,
+    M2mWrite, ModelEventEmitters, MoveInListResult, MovedRow, NamedSql, NoopPgHooks, OneRowOfWrite,
+    PgDriverErrorInfo, PgExecutor, PgHooks, PgRow, PgService, PgServiceConfig,
+    PostgresErrorTranslator, PubSubRealtimeEmitter, RealtimeEvent, RealtimeEventEmitter,
+    RealtimeWriteDecision, SignInSettingsClearedAudit, Slug, SqlxPgExecutor, UpdateExecRequest,
+    WorkflowTriggerEmitter, WorkflowTriggerEvent, SLUG_SUFFIX_LENGTH,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use service::{

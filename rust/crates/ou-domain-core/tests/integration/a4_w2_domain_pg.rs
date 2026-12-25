@@ -165,10 +165,17 @@ async fn a4_t2_01_non_root_network_site_and_device_updates_persist_server_set_co
     )
     .await?;
     let parent_id = id_of(&parent)?;
+    let floor = create_row(
+        &svc,
+        "NetworkSiteType",
+        json!({ "projectId": project_id, "name": "Floor" }),
+        &InteractionProps::root(),
+    )
+    .await?;
     let child = create_row(
         &svc,
         "NetworkSite",
-        json!({ "projectId": project_id, "name": "Floor 2" }),
+        json!({ "projectId": project_id, "name": "Floor 2", "networkSiteTypeId": id_of(&floor)? }),
         &InteractionProps::root(),
     )
     .await?;
@@ -450,7 +457,7 @@ async fn a4_t2_09_monitor_lifecycle_and_team_member_hooks_honor_updated_ids() ->
         .with_postgres(pool.clone())
         .with_cache(cache.clone());
     register_model_hooks(&mut registry, &deps)?;
-    registry.register_additional("Monitor", Arc::new(MonitorLifecycleHooks))?;
+    registry.register_additional("Monitor", Arc::new(MonitorLifecycleHooks::default()))?;
     let billing = ProjectBillingConfig {
         cache: Some(cache),
         pool: Some(pool.clone()),
@@ -627,9 +634,10 @@ async fn a4_t2_09_monitor_lifecycle_and_team_member_hooks_honor_updated_ids() ->
     .fetch_one(&pool)
     .await?;
     assert_eq!(resolved_timeline.0, inc_resolved);
-    assert_eq!(
-        resolved_timeline.1.as_deref(),
-        Some("Monitor was disabled.")
+    let why = resolved_timeline.1.ok_or("why it is resolved")?;
+    assert!(
+        why.contains(" turned off monitoring for the monitor **Guarded Mon**. "),
+        "{why}"
     );
 
     // TeamMemberHooks: 0-row update MUST NOT accept sibling invitations or trigger post-update side effects!
@@ -900,6 +908,15 @@ async fn a4_t2_14_team_member_scim_lock_sibling_acceptance_and_oncall_time_logs(
     assert!(logs.contains(&(None, None)));
     assert!(logs.contains(&(Some(team_b_uuid), None)));
     assert!(logs.contains(&(None, Some(sched_id))));
+    // They are told of these policies once: they joined the project with both invitations.
+    let told: Vec<serde_json::Value> = sqlx::query_scalar(
+        r#"SELECT "payload"->'data' FROM "ou_jobs" WHERE "payload"->>'jobName' = $1"#,
+    )
+    .bind(ou_auth::joined_and_left::MEMBER_JOINED_JOB)
+    .fetch_all(&pool)
+    .await?;
+    let joined = json!({ "projectId": project_id, "userId": invitee_id, "membershipId": null });
+    assert_eq!(told, [joined]);
     let _ = team_a_uuid;
 
     Ok(())
@@ -1732,18 +1749,20 @@ async fn a4_t8_11_openstack_summary_reach_of_instance_left_out_labels_and_check_
         .execute(&pool)
         .await?;
     }
-    for (sid, sname) in [
-        (svc_host_id, "payments-api"),
-        (svc_k8s_id, "checkout-worker"),
+    // One spelled as it was reported, and one renamed since (#17981).
+    for (sid, sname, telemetry_name) in [
+        (svc_host_id, "Payments-API", None),
+        (svc_k8s_id, "Checkout", Some("Checkout-Worker")),
     ] {
         sqlx::query(
-            r#"INSERT INTO "Service" ("_id", "version", "projectId", "name", "slug")
-               VALUES ($1, 1, $2, $3, $4)"#,
+            r#"INSERT INTO "Service" ("_id", "version", "projectId", "name", "slug", "telemetryServiceName")
+               VALUES ($1, 1, $2, $3, $4, $5)"#,
         )
         .bind(sid)
         .bind(pid)
         .bind(sname)
         .bind(format!("s-{}", sid.simple()))
+        .bind(telemetry_name)
         .execute(&pool)
         .await?;
     }
@@ -2154,5 +2173,74 @@ async fn a4_t8_11_openstack_summary_reach_of_instance_left_out_labels_and_check_
         }])
     );
 
+    Ok(())
+}
+
+/// Where a site stands in the tree follows from the sites above it, and a connection stays with
+/// the provider its settings are for: a server admin changes neither.
+#[tokio::test]
+async fn a_server_admin_changes_neither_a_sites_place_nor_a_connections_provider() -> TestResult {
+    let (_db, pool) = or_skip!(fresh_pool().await?);
+    let svc = production_composed_service(&pool, Arc::new(LocalCacheBackend::new(1_000)))?;
+    let (project_id, user_id) = seed_project_and_user(&pool, &svc).await?;
+    let root = InteractionProps::root();
+    let admin = InteractionProps::master_admin(Some(user_id));
+    let site = json!({ "projectId": project_id, "name": "HQ" });
+    let site = id_of(&create_row(&svc, "NetworkSite", site, &root).await?)?;
+    let connection = json!({
+        "projectId": project_id,
+        "name": "Calls",
+        "provider": "Zoom",
+        "authMethod": "OAuth",
+        "secrets": { "refreshToken": "a-token" },
+    });
+    let connection = id_of(&create_row(&svc, "VideoCallConnection", connection, &root).await?)?;
+
+    let place = "materializedPath and depth are managed by the Network Site hierarchy and cannot be updated directly.";
+    let provider = "The provider of a video call connection cannot be changed. Create a new connection instead.";
+    for (table, id, change, refusal) in [
+        (
+            "NetworkSite",
+            &site,
+            json!({ "materializedPath": "/elsewhere/" }),
+            place,
+        ),
+        (
+            "NetworkSite",
+            &site,
+            json!({ "name": "Head office", "depth": 4 }),
+            place,
+        ),
+        (
+            "VideoCallConnection",
+            &connection,
+            json!({ "name": "Meetings", "provider": "GoogleMeet" }),
+            provider,
+        ),
+    ] {
+        let change = UpdateBy::by_id(Uuid::parse_str(id)?, obj(change)?, admin.clone());
+        let answer = svc.update_by(find_table(table).ok_or(table)?, change).await;
+        assert!(
+            matches!(&answer, Err(DbError::BadData(words)) if words == refusal),
+            "{table}: {answer:?}"
+        );
+    }
+
+    let (path, depth, site_name): (String, i32, String) = sqlx::query_as(
+        r#"SELECT "materializedPath", "depth", "name" FROM "NetworkSite" WHERE "_id" = $1"#,
+    )
+    .bind(Uuid::parse_str(&site)?)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        (path, depth, site_name),
+        (format!("/{site}/"), 0, "HQ".to_string())
+    );
+    let (provider, name): (String, String) =
+        sqlx::query_as(r#"SELECT "provider", "name" FROM "VideoCallConnection" WHERE "_id" = $1"#)
+            .bind(Uuid::parse_str(&connection)?)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!((provider, name), ("Zoom".to_string(), "Calls".to_string()));
     Ok(())
 }

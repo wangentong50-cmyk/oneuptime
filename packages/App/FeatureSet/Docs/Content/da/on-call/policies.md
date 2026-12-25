@@ -36,7 +36,7 @@ En politik tilkalder ingen, før noget kører den. Hver hændelse, advarsel og e
 | --- | --- | --- |
 | Selve posten | Feltet **Vagtpolitik**, når en hændelse eller advarsel oprettes, en hændelsesskabelon eller den sammenfoldede del **Vagt** i en monitor kriterier | [Opret en hændelse](/docs/incidents/declaring-incidents) |
 | Vagtregler | **Hændelser → Regler → Vagtregler** og **Advarsler → Regler → Vagtregler** tilføjer politikkerne fra hver regel, der matcher | [Vagtregler for hændelser](/docs/incidents/settings#vagtregler-for-hændelser) |
-| Grupperingsregler | En grupperingsregel kører sine politikker, når den åbner en episode | [Advarselsepisoder og grupperingsregler](/docs/alerts/episodes) |
+| Grupperingsregler | En grupperingsregel kører sine politikker, når den åbner eller genåbner en episode | [Advarselsepisoder og grupperingsregler](/docs/alerts/episodes) |
 | Manuelt | **Udfør vagtpolitik**, i menuen **Handlinger** i et feed, eller på en besked i Slack eller Microsoft Teams | [Hændelsens feed](/docs/incidents/notes-owners-and-feed#hændelsens-feed) |
 | Chat og arbejdsgange | `/oneuptime page` i Slack eller Microsoft Teams, og en arbejdsgangs trin **Page an On-Call Policy** | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Hver række viser, hvad der startede kørslen, hvornår, dens **Status** og hvem
 Arkivering tager en politik ud af drift og beholder alt: åbn politikkens **Indstillinger**, og klik på **Arkiver** på dens arkiveringskort, eller vælg politikker i listen, og vælg **Arkiver**.
 
 - En arkiveret politik tilkalder ingen. Hændelser og advarsler, der bruger den, springer den over, og en kørsel, der stadig eskalerer, stopper ved sit næste skridt.
+- Ingen har vagt for den. De personer, den tilkaldte, får ingen beskeder om deres vagter for den, **Vagt → Parathed** udelader alle, som ingen anden politik tilkalder, og deres [vagttid](/docs/on-call/readiness#brugerens-vagttid) for den slutter. Det hele begynder igen, når den fjernes fra arkivet.
 - Regler, skabeloner, budgetter og monitorkriterier, der har den, beholder den. Den kan ikke føjes til andre, før den er fjernet fra arkivet.
 - Den forlader listen **Vagtpolitikker** og flytter til **Vagt → Avanceret → Arkiverede politikker**, hvor **Fjern fra arkivet** sætter den i drift igen. Den beholder sit navn: den, der opretter en ny politik med det navn, bliver bedt om i stedet at fjerne denne fra arkivet.
 

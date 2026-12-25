@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
 use ou_db_pg::server_products::ProductKey;
 use ou_db_pg::{InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor};
 use serde_json::{json, Map, Value};
@@ -97,6 +96,7 @@ async fn publish_and_add_monitors_to_status_page_cover_prepare_check_and_execute
     props.user_id = Some(user_id.to_string());
     let ctx = SetupActionContext {
         project_id,
+        conversation: None,
         props,
         service: Arc::new(PgService::new(
             Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
@@ -113,9 +113,10 @@ async fn publish_and_add_monitors_to_status_page_cover_prepare_check_and_execute
         public_origin: Some("https://status.example.com".to_string()),
         plan_limits: PlanLimits::default(),
         is_outside_chat: false,
-        run_feed: OnCallRunFeedRelay::default(),
-        code_tasks: None,
         enterprise_features: None,
+        page: None,
+        project_llm: None,
+        records_seen: None,
     };
 
     // PublishStatusPage refusals: short name, no monitors found
@@ -253,5 +254,12 @@ async fn publish_and_add_monitors_to_status_page_cover_prepare_check_and_execute
         .await
         .map_err(|e| format!("add already: {e:?}"))?;
     assert!(already_only.text_for_llm.contains("Nothing was added"));
+    // What there is none of is left out, not told as empty.
+    let row = format!("\n- id={page_id} | name={page_name} | alreadyShown=\"API\"");
+    assert!(
+        already_only.text_for_llm.ends_with(&row),
+        "{}",
+        already_only.text_for_llm
+    );
     Ok(())
 }

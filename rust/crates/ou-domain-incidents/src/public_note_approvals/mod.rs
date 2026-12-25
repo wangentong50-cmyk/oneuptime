@@ -1,6 +1,6 @@
-//! Asking the people who approve public notes, and asking again as who approves changes (Node's
-//! `PublicNoteApprovalEngine.followUp`, `PublicNoteApproverChanges` and
-//! `PublicNoteApprovalNotifications`).
+//! The approval of public notes: asking the people who approve them, asking again as who approves
+//! changes (Node's `PublicNoteApprovalEngine.followUp`, `PublicNoteApproverChanges` and
+//! `PublicNoteApprovalNotifications`), and what they decide ([`PublicNoteAsks::decide`]).
 //!
 //! While a project asks for its public notes to be approved, a note waits for one of its
 //! approval steps, and the people that step asks are told: when the note is sent, when the step
@@ -13,21 +13,31 @@
 //! - whoever the step it waits for asks, and was not asked about it yet, is asked (`asks`,
 //!   `requests`).
 //!
+//! Once it is approved by its last step, or rejected, whoever sent it is told (`answers`).
+//!
 //! Nothing here holds up, or fails, the save it follows: it runs in the background once that is
 //! written, and what it cannot do is logged.
 
+mod answers;
 mod asks;
 mod chat_copies;
+mod decisions;
+mod describe;
+mod feed;
+mod presses;
 mod requests;
 mod waiting;
+mod writes;
 
+use crate::pg::pg_failed;
 use crate::policy_runs::chat_people::PolicyChannels;
 use crate::state::DomainError;
 use chrono::{DateTime, Utc};
-use ou_db_pg::{DbError, PgService};
+use ou_db_pg::{find_table, DbError, PgService};
 use ou_model_hooks::record_entries::RecordFeeds;
 use ou_notifications::public_note_approval::PublicNoteKind;
 use ou_notifications::workspace_bot_posts::WorkspaceBotPosts;
+use ou_schema_ir::PgTableDescriptor;
 use ou_workers::user_notifications::UserNotificationService;
 use parking_lot::{Mutex, RwLock};
 use sqlx::PgPool;
@@ -39,6 +49,12 @@ use thiserror::Error;
 use uuid::Uuid;
 
 pub(crate) use chat_copies::{CopiesOfDeleted, Deleting};
+pub(crate) use decisions::NOT_A_PERSON;
+pub use decisions::{Approvers, NoteDecision, PublicNoteApprovalOutcome};
+pub use describe::Standing;
+pub use waiting::NoteState;
+pub(crate) use waiting::{is_approval_required, Round};
+pub(crate) use writes::{dropped_edit, waiting, UPDATE_MESSAGE_COLUMN, UPDATE_STATUS_COLUMN};
 
 /// The waiting notes of a project a change of who approves is followed up for at most: the ones
 /// changed last (`MAX_NOTES_PER_PASS`).
@@ -102,8 +118,28 @@ enum AskError {
     Domain(#[from] DomainError),
 }
 
-/// Asks the people who approve public notes, and keeps what it asked them in chat up to date.
-/// One of it is shared by whatever writes notes, their approval steps or the teams those name.
+impl From<AskError> for DomainError {
+    fn from(error: AskError) -> Self {
+        match error {
+            AskError::Sql(error) => pg_failed("the approval of public notes", error),
+            AskError::Db(error) => error.into(),
+            AskError::Domain(error) => error,
+        }
+    }
+}
+
+fn table_named(name: &str) -> Result<&'static PgTableDescriptor, DbError> {
+    find_table(name).ok_or_else(|| DbError::Database(format!("No table is named {name}.")))
+}
+
+/// The table of the notes of `kind`.
+fn table_of(kind: PublicNoteKind) -> Result<&'static PgTableDescriptor, DbError> {
+    table_named(kind.note_table())
+}
+
+/// Asks the people who approve public notes, decides for them, and keeps what it asked them in
+/// chat up to date. One of it is shared by whatever writes notes, their approval steps or the
+/// teams those name, and by whatever takes a decision.
 #[derive(Clone)]
 pub struct PublicNoteAsks(Arc<Parts>);
 
@@ -358,7 +394,7 @@ impl Drop for Pass {
 fn in_the_background(work: impl Future<Output = ()> + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => {
-            runtime.spawn(work);
+            ou_runtime::requests::spawn_on(&runtime, work);
         }
         Err(error) => {
             tracing::error!(%error, "Public note approval: nothing runs in the background here, so nobody was asked");

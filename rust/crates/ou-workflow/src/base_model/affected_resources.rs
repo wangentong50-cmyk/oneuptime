@@ -28,6 +28,7 @@ use super::{locale_order, Table};
 use crate::components::{BaseModelStore, CalledAnyOf};
 use crate::js;
 use crate::principal::RunPrincipal;
+use crate::step_log::StepLog;
 use crate::types::WorkflowError;
 
 /// The tables whose steps have the setting.
@@ -303,7 +304,7 @@ pub(crate) async fn link_affected_resources_setting(
     setting: Option<&Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) {
     let Some(table) = Some(table_name)
         .filter(|name| TABLES_WITH_THE_SETTING.contains(name))
@@ -481,7 +482,7 @@ mod tests {
                 workflow_id: "wf-1".to_string(),
                 ..RunPrincipal::default()
             };
-            let mut log = Vec::new();
+            let mut log = StepLog::default();
             let component = format!("{}-create-one", pascal_case_to_dashes(table));
             let outcome = run_base_model_component(
                 &component,
@@ -494,7 +495,7 @@ mod tests {
             .await?;
             assert_eq!(outcome.execute_port, "success", "{log:?}");
             let id = outcome.return_values["model"]["_id"].clone();
-            let asked = Map::from_iter([("_id".to_string(), id)]);
+            let asked = Map::from_iter([("_id".to_string(), Value::from(id))]);
             let created = self.held.find_many(table, &run, &asked, None, 1).await?;
             let created = created.first().ok_or("no record")?;
             let mut lists = BTreeMap::new();
@@ -504,7 +505,7 @@ mod tests {
                     lists.insert(field, ids.iter().map(|id| id.to_lowercase()).collect());
                 }
             }
-            Ok((lists, log))
+            Ok((lists, log.to_vec()))
         }
     }
 
@@ -548,10 +549,11 @@ mod tests {
             principal: &RunPrincipal,
             query: &Map<String, Value>,
             data: &Map<String, Value>,
+            skip: usize,
             limit: usize,
         ) -> Result<usize, WorkflowError> {
             self.held
-                .update_many(table, principal, query, data, limit)
+                .update_many(table, principal, query, data, skip, limit)
                 .await
         }
 
@@ -560,9 +562,12 @@ mod tests {
             table: &str,
             principal: &RunPrincipal,
             query: &Map<String, Value>,
+            skip: usize,
             limit: usize,
         ) -> Result<usize, WorkflowError> {
-            self.held.delete_many(table, principal, query, limit).await
+            self.held
+                .delete_many(table, principal, query, skip, limit)
+                .await
         }
     }
 

@@ -38,7 +38,8 @@ use ou_workers::consumers::audit_log_write::{
 };
 use ou_workers::consumers::marketing_event::sign_marketing_webhook_body;
 use ou_workers::consumers::record_created_follow_up::{
-    EPISODE_MEMBERS_ADDED_POST_JOB, RECORD_CREATED_FOLLOW_UP_JOB, RECORD_STATE_CHANGE_FOLLOW_UP_JOB,
+    EPISODE_MEMBERS_ADDED_POST_JOB, RECORD_CHANGED_PAGING_JOB, RECORD_CREATED_FOLLOW_UP_JOB,
+    RECORD_STATE_CHANGE_FOLLOW_UP_JOB,
 };
 use ou_workers::consumers::CONSUMER_QUEUES;
 use ou_workers::cron::{HandlerError, WorkerJobContext, WorkerJobHandler};
@@ -57,7 +58,7 @@ use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -685,6 +686,7 @@ async fn record_created_follow_up_consumer_handles_all_three_job_types() -> Test
 
     struct RecordingOnCallStarter {
         calls: Mutex<Vec<(String, Uuid, Uuid)>>,
+        drawn: Mutex<Vec<(String, Uuid)>>,
     }
 
     #[async_trait]
@@ -701,11 +703,24 @@ async fn record_created_follow_up_consumer_handles_all_three_job_types() -> Test
             Ok(())
         }
 
+        async fn draw_runs_of_record(
+            &self,
+            record_type: &str,
+            record_id: Uuid,
+        ) -> Result<(), String> {
+            self.drawn.lock().push((record_type.to_string(), record_id));
+            Ok(())
+        }
+
         async fn is_paged_by_episode(&self, _: Uuid, _: Uuid) -> Result<bool, String> {
             Ok(false)
         }
 
         async fn leave_paging_to_episode(&self, _: Uuid, _: Uuid) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn page_for_change(&self, _: &Value) -> Result<(), String> {
             Ok(())
         }
     }
@@ -714,6 +729,7 @@ async fn record_created_follow_up_consumer_handles_all_three_job_types() -> Test
     let (deps, _cache) = make_deps(&pool, env.clone());
     let starter = Arc::new(RecordingOnCallStarter {
         calls: Mutex::new(Vec::new()),
+        drawn: Mutex::new(Vec::new()),
     });
     let deps_without_starter = deps.clone().with_valkey(Arc::clone(&valkey));
     let deps = deps
@@ -826,6 +842,11 @@ async fn record_created_follow_up_consumer_handles_all_three_job_types() -> Test
     assert_eq!(
         *starter.calls.lock(),
         vec![("Incident".to_string(), project_id, incident_id)]
+    );
+    // The messages of its runs waited for the one that says what the incident is (#17047).
+    assert_eq!(
+        *starter.drawn.lock(),
+        vec![("Incident".to_string(), incident_id)]
     );
 
     // 2. RecordStateChangeFollowUp
@@ -980,6 +1001,71 @@ async fn record_created_follow_up_consumer_handles_all_three_job_types() -> Test
         "expected Valkey line key to be drained"
     );
     let _: i64 = valkey.client().del(&line_key).await?;
+    Ok(())
+}
+
+/// Work that takes ten minutes.
+#[derive(Debug, Default)]
+struct TenMinutes {
+    begun: AtomicUsize,
+    done: AtomicUsize,
+}
+
+#[async_trait]
+impl WorkerJobHandler for TenMinutes {
+    async fn run(&self, _: WorkerJobContext) -> Result<(), HandlerError> {
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        self.done.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The lock of its queue is no time limit of a job: pages that take long to start are not cut off
+/// in the middle and started again (#18239).
+#[tokio::test(start_paused = true)]
+async fn a_follow_up_that_takes_ten_minutes_is_done_once() -> TestResult {
+    ou_testkit::trace_everything();
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let env = EnvSource::from_pairs([("WORKER_QUEUES", "all")]);
+    let (deps, _cache) = make_deps(&pool, env.clone());
+    let runtime = make_runtime(None, &env).await?;
+    register_queue_consumers(&runtime, &deps);
+    // In the place of the pages, with the time limit they have.
+    let work = Arc::new(TenMinutes::default());
+    runtime.dictionary().register_handler(
+        RECORD_CHANGED_PAGING_JOB,
+        None,
+        Arc::clone(&work) as Arc<dyn WorkerJobHandler>,
+    );
+    runtime
+        .enqueue_named_job(NamedJobRequest::one_off(
+            QueueName::RecordCreatedFollowUp,
+            RECORD_CHANGED_PAGING_JOB,
+            json!({}),
+        ))
+        .await?;
+
+    let outcome = runtime
+        .process_next_job(QueueName::RecordCreatedFollowUp)
+        .await?;
+
+    assert!(
+        matches!(
+            outcome,
+            Some(JobProcessOutcome::OneOff {
+                succeeded: true,
+                ..
+            })
+        ),
+        "{outcome:?}"
+    );
+    let counts = [&work.begun, &work.done].map(|count| count.load(Ordering::SeqCst));
+    assert_eq!(counts, [1, 1]);
+    assert!(runtime
+        .process_next_job(QueueName::RecordCreatedFollowUp)
+        .await?
+        .is_none());
     Ok(())
 }
 

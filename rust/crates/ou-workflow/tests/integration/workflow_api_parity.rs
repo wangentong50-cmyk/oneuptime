@@ -8,6 +8,7 @@ use axum::{
     Router,
 };
 use http_body_util::BodyExt as _;
+use ou_config::js_json::{self, JsObject, JsValue};
 use ou_http_kit::{encode_cluster_key_header_value, CLUSTER_KEY_HEADER};
 use ou_security::{
     ClientIpResolver, ClusterKeyAuthorization, InMemoryRateLimitStore, WrongClusterKeyLimit,
@@ -24,7 +25,7 @@ use tower::ServiceExt as _;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-const TEST_CLUSTER_KEY: &str = "parity-cluster-key-0123456789";
+pub(crate) const TEST_CLUSTER_KEY: &str = "parity-cluster-key-0123456789";
 
 // Common/Types/Workflow/WorkflowArchive.ts
 const ARCHIVED: &str =
@@ -246,10 +247,10 @@ async fn webhook_runs_get_the_headers_node_reads() -> TestResult {
     Ok(())
 }
 
-// "request-params" is Express 4's req.query, which qs parses: a repeated name is a
-// list of its values (an object of them past qs's arrayLimit of 20), a name with no
-// value is "", '+' is a space, and a value that is no percent-encoded UTF-8 is kept
-// as it came. (qs 6.17, the one App installs; checked with qs.parse itself.)
+// "request-params" is Express 4's req.query, which qs parses: brackets in a name nest, a
+// repeated name is a list of its values, a name with no value is "", '+' is a space, and a
+// value that is no percent-encoded UTF-8 is kept as it came. (Checked with Express 4.22.3 and
+// qs 6.17 themselves; ou-security's table of qs has the limits.)
 //
 // Microsoft Graph's validation is recognized as Node's WebhookVerification
 // recognizeMicrosoftGraph does: a body the parsers leave empty - `{}` too - and one
@@ -270,10 +271,7 @@ async fn webhook_reads_its_query_as_express_does() -> TestResult {
     .await?;
     assert_eq!(answer.status, StatusCode::OK);
     let job = f.queue.pop_front().ok_or("no run was queued")?;
-    let mut h = Map::new();
-    for i in 0..23 {
-        h.insert(i.to_string(), Value::from(i.to_string()));
-    }
+    let h: Vec<String> = (0..23).map(|i| i.to_string()).collect();
     assert_eq!(
         job.request.data["request-params"],
         serde_json::json!({
@@ -281,6 +279,24 @@ async fn webhook_reads_its_query_as_express_does() -> TestResult {
             "e": "caf\u{e9}", "f": "%E4", "g=1]": "2", "h": h
         })
     );
+
+    // What a page's script, PHP and many monitoring tools write; no name reaches a prototype.
+    for (query, read) in [
+        (
+            "filter[state]=open&ids[]=1&ids[]=2",
+            json!({ "filter": { "state": "open" }, "ids": ["1", "2"] }),
+        ),
+        (
+            "a[b][c]=1&a[__proto__][d]=2&__proto__[x]=1&constructor=3&toString[a]=4",
+            json!({ "a": { "b": { "c": "1" } }, "constructor": "3", "toString": { "a": "4" } }),
+        ),
+    ] {
+        let uri = format!("/workflow/trigger/sec-wh?{query}");
+        let answer = send(&f.app, post(&uri).body(Body::empty())?).await?;
+        assert_eq!(answer.status, StatusCode::OK, "{query}");
+        let job = f.queue.pop_front().ok_or("no run was queued")?;
+        assert_eq!(job.request.data["request-params"], read, "{query}");
+    }
 
     // `{}` is a body the parsers leave empty: this is Graph's validation.
     let graph = send(
@@ -368,6 +384,27 @@ async fn webhook_reads_its_body_as_nodes_parsers_do() -> TestResult {
             serde_json::json!({"z": (0..150).map(|i| i.to_string()).collect::<Vec<_>>()}),
         ),
         (
+            Some("application/x-www-form-urlencoded"),
+            "alert[name]=CPU&alert[tags][]=a&alert[tags][]=b&items[0][id]=1&items[1][id]=2&x=1"
+                .into(),
+            json!({
+                "alert": { "name": "CPU", "tags": ["a", "b"] },
+                "items": [{ "id": "1" }, { "id": "2" }],
+                "x": "1"
+            }),
+        ),
+        (
+            Some("application/x-www-form-urlencoded"),
+            "a[b][c]=1&a[__proto__][d]=2&__proto__[x]=1".into(),
+            json!({ "a": { "b": { "c": "1" } } }),
+        ),
+        // JavaScript reads all three; half of a surrogate pair is no text here.
+        (
+            Some("application/json"),
+            r#"{"a":"x\u0000y","b":"\ud800x","c":1e400}"#.into(),
+            json!({ "a": "x\u{0}y", "b": "\u{fffd}x", "c": null }),
+        ),
+        (
             Some("text/plain"),
             "\u{feff}{\"t\":1}".into(),
             serde_json::json!({"t": 1}),
@@ -399,6 +436,24 @@ async fn webhook_reads_its_body_as_nodes_parsers_do() -> TestResult {
             "{content_type:?} {body:?}"
         );
     }
+
+    // Text is read in the character set it names. A form in another one is refused, not changed.
+    let latin = |content_type: &str, body: &'static [u8]| {
+        post("/workflow/trigger/sec-wh")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+    };
+    let text = latin("text/plain; charset=iso-8859-1", b"caf\xe9")?;
+    assert_eq!(send(&f.app, text).await?.status, StatusCode::OK);
+    let job = f.queue.pop_front().ok_or("no run was queued")?;
+    assert_eq!(job.request.data["request-body"], Value::from("caf\u{e9}"));
+    let form = "application/x-www-form-urlencoded; charset=iso-8859-1";
+    let refused = send(&f.app, latin(form, b"a=caf%E9")?).await?;
+    assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        refused.json()?,
+        json!({ "error": ou_security::request_body::BodyRefusal::CharacterSet.to_string() })
+    );
 
     let invalid_json = "The request body is not valid JSON, so this did not finish. Check the JSON, and that the Content-Type header names what the body is, then send the request again.";
     for body in ["  ", "\"abc\"", "{bad"] {
@@ -432,7 +487,9 @@ async fn webhook_reads_its_body_as_nodes_parsers_do() -> TestResult {
     assert_eq!(thousand.status, StatusCode::OK);
     let job = f.queue.pop_front().ok_or("no run was queued")?;
     assert_eq!(
-        job.request.data["request-body"].as_object().map(Map::len),
+        job.request.data["request-body"]
+            .as_object()
+            .map(JsObject::len),
         Some(1000)
     );
     assert_eq!(
@@ -514,7 +571,7 @@ async fn huntress_requests_are_verified_as_node_verifies_them() -> TestResult {
         f.queue
             .pop_front()
             .map(|job| job.request.data["report-id"].clone()),
-        Some(Value::from("7"))
+        Some("7".into())
     );
 
     // The timestamp is signed as it was sent, leading zero and all.
@@ -722,7 +779,7 @@ impl ou_workflow::WorkflowQueue for ScriptedQueue {
     }
 }
 
-fn state_with(
+pub(crate) fn state_with(
     cluster_key: &str,
     store: Arc<dyn ou_workflow::WorkflowStore>,
     queue: Arc<dyn ou_workflow::WorkflowQueue>,
@@ -862,7 +919,7 @@ fn huntress_delivery(id: &str, body: &str) -> Result<Request<Body>, Box<dyn std:
 fn delivered_values(
     job: &ou_workflow::QueuedWorkflowJob,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    let mut values = job.request.data.clone();
+    let mut values = Value::from(job.request.data.clone());
     let received_at = values["received-at"].as_str().ok_or("no received-at")?;
     let at = chrono::DateTime::parse_from_rfc3339(received_at)?;
     // `toISOString()`: milliseconds, and Z.
@@ -872,7 +929,7 @@ fn delivered_values(
         received_at
     );
     assert!((chrono::Utc::now() - at.to_utc()).num_seconds().abs() < 60);
-    values["received-at"] = Value::from(NODE_HUNTRESS_RECEIVED_AT);
+    values["received-at"] = NODE_HUNTRESS_RECEIVED_AT.into();
     Ok(values)
 }
 
@@ -1349,8 +1406,8 @@ fn run_log(
         workflow_id: workflow_id.to_string(),
         workflow_status: ou_workflow::WorkflowStatus::Success,
         logs: String::new(),
-        step_trace: Vec::new(),
-        trigger_values,
+        step_trace: ou_workflow::WorkflowStepTrace::default(),
+        trigger_values: trigger_values.into(),
         resume_data: None,
         resume_at: None,
         created_at: now,
@@ -2307,7 +2364,7 @@ async fn incoming_email_is_delivered_as_node_delivers_it() -> TestResult {
     }
     let job = f_job(&f.queue)?;
     assert_eq!(job.request.data["subject"], Value::from("Disk full"));
-    assert!(!job.request.data.to_string().contains(address));
+    assert!(!js_json::stringify(&job.request.data).contains(address));
     assert!(!job.request.is_test_run);
 
     for email in [Value::Null, serde_json::json!([]), Value::from("mail")] {
@@ -2468,7 +2525,10 @@ async fn record_events_start_workflows_as_node_does() -> TestResult {
     assert_eq!(create.json()?, serde_json::json!({ "status": "Triggered" }));
     let mut jobs = f.queue.queued_jobs();
     jobs.sort_by(|a, b| a.request.workflow_id.cmp(&b.request.workflow_id));
-    let data: Vec<Value> = jobs.iter().map(|job| job.request.data.clone()).collect();
+    let data: Vec<Value> = jobs
+        .iter()
+        .map(|job| job.request.data.clone().into())
+        .collect();
     assert_eq!(
         data,
         vec![
@@ -2493,7 +2553,7 @@ async fn record_events_start_workflows_as_node_does() -> TestResult {
         .queued_jobs()
         .into_iter()
         .filter(|job| job.request.workflow_id == "k-either")
-        .map(|job| job.request.data)
+        .map(|job| job.request.data.into())
         .collect();
     assert_eq!(
         either,
@@ -2616,9 +2676,9 @@ impl ou_workflow::WorkflowStore for DownStore {
     }
 }
 
-// What each route answers when its store or queue fails: Node's error handler
-// answers the exception for the webhooks; the record route has already answered
-// Triggered, so it only logs, and still starts the runs it can (Promise.all).
+// What each route answers when its store or queue fails: Node's error handler tells a
+// webhook's sender that something failed, and the log what; the record route has already
+// answered Triggered, so it only logs, and still starts the runs it can (Promise.all).
 #[tokio::test]
 async fn store_and_queue_failures_are_answered_or_logged() -> TestResult {
     let down_app = build_router(state_with(
@@ -2628,6 +2688,7 @@ async fn store_and_queue_failures_are_answered_or_logged() -> TestResult {
         Arc::new(InMemoryBaseModelStore::default()),
     ));
     let key = cluster_key()?;
+    let unexplained = json!({ "error": "The server ran into a problem it could not explain, so this did not finish. Try again in a moment." });
     let json_post = |uri: &str| post(uri).header(header::CONTENT_TYPE, "application/json");
     let webhook = send(
         &down_app,
@@ -2635,7 +2696,7 @@ async fn store_and_queue_failures_are_answered_or_logged() -> TestResult {
     )
     .await?;
     assert_eq!(webhook.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(webhook.message()?, "store down");
+    assert_eq!(webhook.json()?, unexplained);
     let huntress = send(
         &down_app,
         json_post("/workflow/huntress/sec-x").body(Body::from("{}"))?,
@@ -2672,7 +2733,7 @@ async fn store_and_queue_failures_are_answered_or_logged() -> TestResult {
     )
     .await?;
     assert_eq!(webhook.status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(webhook.message()?, "queue down");
+    assert_eq!(webhook.json()?, unexplained);
     let record = send(
         &app,
         json_post("/workflow/model/proj-1/incident/on-create")
@@ -2745,14 +2806,13 @@ async fn near_handshakes_start_the_workflow() -> TestResult {
     assert!(f.queue.queued_jobs().is_empty());
 
     // A body the parsers left as nothing at all is an empty one.
-    let mut query = Map::new();
-    query.insert("validationToken".to_string(), Value::from("ok"));
+    let query = JsObject::from([("validationToken", "ok".into())]);
     assert_eq!(
         ou_workflow::recognize_webhook_handshake(
             &Method::POST,
             &HeaderMap::new(),
             &query,
-            &Value::Null
+            &JsValue::Null
         ),
         Some(ou_workflow::WebhookHandshakeAnswer::Text("ok".to_string()))
     );
@@ -2762,7 +2822,7 @@ async fn near_handshakes_start_the_workflow() -> TestResult {
             &Method::PUT,
             &HeaderMap::new(),
             &query,
-            &Value::Null
+            &JsValue::Null
         ),
         None
     );
@@ -2782,20 +2842,19 @@ async fn step_samples_name_only_the_steps_asked_for() -> TestResult {
         component_id: "log".to_string(),
         status: "Success".to_string(),
         execute_port: "out".to_string(),
-        arguments: serde_json::json!({}),
-        return_values,
-        warnings: vec![],
-        error_message: None,
-        finished_at: chrono::Utc::now(),
-        stored: None,
+        return_values: return_values.into(),
+        completed_at: chrono::Utc::now(),
+        ..ou_workflow::WorkflowStepTraceEntry::default()
     };
-    log.step_trace = vec![
+    log.step_trace = [
         step(
             "t1",
             serde_json::json!({ "list": [{ "apiToken": "hidden" }, 1] }),
         ),
         step("t2", serde_json::json!({ "x": 1 })),
-    ];
+    ]
+    .into_iter()
+    .collect();
     store.save_log(log).await?;
     let app = build_router(Arc::new(member_state(&store, &queue, &models)));
     let answer = send(

@@ -202,6 +202,20 @@ async fn minutes_on_call_are_one_entry_a_person_as_the_page_lists_them() -> Test
     ] {
         w.store.upsert_time_log(log).await?;
     }
+    for person in [ADMIN, VIEWER, THIRD, MEMBER, ONCALL_ADMIN] {
+        w.readiness(person).await?;
+    }
+    let entry = |person: &str, minutes: i64| {
+        json!({
+            "userId": person,
+            "minutes": minutes,
+            "user": {
+                "_id": person,
+                "name": format!("Person {person}"),
+                "email": format!("{person}@example.com"),
+            },
+        })
+    };
     let uri = "/on-call-duty-policy-time-log/minutes-by-user";
     let (status, body) = w
         .post(
@@ -215,11 +229,11 @@ async fn minutes_on_call_are_one_entry_a_person_as_the_page_lists_them() -> Test
     assert_eq!(
         body,
         json!({ "users": [
-            { "userId": ADMIN, "minutes": 60, "user": { "_id": ADMIN } },
-            { "userId": VIEWER, "minutes": 1, "user": { "_id": VIEWER } },
-            { "userId": THIRD, "minutes": 10, "user": { "_id": THIRD } },
-            { "userId": MEMBER, "minutes": 30, "user": { "_id": MEMBER } },
-            { "userId": ONCALL_ADMIN, "minutes": 0, "user": { "_id": ONCALL_ADMIN } },
+            entry(ADMIN, 60),
+            entry(VIEWER, 1),
+            entry(THIRD, 10),
+            entry(MEMBER, 30),
+            entry(ONCALL_ADMIN, 0),
         ] })
     );
 
@@ -232,10 +246,7 @@ async fn minutes_on_call_are_one_entry_a_person_as_the_page_lists_them() -> Test
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        json!({ "users": [{ "userId": ADMIN, "minutes": 0, "user": { "_id": ADMIN } }] })
-    );
+    assert_eq!(body, json!({ "users": [entry(ADMIN, 0)] }));
 
     // A range without both its ends as dates is refused in Node's words.
     for range in [
@@ -479,7 +490,7 @@ async fn every_record_kind_names_itself_by_its_route_slug() -> TestResult {
 
 /// A schedule of `users` that `covers_only_active_hours`, on call from `from` to `to` o'clock
 /// UTC each day.
-async fn active_hours_schedule(
+pub(super) async fn active_hours_schedule(
     w: &World,
     id: &str,
     users: &[&str],
@@ -607,6 +618,102 @@ async fn a_run_waits_for_the_first_schedule_to_begin_its_hours() -> TestResult {
         .await?;
     assert!(!again.claimed);
     assert_eq!(again.status, OnCallDutyPolicyStatus::Executing);
+    Ok(())
+}
+
+/// MEMBER is the only person of a schedule on call from 09:00 to 17:00, and away for two days with
+/// nobody to cover. A page within its hours finds a gap: it goes through the levels and ends,
+/// having reached nobody. One outside them waits until they begin, whoever is there then.
+async fn a_page_waits_for_a_schedule_s_hours_and_not_for_its_person() -> TestResult {
+    let w = world().await?;
+    w.policy(3).await?;
+    active_hours_schedule(&w, SCHEDULE, &[MEMBER], 9, 17).await?;
+    w.store
+        .upsert_override(StoredUserOverride {
+            id: "45454545-4545-4545-8545-454545454502".to_string(),
+            project_id: PROJ.to_string(),
+            record: UserOverrideRecord {
+                override_user_id: MEMBER.to_string(),
+                route_alerts_to_user_id: None,
+                on_call_duty_policy_id: None,
+                starts_at: t0() - Duration::hours(2),
+                ends_at: t0() + Duration::hours(46),
+            },
+        })
+        .await?;
+    level_of(&w, RULE_1, 1, &[], &[], &[SCHEDULE], &[]).await?;
+    level_of(&w, RULE_2, 2, &[], &[], &[], &[SCHEDULE]).await?;
+    let reached_nobody = OnCallDutyPolicyStatus::ExecutionCompletedNoOneNotified;
+
+    // t0 is 10:00.
+    let in_the_hours = w.start(INCIDENT).await?;
+    assert_eq!(in_the_hours.status, reached_nobody);
+    assert_eq!(in_the_hours.wait_until, None);
+    let lines = w
+        .store
+        .list_execution_log_timelines(&in_the_hours.id)
+        .await?;
+    let mut levels: Vec<Option<i32>> = lines
+        .iter()
+        .map(|line| line.escalation_rule_order)
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+    assert_eq!(levels, [Some(1), Some(2)]);
+
+    // The evening, and 09:00 of the second day, on which they are away too.
+    let nine = t0() + Duration::hours(23);
+    w.clock.set(t0() + Duration::hours(10));
+    let at_night = w.start(&Uuid::new_v4().to_string()).await?;
+    assert_eq!(
+        (at_night.status, at_night.wait_until),
+        (OnCallDutyPolicyStatus::Waiting, Some(nine))
+    );
+    w.clock.set(nine + Duration::seconds(5));
+    let engine = &w.state.escalation_engine;
+    let woken = engine.wake_waiting_execution(&at_night.id).await?;
+    assert_eq!((woken.status, woken.wait_until), (reached_nobody, None));
+
+    // They are back at 08:00 of the third day: a page of the evening before reaches them.
+    w.clock.set(t0() + Duration::hours(34));
+    let last_night = w.start(&Uuid::new_v4().to_string()).await?;
+    let nine = nine + Duration::hours(24);
+    assert_eq!(last_night.wait_until, Some(nine));
+    w.clock.set(nine);
+    let woken = engine.wake_waiting_execution(&last_night.id).await?;
+    assert_eq!(woken.paged_user_ids, [MEMBER]);
+    Ok(())
+}
+
+/// MEMBER is on call from 09:00 to 17:00, THIRD below them around the clock. A page in the last
+/// second before 09:00 reaches one of the two: a policy with one level has nobody else.
+async fn a_page_in_the_second_before_a_layer_takes_over_reaches_somebody() -> TestResult {
+    let w = world().await?;
+    w.policy(0).await?;
+    let mut schedule = active_hours_schedule(&w, SCHEDULE, &[MEMBER], 9, 17).await?;
+    schedule.covers_only_active_hours = false;
+    let mut below = schedule.layers[0].clone();
+    below.id = Uuid::new_v4().to_string();
+    below.order = 2;
+    below.config.restriction_times = RestrictionTimes::default();
+    for layer_user in &mut below.layer_users {
+        layer_user.id = Uuid::new_v4().to_string();
+        layer_user.user_id = THIRD.to_string();
+    }
+    schedule.layers.push(below);
+    w.store.upsert_schedule(schedule).await?;
+    level_of(&w, RULE_1, 1, &[], &[], &[SCHEDULE], &[]).await?;
+
+    // t0 is 10:00.
+    let nine = t0() + Duration::hours(23);
+    for (before, paged) in [(1001, THIRD), (500, MEMBER), (0, MEMBER)] {
+        w.clock.set(nine - Duration::milliseconds(before));
+        let run = w.start(&Uuid::new_v4().to_string()).await?;
+        assert_eq!(run.status, OnCallDutyPolicyStatus::Executing, "{before}");
+        let pages = w.pages(&run.id).await?;
+        let people: Vec<&str> = pages.iter().map(|page| page.user_id.as_str()).collect();
+        assert_eq!(people, [paged], "{before}");
+    }
     Ok(())
 }
 
@@ -771,6 +878,14 @@ async fn the_engine_answers_a_run_policy_or_page_it_cannot_find() -> TestResult 
         not_found(start.map(|_| ())),
         "On-call duty policy not found."
     );
+    let level = NotDeliveredLevel {
+        place: RunPlace {
+            status: OnCallDutyPolicyStatus::Executing,
+            rule_id: Some(RULE_1.to_string()),
+            since: None,
+        },
+        is_escalated: false,
+    };
     for result in [
         engine
             .advance_execution(MISSING, None, false)
@@ -778,7 +893,7 @@ async fn the_engine_answers_a_run_policy_or_page_it_cannot_find() -> TestResult 
             .map(|_| ()),
         engine.wake_waiting_execution(MISSING).await.map(|_| ()),
         engine
-            .advance_from_undelivered(MISSING, &undelivered(RULE_1))
+            .advance_from_undelivered(MISSING, &level, None)
             .await
             .map(|_| ()),
         engine
@@ -788,15 +903,6 @@ async fn the_engine_answers_a_run_policy_or_page_it_cannot_find() -> TestResult 
     ] {
         assert_eq!(not_found(result), "Execution log not found.");
     }
-    assert_eq!(
-        not_found(
-            engine
-                .complete_primary_page_unacknowledged(PROJ, MISSING)
-                .await
-                .map(|_| ())
-        ),
-        "User on-call log not found."
-    );
 
     // A run whose policy is gone is not moved.
     w.policy(0).await?;
@@ -849,11 +955,9 @@ async fn a_page_over_with_nothing_still_going_out_is_not_escalated() -> TestResu
         .await?;
     assert_eq!(ended.status, OnCallDutyPolicyStatus::ExecutionCompleted);
     // MEMBER's page went through its notifications unanswered.
-    let page = w.pages(&run.id).await?.remove(0);
-    w.state
-        .escalation_engine
-        .complete_primary_page_unacknowledged(PROJ, &page.id)
-        .await?;
+    let mut page = w.pages(&run.id).await?.remove(0);
+    page.status = UserNotificationExecutionStatus::Completed;
+    w.store.upsert_user_on_call_log(page).await?;
     // The record's screen no longer offers it; its message's link is told it is over.
     let (status, body) = w.pass_on(Who::Member, json!({})).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1318,6 +1422,8 @@ ou_domain_incidents::twin_tests!(
     a_holiday_calendar_is_read_now_as_the_refresher_reads_it,
     a_level_pages_its_people_its_teams_and_who_is_next_in_rotation,
     a_run_waits_for_the_first_schedule_to_begin_its_hours,
+    a_page_waits_for_a_schedule_s_hours_and_not_for_its_person,
+    a_page_in_the_second_before_a_layer_takes_over_reaches_somebody,
     the_schedule_reads_refuse_a_range_or_schedule_they_cannot_read,
     the_engine_answers_a_run_policy_or_page_it_cannot_find,
     a_pass_on_already_under_way_records_its_person_once,

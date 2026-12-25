@@ -24,10 +24,11 @@ use crate::escalation::direct_page::{
 };
 use crate::escalation::{
     EscalationEngine, LevelWait, OnCallDutyPolicyStatus, RunPlace, PAGING_LEVEL_MESSAGE_START,
-    RUN_WENT_THROUGH_EVERY_RULE_MESSAGE,
+    RUN_WENT_THROUGH_EVERY_RULE_MESSAGE, TEST_PAGE_ANSWER_MINUTES,
 };
 use crate::paging_feed::run_text::{
     run_ended_while_waiting_message, run_record_handled_message, run_record_resolved_message,
+    PAGE_NAMES_NO_RECORD_MESSAGE, RUN_COMPLETED_NO_ONE_NOTIFIED,
 };
 use crate::paging_feed::RunFeedNews;
 use crate::pg::pg_err;
@@ -37,12 +38,15 @@ use crate::policy_runs::in_flight::{
     level_in_flight, move_on_in_flight, read_started_feeds_pending, LevelInFlight, MoveOnInFlight,
     PageStart, ScheduledSend, StartedFeedPending,
 };
+use crate::policy_runs::page_endings::{ends_only_by_answer, RunOrigin};
 use crate::policy_runs::rounds::{work_on, Round};
 use crate::policy_runs::run_message::{refresh_in_background, RunMessageConfig};
+use crate::policy_runs::undelivered_level::undelivered_level_of;
 use crate::state::{DomainClock, DomainError, NotificationDispatcher, OnCallStore, RunningClock};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use ou_cache::CacheBackend;
+use ou_db_pg::announce_update;
 use ou_delivery_ledger::timing::{self, PageStartMoment, ScheduledSendMoment};
 use ou_runtime::app_metrics::notification::{PageStartKind, SendSchedule};
 use serde::{Deserialize, Serialize};
@@ -58,9 +62,6 @@ pub const EXECUTE_PENDING_EXECUTIONS: &str =
 
 /// Page size for keyset pagination across `OnCallDutyPolicyExecutionLog` (`POLICY_RUN_PAGE_SIZE`).
 const PAGE_SIZE: usize = 100;
-
-/// Unanswered test pages (policy or direct-person) end cleanly after 15 minutes (`#14414` F4i).
-const TEST_PAGE_TIMEOUT_MINUTES: i64 = 15;
 
 /// Max transient step retries before ending a run in `Error` (`#14414` Finding 2).
 const MAX_RUN_STEP_TRIES: u32 = 10;
@@ -170,6 +171,10 @@ pub(crate) struct PendingRunRow {
     pub(crate) last_executed_rule_id: Option<Uuid>,
     pub(crate) last_rule_executed_at: Option<DateTime<Utc>>,
     pub(crate) execute_next_in_minutes: i64,
+    /// Whether somebody on its level has escalated their page.
+    pub(crate) has_escalated_page: bool,
+    /// Whether a message of its level failed, or is not out yet.
+    pub(crate) has_unsent_page: bool,
     pub(crate) page_again_number: i32,
     pub(crate) is_observer_page: bool,
     pub(crate) triggered_by_user_id: Option<Uuid>,
@@ -388,6 +393,16 @@ const RUN_COLUMNS: &str = r#"SELECT e."_id", e."projectId", e."status", e."statu
        e."lastExecutedEscalationRuleId",
        e."lastEscalationRuleExecutedAt",
        COALESCE(e."executeNextEscalationRuleInMinutes", 0) AS execute_next_mins,
+       EXISTS (SELECT 1 FROM "OnCallDutyPolicyExecutionLogTimeline" line
+               WHERE line."onCallDutyPolicyExecutionLogId" = e."_id"
+                 AND line."onCallDutyPolicyEscalationRuleId" = e."lastExecutedEscalationRuleId"
+                 AND line."status" = 'Passed On'
+                 AND line."deletedAt" IS NULL) AS has_escalated_page,
+       EXISTS (SELECT 1 FROM "UserOnCallLogTimeline" sent
+               WHERE sent."onCallDutyPolicyExecutionLogId" = e."_id"
+                 AND sent."onCallDutyPolicyEscalationRuleId" = e."lastExecutedEscalationRuleId"
+                 AND sent."status" IN ('Error', 'Sending')
+                 AND sent."deletedAt" IS NULL) AS has_unsent_page,
        COALESCE(e."pageAgainNumber", 0) AS page_again_num,
        COALESCE(e."isObserverPage", false) AS is_observer_page,
        e."triggeredByUserId",
@@ -479,6 +494,8 @@ fn run_of(row: &PgRow) -> Result<PendingRunRow, sqlx::Error> {
         last_executed_rule_id: row.try_get("lastExecutedEscalationRuleId")?,
         last_rule_executed_at: row.try_get("lastEscalationRuleExecutedAt")?,
         execute_next_in_minutes: i64::from(row.try_get::<i32, _>("execute_next_mins")?),
+        has_escalated_page: row.try_get("has_escalated_page")?,
+        has_unsent_page: row.try_get("has_unsent_page")?,
         page_again_number: row.try_get("page_again_num")?,
         is_observer_page: row.try_get("is_observer_page")?,
         triggered_by_user_id: row.try_get("triggeredByUserId")?,
@@ -582,11 +599,22 @@ async fn check_pending_run_record_state(
         return false;
     }
     let Some((kind, record_id)) = run.record else {
-        return false;
+        // The API takes such a run. It is no test page, which has nothing to page about either.
+        return end_run(
+            deps,
+            run,
+            (RUN_COMPLETED_NO_ONE_NOTIFIED, PAGE_NAMES_NO_RECORD_MESSAGE),
+            AiHoldOutcomeUpdate::Clear,
+            summary,
+        )
+        .await;
     };
-    let ended_only_by_answer = run.page_again_number > 0
-        || run.is_observer_page
-        || (run.triggered_by_user_id.is_some() && run.triggered_by_workflow_id.is_none());
+    let ended_only_by_answer = ends_only_by_answer(RunOrigin {
+        page_again_number: run.page_again_number,
+        is_observer_page: run.is_observer_page,
+        is_started_by_person: run.triggered_by_user_id.is_some(),
+        is_started_by_workflow: run.triggered_by_workflow_id.is_some(),
+    });
     match read_record_lifecycle_state(deps.pool, run.project_id, kind, record_id).await {
         Ok(RecordLifecycleState::Deleted) => {
             let msg = if run.status == "Waiting" {
@@ -838,13 +866,26 @@ async fn advance_executing_run(
     }
 
     // 3. Wait check: skip early if the current level's escalation window has not expired yet.
+    //    Nobody is waited for on a level that everybody has escalated, or none of whose pages
+    //    was delivered.
     let wait_from = |started_at| LevelWait::new(started_at, execute_next_in_minutes);
-    if last_rule_executed_at.is_some_and(|started_at| !wait_from(started_at).is_over_at(now)) {
+    let is_waiting =
+        last_rule_executed_at.is_some_and(|started_at| !wait_from(started_at).is_over_at(now));
+    let not_delivered = if is_waiting && run.has_unsent_page {
+        undelivered_level_of(deps.pool, deps.cache, run, now).await
+    } else {
+        None
+    };
+    if is_waiting && !run.has_escalated_page && not_delivered.is_none() {
         summary.skipped += 1;
         return;
     }
     let wait = wait_from(last_rule_executed_at.unwrap_or(run.created_at));
-    let due_at = timing::get_due_moment(Some(wait.ends_at()), now);
+    let due_at = if is_waiting {
+        now
+    } else {
+        timing::get_due_moment(Some(wait.ends_at()), now)
+    };
     let scheduled_send = ScheduledSendMoment {
         due_at,
         schedule: SendSchedule::Escalation,
@@ -885,11 +926,21 @@ async fn advance_executing_run(
         page_start: None,
         page_again: None,
     };
-    let outcome_res = timing::run_as_scheduled_send(
-        scheduled_send,
-        engine.advance_execution_with_cache(run_id_str, None, false, Some(deps.cache)),
-    )
-    .await;
+    let cache = Some(deps.cache);
+    let moving_on = async {
+        if let Some(level) = &not_delivered {
+            engine
+                .advance_from_undelivered(run_id_str, level, cache)
+                .await
+        } else if is_waiting {
+            engine.leave_escalated_level(run_id_str, cache).await
+        } else {
+            engine
+                .advance_execution_with_cache(run_id_str, None, false, cache)
+                .await
+        }
+    };
+    let outcome_res = timing::run_as_scheduled_send(scheduled_send, moving_on).await;
     record_advance_outcome(deps, run.id, &in_flight, now, outcome_res, summary).await;
 }
 
@@ -1145,8 +1196,11 @@ pub(crate) async fn process_pending_run(
     }
 
     // 2b. Unanswered test pages (both policy and direct-person test pages where
-    //     `onCallDutyPolicyId IS NULL`) end cleanly after 15 minutes (`#14414` Finding 4i).
-    if run.is_test_page && (now - run.created_at) >= Duration::minutes(TEST_PAGE_TIMEOUT_MINUTES) {
+    //     `onCallDutyPolicyId IS NULL`) end cleanly after 15 minutes (`#14414` Finding 4i),
+    //     before the wait of their level is looked at: a test of the first level alone waits
+    //     there as long.
+    let answer_time = LevelWait::new(run.created_at, TEST_PAGE_ANSWER_MINUTES);
+    if run.is_test_page && answer_time.is_over_at(now) {
         let msg = "Test ended: nobody acknowledged it within 15 minutes.";
         if finish_handled_run(deps, run, msg, AiHoldOutcomeUpdate::Keep, summary).await {
             return;
@@ -1215,13 +1269,32 @@ async fn finish_handled_run(
     ai_hold_update: AiHoldOutcomeUpdate,
     summary: &mut PendingRunsExecuted,
 ) -> bool {
+    end_run(
+        deps,
+        run,
+        ("Execution Completed", msg),
+        ai_hold_update,
+        summary,
+    )
+    .await
+}
+
+/// Ends a run in the status and with the sentence given, unless something else moved it on since
+/// it was read. Always answers that the run is done with for now.
+async fn end_run(
+    deps: &ExecutePendingDeps<'_>,
+    run: &PendingRunRow,
+    (status, message): (&str, &str),
+    ai_hold_update: AiHoldOutcomeUpdate,
+    summary: &mut PendingRunsExecuted,
+) -> bool {
     let run_id_str = run.id.to_string();
     match settle_run_in_pg(
         deps.pool,
         run.id,
         &run.status,
-        "Execution Completed",
-        msg,
+        status,
+        message,
         ai_hold_update,
     )
     .await
@@ -1240,7 +1313,7 @@ async fn finish_handled_run(
             true
         }
         Err(err) => {
-            tracing::error!(run_id = %run.id, error = %err, "Failed to end handled policy run");
+            tracing::error!(run_id = %run.id, error = %err, "Could not end an on-call run");
             summary.failed += 1;
             true
         }
@@ -1382,6 +1455,7 @@ pub(super) async fn record_advance_outcome(
                 .await
                 {
                     Ok(done) if done.rows_affected() > 0 => {
+                        announce_run_ended(run_id).await;
                         deps.oncall_store
                             .tell_run_feed(&run_id_str, RunFeedNews::StatusWritten)
                             .await;
@@ -1442,6 +1516,12 @@ async fn forget_markers(cache: &dyn CacheBackend, run_id: &str) {
     );
 }
 
+/// Starts the workflows that wait for a run of an on-call policy that ended, and says why.
+pub(super) async fn announce_run_ended(run_id: Uuid) {
+    let written = ["status", "statusMessage"];
+    announce_update("OnCallDutyPolicyExecutionLog", &[run_id], &written).await;
+}
+
 async fn settle_run_in_pg(
     pool: &PgPool,
     run_id: Uuid,
@@ -1500,7 +1580,12 @@ async fn settle_run_in_pg(
         .await
         .map_err(pg_err("execute_pending_runs"))?,
     };
-    Ok(res.rows_affected() > 0)
+    let is_settled = res.rows_affected() > 0;
+    // A run that only waited ends unheard (`endWaitingRun`).
+    if is_settled && expected_status != "Waiting" {
+        announce_run_ended(run_id).await;
+    }
+    Ok(is_settled)
 }
 
 /// Takes a run that is to start, and answers where that leaves it; none when somebody else has
@@ -1524,5 +1609,8 @@ async fn promote_scheduled_to_executing(
     .fetch_optional(pool)
     .await
     .map_err(pg_err("execute_pending_runs"))?;
+    if taken.is_some() {
+        announce_update("OnCallDutyPolicyExecutionLog", &[run_id], &["status"]).await;
+    }
     Ok(taken.map(RunPlace::taken))
 }

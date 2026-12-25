@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## Actualizar una sonda
 
 Una sonda ejecuta la versión de la imagen desde la que se inició. Para actualizarla, vuelva a iniciarla con el mismo ID y la misma clave de sonda desde la imagen de la versión que ejecuta OneUptime, `oneuptime/probe:{{PROBE_IMAGE_TAG}}`. La imagen `oneuptime/probe:release` es siempre la versión más reciente, que puede ser más nueva que la de un OneUptime autoalojado.
@@ -636,7 +647,7 @@ Una sonda solo abre conexiones salientes, salvo que active un escuchador o mante
 
 Dentro de un contenedor, un puerto solo es accesible desde otras máquinas con la red del host o si lo publica.
 
-El receptor de syslog reenvía como máximo `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` mensajes por minuto, `600` de forma predeterminada. Pasado ese límite sigue reenviando los mensajes que lee como eventos de red, hasta otros tantos, descarta el resto y registra cuántos descartó.
+El receptor de syslog reenvía como máximo `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` mensajes por minuto, `600` de forma predeterminada. Pasado ese límite sigue reenviando los mensajes de un dispositivo que ha enviado menos de una décima parte, hasta otros tantos, y los que lee como eventos de red, hasta otros tantos. Descarta el resto y registra cuántos descartó y qué dirección envió más.
 
 Mientras no se pueda llegar a OneUptime, también cuando la sonda arranca antes que OneUptime, la sonda guarda los traps SNMP, los mensajes de syslog y los registros de flujo que le llegan, y los envía en cuanto OneUptime responde, los más antiguos primero. Guarda hasta 2.000 traps, 5.000 mensajes y 15.000 registros de flujo, menos si son grandes; pasado ese límite descarta los más antiguos y registra cuántos. Solo están en la memoria de la sonda, así que se pierden al reiniciarla.
 
@@ -653,11 +664,11 @@ Cuando la sonda vuelva a llegar a OneUptime, podrá leer lo mismo en su página,
 :::steps
 #### Leer el bloque de entorno que se imprime al arrancar
 
-Cada sonda imprime al arrancar un bloque JSON con la URL de OneUptime que usa, el plazo de sus solicitudes, sus ajustes de proxy, los resolvedores DNS que heredó, la versión de Node/SO y si se ha desactivado la verificación TLS. Su página lo muestra en **Ajustes de arranque**. Incluya este bloque siempre que informe de un problema.
+Cada sonda imprime sus ajustes al arrancar, en una línea que empieza por `Settings of this probe`: la URL de OneUptime que usa, el plazo de sus solicitudes, sus ajustes de proxy, los resolvedores DNS que heredó, su versión y el sistema operativo en el que se ejecuta. Su página los muestra en **Ajustes de arranque**. Inclúyalos siempre que informe de un problema.
 
 #### Encontrar el informe de fallo
 
-Cada solicitud fallida a OneUptime registra un bloque con `stalledAt` y `whatThisMeans`. `stalledAt` es la fase que la solicitud nunca superó:
+Cada solicitud fallida a OneUptime registra una línea con `stalledAt` y lo que eso significa. `stalledAt` es la fase que la solicitud nunca superó:
 
 | `stalledAt` | Qué significa |
 | --- | --- |
@@ -668,8 +679,6 @@ Cada solicitud fallida a OneUptime registra un bloque con `stalledAt` y `whatThi
 | `WaitingForServerResponse` | La solicitud se entregó y el servidor no devolvió nada. **La red de la sonda está bien**: revise el servidor de OneUptime, su balanceador de carga y su proxy inverso. |
 | `ResponseBody` | El servidor empezó a responder y se detuvo a mitad. |
 | `Unknown` | La sonda no pudo saber dónde se detuvo la solicitud. Lo siguiente que debe leer es la autoprueba de conectividad, más abajo. |
-
-El mismo bloque también informa de `deadlineOverrunInMs`. Si un plazo de 45000ms tardó mucho más de 45000ms de tiempo real, el propio proceso de la sonda estaba bloqueado: revise `probeProcess.eventLoopMaxDriftInMs` en el bloque antes de investigar la red.
 
 #### Leer la autoprueba de conectividad
 

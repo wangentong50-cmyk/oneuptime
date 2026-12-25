@@ -1,6 +1,7 @@
 //! Session replay chunk, config, validate, and recorder asset HTTP handlers.
 
 use super::*;
+use ou_telemetry::decode_share::unpack_in_share;
 
 // ============================================================================
 // 4. The Chunk Route
@@ -342,6 +343,31 @@ pub(super) async fn session_replay_chunk(
     response
 }
 
+/// The frames of a recorder's request, read once there is room for them.
+async fn read_frames(body: &[u8], app_id: &str) -> Result<SessionReplayParseOk, Response> {
+    let parsing = async {
+        SessionReplayEnvelopeParser::parse(body, app_id).map(|parsed| {
+            let bytes = parsed.events_bytes;
+            (parsed, bytes)
+        })
+    };
+    let parsed = unpack_in_share(parsing).await.map_err(|no_room| {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        let no_room = no_room.to_string();
+        let response = json_refusal_with_retry_after(status, no_room, NO_ROOM_RETRY_AFTER_SECONDS);
+        with_gate_reason(response, "server-busy", None)
+    })?;
+    parsed.map_err(|err| match err.error.status_code() {
+        // The payloads take more than 32 MiB together (413), or one chunk is too big, or placed
+        // past any session (422): the next request is fine.
+        status @ (StatusCode::PAYLOAD_TOO_LARGE | StatusCode::UNPROCESSABLE_ENTITY) => {
+            let said = Json(json!({ "error": err.error.as_code(), "message": err.message }));
+            with_gate_reason((status, said).into_response(), err.error.as_code(), None)
+        }
+        _ => deterministic_rejection(err.error.as_code(), &err.message),
+    })
+}
+
 /// The answer to a chunk request a recorder was admitted with (`body`, as read).
 pub(super) async fn answer_chunk(
     state: &SessionReplayState,
@@ -356,27 +382,9 @@ pub(super) async fn answer_chunk(
         Err((error, message)) => return deterministic_rejection(error, &message),
     };
 
-    let parsed = match SessionReplayEnvelopeParser::parse(&body, app_id) {
-        Ok(ok) => ok,
-        // Aggregate decompressed payload past 32 MiB across frames -> 413 Payload Too Large.
-        Err(err) if err.error.status_code() == StatusCode::PAYLOAD_TOO_LARGE => {
-            let response = (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({ "error": err.error.as_code(), "message": err.message })),
-            )
-                .into_response();
-            return with_gate_reason(response, err.error.as_code(), None);
-        }
-        // One chunk too big, or placed past any session: the next is fine.
-        Err(err) if err.error.status_code() == StatusCode::UNPROCESSABLE_ENTITY => {
-            let response = (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({ "error": err.error.as_code(), "message": err.message })),
-            )
-                .into_response();
-            return with_gate_reason(response, err.error.as_code(), None);
-        }
-        Err(err) => return deterministic_rejection(err.error.as_code(), &err.message),
+    let parsed = match read_frames(&body, app_id).await {
+        Ok(parsed) => parsed,
+        Err(refusal) => return refusal,
     };
 
     // Every frame is the recorder the key check admitted: a request let in
@@ -518,6 +526,7 @@ pub(super) async fn answer_chunk(
                 limit_decision.reason,
                 BUDGET_EXHAUSTED_DISABLED_REASON | "app-monthly-budget-exhausted"
             ) {
+                state.mark_budget_used_up(&accepted.rum_application_id);
                 if let Some(valkey) = state.valkey.as_deref() {
                     record_budget_seal_hints(valkey, &key_policy.project_id, &staged).await;
                 }
@@ -552,6 +561,7 @@ pub(super) async fn answer_chunk(
             },
         );
     };
+    let mut mark = None;
     for frame in &staged {
         // A chunk of a session erasure took is dropped, never written: it
         // would bring part of an erased recording back (`isSessionErased`).
@@ -624,11 +634,12 @@ pub(super) async fn answer_chunk(
                 },
             );
         }
+        mark = Some(ReplayMark::ChunkStored);
         // Only now that it is stored: a chunk sent again counts nothing twice.
         count_signals(state, &accepted, &frame.envelope, received_at).await;
     }
 
-    state.mark_application_alive(&accepted.rum_application_id);
+    state.mark_application_alive(&accepted.rum_application_id, mark);
     send_chunk_directive(StatusCode::ACCEPTED, &decision)
 }
 
@@ -1034,7 +1045,7 @@ pub(super) async fn session_replay_config(
         );
     };
 
-    state.mark_application_alive(&policy.rum_application_id);
+    state.mark_application_alive(&policy.rum_application_id, None);
 
     if let Some(pause) = resolve_budget_pause(&state, project_id, &policy).await {
         return config_response(

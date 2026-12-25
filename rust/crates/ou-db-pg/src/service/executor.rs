@@ -1,6 +1,8 @@
 //! `PgExecutor` trait, execution request types, and production `SqlxPgExecutor`.
 
 use super::*;
+use crate::empty_values::falls_back_to_its_default;
+use crate::hooks::create_limit::{decide, CreateLimit};
 use crate::job_with_record::JobWithRecord;
 use crate::metadata::{find_column, find_relation, join_table_columns};
 use crate::metrics::{record_pg_query_result, PgPoolWaiters};
@@ -8,22 +10,23 @@ use crate::props::{DbError, InteractionProps};
 use crate::query::{
     compile_m2m_batch_read, decode_bytea_value, decode_pg_bytea_hex, encode_bytea_wire,
     extract_uuid, is_virtual_column, quote_ident, quote_table_ident, select_column_sql,
-    validate_uuid, CompiledSql, ParamBinder, ScopedQueryBranch, SelectPlan, SortItem, SqlParam,
-    COUNT_BY_GROUP_MAX_GROUPS,
+    unwrap_typed_wire_scalar, validate_uuid, CompiledSql, ParamBinder, ScopedQueryBranch,
+    SelectPlan, SortItem, SqlParam, COUNT_BY_GROUP_MAX_GROUPS,
 };
 use crate::query_timeout::{CancelOnTimeoutPool, TimedTransaction};
 use crate::read_replica::ReplicaReads;
 use crate::record_memory::{bytes_of, RecordMemory};
 use crate::rule_emptied_limits;
+use crate::writes_with_record::WritesWithRecord;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::TryStreamExt as _;
 use ou_runtime::app_metrics::database::DbPoolRole;
-use ou_schema_ir::PgTableDescriptor;
+use ou_schema_ir::{PgColumnDescriptor, PgTableDescriptor};
 use ou_wire::read_stored_json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{Connection, PgPool};
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
@@ -140,8 +143,22 @@ pub struct InsertExecRequest {
     pub row: PgRow,
     /// Optional M2M join rows to insert in the same transaction.
     pub m2m_writes: Vec<M2mWrite>,
+    /// The updates that go with the row, written in the same transaction.
+    pub updates: Vec<UpdateExecRequest>,
     /// The job that goes with the row, queued in the same transaction.
     pub job: Option<JobWithRecord>,
+    /// What the create is decided by in that transaction, before the row is written. The
+    /// in-memory executor has no transaction, and leaves it at what the hooks counted.
+    pub limits: Vec<Arc<dyn CreateLimit>>,
+}
+
+/// What an insert wrote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InsertExecResult {
+    /// The row.
+    pub row: PgRow,
+    /// How many rows each of the updates that went with it wrote, in their order.
+    pub updated: Vec<u64>,
 }
 
 /// Metadata attached to `Update` execution.
@@ -159,6 +176,11 @@ pub struct UpdateExecRequest {
     pub m2m_replacements: Vec<M2mWrite>,
     /// Incremental M2M diffs from `addToList` / `removeFromList`.
     pub list_changes: Option<ListChanges>,
+    /// The job that goes with the change, queued in the same transaction once a row is written.
+    pub job: Option<JobWithRecord>,
+    /// What else changes in the same transaction, each with the row of that id. The in-memory
+    /// executor has no transaction, and leaves it.
+    pub writes: Vec<(Uuid, Arc<dyn WritesWithRecord>)>,
     /// Caller props.
     pub props: InteractionProps,
 }
@@ -176,6 +198,8 @@ pub struct DeleteExecRequest {
     pub hard_delete: bool,
     /// Caller props.
     pub props: InteractionProps,
+    /// The jobs that go with the delete, queued in the same transaction once a row is deleted.
+    pub jobs: Vec<JobWithRecord>,
 }
 
 /// The list [`PgExecutor::lock_list`] holds for a move: the rows of `table`, not deleted, that hold
@@ -317,8 +341,9 @@ pub trait PgExecutor: Send + Sync {
         &self,
         req: &CountByGroupExecRequest,
     ) -> Result<CountByGroupResult, DbError>;
-    /// Executes an `INSERT` (plus optional M2M join inserts).
-    async fn insert(&self, req: &InsertExecRequest) -> Result<PgRow, DbError>;
+    /// Executes an `INSERT`, with its M2M join inserts, the updates that go with it and its job:
+    /// all of it is written, or none. Hands back the row with what the database filled in beside it.
+    async fn insert(&self, req: &InsertExecRequest) -> Result<InsertExecResult, DbError>;
     /// Executes an `UPDATE` (plus optional M2M replacements / `ListChanges` diffs), returning affected count.
     async fn update(&self, req: &UpdateExecRequest) -> Result<u64, DbError>;
     /// Executes a soft-delete or hard-delete, returning affected count.
@@ -662,9 +687,6 @@ pub(super) fn normalize_bytea_base64_for_hooks(table: &PgTableDescriptor, row: &
     }
 }
 
-/// Normalizes any remaining valid string values on `bytea` columns (such as `""` or base64 written
-/// by a hook) into Node's `JSONFunctions` `Buffer` wire form right before storage so the returned
-/// record matches what Postgres reads back (#14303).
 /// Whether `data` switches on a rule some list limits (`isEnabled: true` on a rule kind with
 /// lists): what `RuleEmptiedLimits.refuseSwitchOnWhileEmptied` is asked of.
 pub(super) fn is_rule_switch_on(table: &PgTableDescriptor, data: &PgRow) -> bool {
@@ -672,6 +694,9 @@ pub(super) fn is_rule_switch_on(table: &PgTableDescriptor, data: &PgRow) -> bool
         && !rule_emptied_limits::lists_of(table.table_name).is_empty()
 }
 
+/// Normalizes any remaining valid string values on `bytea` columns (such as `""` or base64 written
+/// by a hook) into Node's `JSONFunctions` `Buffer` wire form right before storage so the returned
+/// record matches what Postgres reads back (#14303).
 pub(super) fn normalize_bytea_for_wire(table: &PgTableDescriptor, row: &mut PgRow) {
     for col in table.columns() {
         if col.sql_type != "bytea" {
@@ -696,24 +721,15 @@ pub(super) fn check_required_fields(
     row: &mut PgRow,
     props: &InteractionProps,
 ) -> Result<(), DbError> {
-    const SYSTEM_AUTO_COLUMNS: [&str; 5] =
-        ["_id", "createdAt", "updatedAt", "deletedAt", "version"];
-    for col in table.columns() {
-        if col.default_value.is_some()
-            && !col.nullable
-            && matches!(row.get(col.name), Some(Value::Null))
-        {
+    // As the model declares them: of several fields left out, the first of the form is named.
+    let declared = table.field_order().iter();
+    for col in declared.filter_map(|name| table.find_column(name)) {
+        if falls_back_to_its_default(col) && matches!(row.get(col.name), Some(Value::Null)) {
             row.remove(col.name);
             continue;
         }
-        if !col.required
-            || col.nullable
-            || col.default_value.is_some()
-            || col.primary
-            || col.computed
-            || is_virtual_column(table.table_name, col.name)
-            || SYSTEM_AUTO_COLUMNS.contains(&col.name)
-        {
+        // A column the database lets be empty is asked for of callers only.
+        if !col.required || (col.nullable && props.is_root) || is_filled_in_for_it(table, col) {
             continue;
         }
         let is_given = |value: Option<&Value>| match value {
@@ -738,13 +754,64 @@ pub(super) fn check_required_fields(
         {
             continue;
         }
-        let title = humanize_column_name(col.name);
-        return Err(DbError::BadData(format!(
-            "{} is required. Fill in {title}, then try again.",
-            col.name
-        )));
+        return Err(required_field_missing(col.name, col.title));
     }
     Ok(())
+}
+
+/// The lists of records a create must name, as [`check_required_fields`] asks for the
+/// columns. An empty list is an answer.
+pub(super) fn check_required_lists(
+    table: &PgTableDescriptor,
+    data: &PgRow,
+    props: &InteractionProps,
+) -> Result<(), DbError> {
+    if props.is_root {
+        return Ok(());
+    }
+    let missing = table.relations().iter().find(|relation| {
+        relation.required
+            && relation.relation_type == "many-to-many"
+            && data.get(relation.property_name).is_none_or(Value::is_null)
+    });
+    missing.map_or(Ok(()), |list| {
+        Err(required_field_missing(list.property_name, list.title))
+    })
+}
+
+/// Refuses an update that takes away the value of a column that always has one, before PostgreSQL
+/// does it with words that help nobody. A setting with a default gets that instead
+/// (`read_emptied_settings`).
+pub(super) fn check_emptied_fields(table: &PgTableDescriptor, data: &PgRow) -> Result<(), DbError> {
+    let emptied = data
+        .iter()
+        .filter(|(_, value)| unwrap_typed_wire_scalar(value).is_ok_and(|value| value.is_null()))
+        .filter_map(|(name, _)| find_column(table, name))
+        .find(|col| !col.nullable && !is_filled_in_for_it(table, col));
+    match emptied {
+        Some(col) => Err(required_field_missing(col.name, col.title)),
+        None => Ok(()),
+    }
+}
+
+/// Whether something other than a write gives `col` its value: a default, the database or OneUptime.
+fn is_filled_in_for_it(table: &PgTableDescriptor, col: &PgColumnDescriptor) -> bool {
+    const SYSTEM_AUTO_COLUMNS: [&str; 5] =
+        ["_id", "createdAt", "updatedAt", "deletedAt", "version"];
+    col.default_value.is_some()
+        || col.primary
+        || col.computed
+        || is_virtual_column(table.table_name, col.name)
+        || SYSTEM_AUTO_COLUMNS.contains(&col.name)
+}
+
+/// `getRequiredFieldMessage`: its name, which an API client sends, and its title, which a
+/// form shows.
+fn required_field_missing(name: &str, title: Option<&str>) -> DbError {
+    let title = title.unwrap_or(name);
+    DbError::BadData(format!(
+        "{name} is required. Fill in {title}, then try again."
+    ))
 }
 
 /// Marks SQL this crate built as safe for `sqlx::query`: the query compiler
@@ -786,6 +853,189 @@ impl LockedList for SqlxLockedList {
         }
         tx.commit().await.map_err(database_error)
     }
+}
+
+/// `columns` of the row `id` as they are stored, or nothing where there is no such row. With
+/// `is_held`, nobody else changes the row before the transaction ends.
+async fn stored_columns(
+    tx: &mut TimedTransaction,
+    table: &'static PgTableDescriptor,
+    id: Uuid,
+    columns: &[&str],
+    is_held: bool,
+) -> Result<Option<PgRow>, DbError> {
+    let columns = columns
+        .iter()
+        .map(|column| quote_ident(column))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    let read = format!(
+        "SELECT row_to_json(r)::text AS _row FROM \
+         (SELECT {columns} FROM {} WHERE \"_id\" = $1{}) AS r",
+        quote_table_ident(table.table_name)?,
+        if is_held { " FOR NO KEY UPDATE" } else { "" },
+    );
+    let row = tx
+        .run(move |conn| {
+            Box::pin(async move {
+                sqlx::query(compiled_sql(&read))
+                    .bind(id)
+                    .fetch_optional(conn)
+                    .await
+            })
+        })
+        .await
+        .map_err(database_error)?;
+    match row.as_ref().map(row_json).transpose()? {
+        Some(Value::Object(row)) => Ok(Some(row)),
+        _ => Ok(None),
+    }
+}
+
+/// Writes what goes with the row `id`, which `tx` found as `before` and has changed since.
+async fn write_with_record(
+    tx: &mut TimedTransaction,
+    table: &'static PgTableDescriptor,
+    id: Uuid,
+    writes: &Arc<dyn WritesWithRecord>,
+    before: Option<PgRow>,
+) -> Result<(), DbError> {
+    let after = stored_columns(tx, table, id, writes.columns(), false).await?;
+    let (Some(before), Some(after)) = (before, after) else {
+        return Ok(());
+    };
+    let writes = Arc::clone(writes);
+    tx.run(move |conn| Box::pin(async move { Ok(writes.write(conn, &before, &after).await) }))
+        .await
+        .map_err(database_error)?
+}
+
+/// How one list of the rows an update writes changes.
+struct ListWrite<'a> {
+    join_table: &'a str,
+    src_col: String,
+    dst_col: String,
+    /// The entries it loses: all it has where nothing says which.
+    taken_off: Option<&'a [Uuid]>,
+    added: &'a [Uuid],
+}
+
+/// Writes one update on `tx`, and answers how many rows it wrote. The rows and their lists are
+/// written together: the update names the rows it wrote (`compile_update` aliases the table `t0`),
+/// and each list of theirs is then replaced whole, or has entries added and taken off, in the same
+/// transaction (Node: TypeORM's save of the relation, and `updateRowWithListEntries`). So is what
+/// goes with a row.
+async fn update_in(tx: &mut TimedTransaction, req: &UpdateExecRequest) -> Result<u64, DbError> {
+    let mut rows_before = Vec::with_capacity(req.writes.len());
+    for (id, writes) in &req.writes {
+        rows_before.push(stored_columns(tx, req.table, *id, writes.columns(), true).await?);
+    }
+    let returning = format!("{} RETURNING t0.\"_id\"", req.compiled.sql);
+    let params_owned = req.compiled.params.clone();
+    let started = std::time::Instant::now();
+    let written = tx
+        .run(move |conn| {
+            Box::pin(async move {
+                bind_sqlx_params(sqlx::query(compiled_sql(&returning)), &params_owned)
+                    .fetch_all(conn)
+                    .await
+            })
+        })
+        .await;
+    record_pg_query_result("UPDATE", DbPoolRole::Primary, started.elapsed(), &written);
+    let written = written
+        .map_err(|e| PostgresErrorTranslator::translate_sqlx(&e, Some(req.table.table_name)))?;
+    let mut ids = Vec::with_capacity(written.len());
+    for row in &written {
+        ids.push(row.try_get::<Uuid, _>("_id").map_err(database_error)?);
+    }
+    let mut list_writes: Vec<ListWrite<'_>> = Vec::new();
+    for rep in &req.m2m_replacements {
+        list_writes.push(ListWrite {
+            join_table: &rep.join_table,
+            src_col: rep.src_col.clone(),
+            dst_col: rep.dst_col.clone(),
+            taken_off: None,
+            added: &rep.target_ids,
+        });
+    }
+    for (name, change) in req.list_changes.iter().flatten() {
+        let Some(rel) = find_relation(req.table, name) else {
+            continue;
+        };
+        let Some(join_table) = rel.join_table else {
+            continue;
+        };
+        let (src_col, dst_col) = join_table_columns(req.table, rel);
+        list_writes.push(ListWrite {
+            join_table,
+            src_col,
+            dst_col,
+            taken_off: Some(&change.remove),
+            added: &change.add,
+        });
+    }
+    for list_write in list_writes {
+        let ListWrite {
+            join_table,
+            src_col,
+            dst_col,
+            taken_off,
+            added,
+        } = list_write;
+        let (q_jt, q_src, q_dst) = (
+            quote_ident(join_table)?,
+            quote_ident(&src_col)?,
+            quote_ident(&dst_col)?,
+        );
+        // A list sent whole loses every entry first; one changed by entry loses those taken off.
+        let delete = format!(
+            "DELETE FROM {q_jt} WHERE {q_src} = ANY($1) AND ($2::uuid[] IS NULL OR {q_dst} = ANY($2))"
+        );
+        let ids_for_del = ids.clone();
+        let taken_off_owned: Option<Vec<Uuid>> = taken_off.map(|s| s.to_vec());
+        tx.run(move |conn| {
+            Box::pin(async move {
+                sqlx::query(compiled_sql(&delete))
+                    .bind(&ids_for_del)
+                    .bind(taken_off_owned.as_deref())
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await
+        .map_err(join_table_refusal(join_table))?;
+        let insert = format!(
+            "INSERT INTO {q_jt} ({q_src}, {q_dst}) SELECT s, d FROM UNNEST($1::uuid[]) AS s, UNNEST($2::uuid[]) AS d ON CONFLICT DO NOTHING"
+        );
+        let ids_for_ins = ids.clone();
+        let added_owned = added.to_vec();
+        tx.run(move |conn| {
+            Box::pin(async move {
+                sqlx::query(compiled_sql(&insert))
+                    .bind(&ids_for_ins)
+                    .bind(&added_owned)
+                    .execute(conn)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .await
+        .map_err(join_table_refusal(join_table))?;
+    }
+    if !ids.is_empty() {
+        for ((id, writes), before) in req.writes.iter().zip(rows_before) {
+            write_with_record(tx, req.table, *id, writes, before).await?;
+        }
+    }
+    // Its job goes with them.
+    if let Some(job) = req.job.clone().filter(|_| !ids.is_empty()) {
+        tx.run(move |conn| Box::pin(async move { job.queue_on(conn).await }))
+            .await
+            .map_err(database_error)?;
+    }
+    Ok(ids.len() as u64)
 }
 
 /// The row `row_to_json` wrote as text in `_row`: read however deep a column of it nests, so
@@ -851,24 +1101,43 @@ impl PgExecutor for SqlxPgExecutor {
         Ok(CountByGroupResult { groups, has_more })
     }
 
-    async fn insert(&self, req: &InsertExecRequest) -> Result<PgRow, DbError> {
+    async fn insert(&self, req: &InsertExecRequest) -> Result<InsertExecResult, DbError> {
         let mut tx = self.primary.begin().await.map_err(database_error)?;
-        let insert_sql = req.compiled.sql.clone();
+        if !req.limits.is_empty() {
+            let limits = req.limits.clone();
+            let decided = tx
+                .run(move |conn| Box::pin(async move { Ok(decide(&limits, conn).await) }))
+                .await
+                .map_err(database_error)?;
+            if let Err(refusal) = decided {
+                // Nothing is written yet, so the connection can go back to the pool.
+                tx.rollback().await.map_err(database_error)?;
+                return Err(refusal);
+            }
+        }
+        let insert_sql = format!(
+            "WITH _ou_r AS ({}) SELECT row_to_json(_ou_r)::text AS _row FROM _ou_r",
+            req.compiled.sql
+        );
         let insert_params = req.compiled.params.clone();
         let started = std::time::Instant::now();
         let inserted = tx
             .run(move |conn| {
                 Box::pin(async move {
                     bind_sqlx_params(sqlx::query(compiled_sql(&insert_sql)), &insert_params)
-                        .execute(conn)
+                        .fetch_one(conn)
                         .await
-                        .map(|_| ())
                 })
             })
             .await;
         record_pg_query_result("INSERT", DbPoolRole::Primary, started.elapsed(), &inserted);
-        inserted
+        let inserted = inserted
             .map_err(|e| PostgresErrorTranslator::translate_sqlx(&e, Some(req.table.table_name)))?;
+        let mut record = req.row.clone();
+        if let Value::Object(mut filled_in) = row_json(&inserted)? {
+            decode_bytea_row(req.table, &mut filled_in);
+            record.extend(filled_in.into_iter().filter(|(_, value)| !value.is_null()));
+        }
         if let Some(src_id) = req.row.get("_id").and_then(|v| extract_uuid(v).ok()) {
             for m2m in &req.m2m_writes {
                 let q_jt = quote_ident(&m2m.join_table)?;
@@ -902,18 +1171,26 @@ impl PgExecutor for SqlxPgExecutor {
                 }
             }
         }
+        let mut updated = Vec::with_capacity(req.updates.len());
+        for update in &req.updates {
+            updated.push(update_in(&mut tx, update).await?);
+        }
         if let Some(job) = req.job.clone() {
             tx.run(move |conn| Box::pin(async move { job.queue_on(conn).await }))
                 .await
                 .map_err(database_error)?;
         }
         tx.commit().await.map_err(database_error)?;
-        Ok(req.row.clone())
+        Ok(InsertExecResult {
+            row: record,
+            updated,
+        })
     }
 
     async fn update(&self, req: &UpdateExecRequest) -> Result<u64, DbError> {
-        let changes = req.list_changes.iter().flatten();
-        if req.m2m_replacements.is_empty() && changes.clone().next().is_none() {
+        let changes_no_list =
+            req.m2m_replacements.is_empty() && req.list_changes.iter().flatten().next().is_none();
+        if changes_no_list && req.writes.is_empty() && req.job.is_none() {
             let sql_owned = req.compiled.sql.clone();
             let params_owned = req.compiled.params.clone();
             let started = std::time::Instant::now();
@@ -933,114 +1210,35 @@ impl PgExecutor for SqlxPgExecutor {
             })?;
             return Ok(res.rows_affected());
         }
-        // The rows and their lists are written together: the update names the rows it wrote
-        // (`compile_update` aliases the table `t0`), and each list of theirs is then replaced
-        // whole, or has entries added and taken off, in the same transaction (Node: TypeORM's
-        // save of the relation, and `updateRowWithListEntries`).
         let mut tx = self.primary.begin().await.map_err(database_error)?;
-        let returning = format!("{} RETURNING t0.\"_id\"", req.compiled.sql);
-        let params_owned = req.compiled.params.clone();
-        let started = std::time::Instant::now();
-        let written = tx
-            .run(move |conn| {
-                Box::pin(async move {
-                    bind_sqlx_params(sqlx::query(compiled_sql(&returning)), &params_owned)
-                        .fetch_all(conn)
-                        .await
-                })
-            })
-            .await;
-        record_pg_query_result("UPDATE", DbPoolRole::Primary, started.elapsed(), &written);
-        let written = written
-            .map_err(|e| PostgresErrorTranslator::translate_sqlx(&e, Some(req.table.table_name)))?;
-        let mut ids = Vec::with_capacity(written.len());
-        for row in &written {
-            ids.push(row.try_get::<Uuid, _>("_id").map_err(database_error)?);
-        }
-        let mut list_writes: Vec<(&str, String, String, Option<&[Uuid]>, &[Uuid])> = Vec::new();
-        for rep in &req.m2m_replacements {
-            list_writes.push((
-                &rep.join_table,
-                rep.src_col.clone(),
-                rep.dst_col.clone(),
-                None,
-                &rep.target_ids,
-            ));
-        }
-        for (name, change) in changes {
-            let Some(rel) = find_relation(req.table, name) else {
-                continue;
-            };
-            let Some(join_table) = rel.join_table else {
-                continue;
-            };
-            let (src_col, dst_col) = join_table_columns(req.table, rel);
-            list_writes.push((
-                join_table,
-                src_col,
-                dst_col,
-                Some(&change.remove),
-                &change.add,
-            ));
-        }
-        for (join_table, src_col, dst_col, taken_off, added) in list_writes {
-            let (q_jt, q_src, q_dst) = (
-                quote_ident(join_table)?,
-                quote_ident(&src_col)?,
-                quote_ident(&dst_col)?,
-            );
-            // A list sent whole loses every entry first (no list of entries to take off);
-            // one changed by entry loses those taken off.
-            let delete = format!(
-                "DELETE FROM {q_jt} WHERE {q_src} = ANY($1) AND ($2::uuid[] IS NULL OR {q_dst} = ANY($2))"
-            );
-            let ids_for_del = ids.clone();
-            let taken_off_owned: Option<Vec<Uuid>> = taken_off.map(|s| s.to_vec());
-            tx.run(move |conn| {
-                Box::pin(async move {
-                    sqlx::query(compiled_sql(&delete))
-                        .bind(&ids_for_del)
-                        .bind(taken_off_owned.as_deref())
-                        .execute(conn)
-                        .await
-                        .map(|_| ())
-                })
-            })
-            .await
-            .map_err(join_table_refusal(join_table))?;
-            let insert = format!(
-                "INSERT INTO {q_jt} ({q_src}, {q_dst}) SELECT s, d FROM UNNEST($1::uuid[]) AS s, UNNEST($2::uuid[]) AS d ON CONFLICT DO NOTHING"
-            );
-            let ids_for_ins = ids.clone();
-            let added_owned = added.to_vec();
-            tx.run(move |conn| {
-                Box::pin(async move {
-                    sqlx::query(compiled_sql(&insert))
-                        .bind(&ids_for_ins)
-                        .bind(&added_owned)
-                        .execute(conn)
-                        .await
-                        .map(|_| ())
-                })
-            })
-            .await
-            .map_err(join_table_refusal(join_table))?;
-        }
+        let written = update_in(&mut tx, req).await?;
         tx.commit().await.map_err(database_error)?;
-        Ok(ids.len() as u64)
+        Ok(written)
     }
 
     async fn delete(&self, req: &DeleteExecRequest) -> Result<u64, DbError> {
         let sql_owned = req.compiled.sql.clone();
         let params_owned = req.compiled.params.clone();
+        let jobs = req.jobs.clone();
         let started = std::time::Instant::now();
         let res = self
             .primary
             .execute_with(move |conn| {
                 Box::pin(async move {
-                    bind_sqlx_params(sqlx::query(compiled_sql(&sql_owned)), &params_owned)
-                        .execute(conn)
-                        .await
+                    let delete =
+                        bind_sqlx_params(sqlx::query(compiled_sql(&sql_owned)), &params_owned);
+                    if jobs.is_empty() {
+                        return delete.execute(conn).await;
+                    }
+                    let mut tx = conn.begin().await?;
+                    let deleted = delete.execute(&mut *tx).await?;
+                    if deleted.rows_affected() > 0 {
+                        for job in &jobs {
+                            job.queue_on(&mut tx).await?;
+                        }
+                    }
+                    tx.commit().await?;
+                    Ok(deleted)
                 })
             })
             .await;

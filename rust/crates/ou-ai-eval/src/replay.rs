@@ -17,8 +17,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use ou_ai::agentic::{
     AgenticStepRunRequest, AgenticStepRunner, ExternalMcpToolExecutor, ExternalReadOnlyMcpTool,
-    LlmCompletionBackend, ObservabilityToolExecutor, ToolCallInterruption, ToolExecutionOutcome,
+    LlmCompletionBackend, ObservabilityToolExecutor, RunEnd, ToolCallInterruption,
+    ToolExecutionOutcome,
 };
+use ou_ai::ai_context::AiContextActivity;
 use ou_ai::governance::{AIAgentRunLimits, AIRunLane};
 use ou_ai::investigation_card::{posted_report_of, SubjectKind};
 use ou_ai::investigation_engine::{
@@ -32,6 +34,7 @@ use ou_ai::investigation_recording::{
 };
 use ou_ai::investigation_report::humanize_tool_name;
 use ou_ai::llm::{LLMMessage, LLMProviderConfig, LLMToolDefinition};
+use ou_ai::report_text::with_ai_context;
 use ou_ai::tool_frame::{fit_to_frame, frame};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -650,6 +653,7 @@ impl ReplayToolExecutor {
                 text: answered.text_for_llm,
                 row_count: Some(0),
                 error_message: answered.error_message,
+                details: None,
             };
         }
         let citation_id = {
@@ -671,6 +675,7 @@ impl ReplayToolExecutor {
             text: frame(&citation_id, answered.row_count, &fitted),
             row_count: Some(answered.row_count),
             error_message: None,
+            details: None,
         }
     }
 
@@ -764,12 +769,15 @@ pub async fn replay_investigation(
         .or(inputs.persona_override.as_deref())
         .unwrap_or(INVESTIGATION_PERSONA);
 
-    let system = investigation_system_instructions(
+    let ai_context = inputs.ai_context.as_ref();
+    let ai_context = ai_context.and_then(AiContextActivity::from_json);
+    let instructions = investigation_system_instructions(
         prompt_time,
         &base_tools,
         persona,
         inputs.additional_instructions.as_deref(),
     );
+    let system = with_ai_context(ai_context.as_ref(), instructions);
     let question =
         investigation_question(inputs.question_override.as_deref(), &inputs.context_text);
 
@@ -805,6 +813,7 @@ pub async fn replay_investigation(
         INVESTIGATION_MAX_OUTPUT_TOKENS
     };
     request.run_lane = Some(AIRunLane::Incident);
+    request.run_end = RunEnd::WithAnswer;
     let mut limits = AIAgentRunLimits::default();
     if let Some(v) = inputs.run_limits.max_llm_calls {
         limits.max_llm_calls = Some(v);

@@ -2,17 +2,24 @@
 //! and `Slo` (1) worker jobs (4 domains, 16 core jobs).
 
 mod affected_monitors;
+mod criteria_not_judged;
+mod given_up;
 mod no_probe_can_check;
 mod owner_notices;
 mod probe_status;
+mod probes_news;
+mod rule_move;
 mod template_change_auth;
 mod template_change_requests;
+mod template_end;
 mod template_sync;
 #[cfg(test)]
 mod tests;
 
+pub use criteria_not_judged::{criteria_not_judged_job, CRITERIA_NOT_JUDGED_JOB_NAME};
+pub use given_up::{not_judged_job, not_opened_job, NotOpened, NOT_OPENED_JOB_NAME};
 pub use no_probe_can_check::{
-    checked_again_job, no_probe_can_check_job, NO_PROBE_CAN_CHECK_JOB_NAME,
+    checked_again_job, no_probe_can_check_job, no_probe_can_ping_job, NO_PROBE_CAN_CHECK_JOB_NAME,
 };
 pub use probe_status::*;
 pub use template_change_requests::{
@@ -33,11 +40,19 @@ use crate::executors::support::{failed, ExecutorDeps};
 use crate::queues::QueueName;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use criteria_not_judged::say_which_criteria_are_not_judged;
+use given_up::say_what_was_not_opened;
 use no_probe_can_check::say_whether_a_probe_can_check;
 use ou_db_pg::metadata::find_table;
+use ou_jobs::lock::SharedLock;
 use ou_jobs::PgJobQueue;
 use ou_model_hooks::monitor_template_change::{
     stamp_policies_on_template, within_criteria_change, CriteriaReplacedBecause,
+};
+use ou_model_hooks::probe_flags::{TELL_OWNERS_OF_GIVEN_MONITORS_JOB, TELL_OWNERS_OF_PROBES_JOB};
+use probes_news::{tell_owners_of_given_monitors, tell_whether_its_probes_check_it};
+use rule_move::{
+    monitors_made_meanwhile, point_auto_import_rule, RuleMove, MAX_MONITORS_PER_CHANGE,
 };
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
@@ -47,6 +62,8 @@ use template_change_auth::{
     actor_can_read_template, is_db_refusal, read_monitor_name_as_actor, TemplateChangeActor,
     MONITOR_UNREACHABLE_MESSAGE,
 };
+pub use template_end::DELETE_TEMPLATE_WHEN_DONE_REFUSED_MESSAGE;
+use template_end::{delete_unlinked_template, TemplateEnd};
 use uuid::Uuid;
 
 pub(super) const BATCH_LIMIT: i64 = 500;
@@ -60,6 +77,9 @@ pub(super) const TEMPLATE_CHANGE_STALE_QUEUED_MINUTES: i64 = 2;
 pub(super) const TEMPLATE_CHANGE_MAX_QUEUED_HOURS: i64 = 6;
 /// How often a change left behind is picked up again (`MAX_MONITOR_TEMPLATE_CHANGE_RESUMES`).
 pub(super) const MAX_TEMPLATE_CHANGE_RESUMES: i32 = 3;
+/// How often a change looks for monitors its auto import rule made while it ran
+/// (`MAX_AUTO_IMPORT_RULE_APPEND_ROUNDS`).
+const MAX_RULE_APPEND_ROUNDS: u32 = 3;
 /// Why a monitor was not reached when the change failed (`MONITOR_NOT_REACHED_FAILED`).
 pub(super) const MONITOR_NOT_REACHED_FAILED: &str = "The change stopped before it finished.";
 /// Why an alert policy's change leaves a monitor as it is (`MONITOR_NO_LONGER_THE_POLICYS`).
@@ -69,7 +89,8 @@ pub(super) const RUN_TEMPLATE_CHANGES_JOB_NAME: &str = "MonitorTemplate:RunTempl
 pub(super) const CHECK_PROBE_STATUS_JOB_NAME: &str = "ProbeStatusMonitor:CheckProbeStatus";
 pub(super) const EVENT_PROBE_STATUS_CHANGED_OWNER: &str =
     "Send probe status changed notification when I am the owner of the probe";
-pub(super) const PROBE_GRACE_NAMESPACE: &str = "probe-connection-status";
+/// The cache keys of the grace that probes get after OneUptime's own downtime.
+pub const PROBE_GRACE_NAMESPACE: &str = "probe-connection-status";
 pub(super) const PROBE_GRACE_MISSED_TICK_SECS: u64 = 120;
 pub(super) const PROBE_GRACE_COOLDOWN_SECS: u64 = 10 * 60;
 pub(super) const RECEIVING_GAP_THRESHOLD_MS: i64 = 90_000;
@@ -78,15 +99,26 @@ pub(super) const RECEIVING_OPEN_GAP_MAX_TRUST_MS: i64 = 60 * 60 * 1_000;
 pub(super) const RECEIVING_MAX_EXTENSION_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// The jobs of these domains that Node's catalog does not have.
-static JOBS_NODE_DID_NOT_HAVE: [JobSpec; 1] = [JobSpec {
-    name: NO_PROBE_CAN_CHECK_JOB_NAME,
-    domain: JobDomain::Monitor,
-    kind: JobKind::OneOff,
-    queue: QueueName::Worker,
-    timeout_ms: 300_000,
-    allow_overlap: false,
-    is_enterprise: false,
-}];
+static JOBS_NODE_DID_NOT_HAVE: [JobSpec; 5] = [
+    tells_owners(NO_PROBE_CAN_CHECK_JOB_NAME),
+    tells_owners(CRITERIA_NOT_JUDGED_JOB_NAME),
+    tells_owners(NOT_OPENED_JOB_NAME),
+    tells_owners(TELL_OWNERS_OF_PROBES_JOB),
+    tells_owners(TELL_OWNERS_OF_GIVEN_MONITORS_JOB),
+];
+
+/// A job that tells the owners of monitors about them, when something queues it.
+const fn tells_owners(name: &'static str) -> JobSpec {
+    JobSpec {
+        name,
+        domain: JobDomain::Monitor,
+        kind: JobKind::OneOff,
+        queue: QueueName::Worker,
+        timeout_ms: 300_000,
+        allow_overlap: false,
+        is_enterprise: false,
+    }
+}
 
 /// Registers executors for [`JobDomain::Monitor`], [`JobDomain::Probe`] and
 /// [`JobDomain::TelemetryMonitor`]. The SLO domain's one job, `Slo:EvaluateSlos`, is
@@ -160,6 +192,14 @@ impl DomainJobExecutor for MonitorsExecutor {
                 monitor_status_follow_up::follow_up_status_changes(&self.deps, ctx).await?
             }
             NO_PROBE_CAN_CHECK_JOB_NAME => say_whether_a_probe_can_check(&self.deps, ctx).await?,
+            NOT_OPENED_JOB_NAME => say_what_was_not_opened(&self.deps, ctx).await?,
+            CRITERIA_NOT_JUDGED_JOB_NAME => {
+                say_which_criteria_are_not_judged(&self.deps, ctx).await?
+            }
+            TELL_OWNERS_OF_PROBES_JOB => tell_whether_its_probes_check_it(&self.deps, ctx).await?,
+            TELL_OWNERS_OF_GIVEN_MONITORS_JOB => {
+                tell_owners_of_given_monitors(&self.deps, ctx).await?
+            }
             "Probe:UpdateConnectionStatus" => {
                 update_probe_connection_status(&self.deps, &ctx.deadline).await?
             }
@@ -428,42 +468,21 @@ pub(super) async fn run_template_changes(
     Ok(processed_changes)
 }
 
-fn template_change_advisory_lock_key(change_id: Uuid) -> i64 {
-    let bytes = change_id.as_bytes();
-    let hi = i64::from_be_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
-    let lo = i64::from_be_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
-    // Domain-separated XOR hash for MonitorTemplateChange advisory locking.
-    hi ^ lo ^ 0x4d54_4348_4c4f_434b_i64
-}
-
 pub(super) async fn execute_single_template_change(
     deps: &ExecutorDeps,
     change_id: Uuid,
     deadline: &JobDeadline,
 ) -> Result<bool, HandlerError> {
-    // Serialize concurrent rollouts of the same MonitorTemplateChange across worker pods
-    // using a PostgreSQL session advisory lock on a pinned connection (#16143).
-    let lock_key = template_change_advisory_lock_key(change_id);
-    let mut lock_conn = deps.pool.acquire().await.map_err(failed)?;
-    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(lock_key)
-        .fetch_one(&mut *lock_conn)
+    // One rollout of a change at a time, whichever process runs it (#16143).
+    let name = format!("monitor-template-change:{change_id}");
+    let Some(lock) = SharedLock::try_hold(&deps.pool, &name)
         .await
-        .map_err(failed)?;
-    if !acquired {
+        .map_err(failed)?
+    else {
         return Ok(false);
-    }
-
+    };
     let result = run_claimed_template_change(deps, change_id, deadline).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(lock_key)
-        .execute(&mut *lock_conn)
-        .await;
-    drop(lock_conn);
+    lock.release().await;
     result
 }
 
@@ -485,9 +504,8 @@ async fn persist_template_change_progress(
             lines,
             resolved_incidents,
             resolved_alerts,
-            is_template_deleted: false,
-            is_auto_import_rule_pointed: None,
-            auto_import_rule_error: None,
+            template_end: None,
+            rule_move: None,
             error_message: None,
             mark_completed: status != "Running",
         },
@@ -505,6 +523,9 @@ struct ClaimedTemplateChange {
     clear_template_settings: bool,
     delete_template_when_done: bool,
     target_ids: Vec<String>,
+    /// How many of `target_ids` were handed out to be changed.
+    position: usize,
+    rule_append_rounds: u32,
     lines: Vec<Value>,
     processed_ids: HashSet<String>,
     resolved_incidents: u64,
@@ -522,6 +543,60 @@ impl ClaimedTemplateChange {
             matches!(outcome, Some("changed" | "unchanged"))
         };
         self.lines.iter().filter(is_on_it).count() >= self.target_ids.len()
+    }
+
+    /// The next monitor to change. After the last one come those that the auto import rule of
+    /// the change made meanwhile, so that none is left behind when the rule is moved.
+    async fn next_monitor(
+        &mut self,
+        deps: &ExecutorDeps,
+        actor: &TemplateChangeActor,
+    ) -> Result<Option<String>, HandlerError> {
+        if self.position == self.target_ids.len() {
+            self.add_monitors_made_meanwhile(deps, actor).await?;
+        }
+        let next = self.target_ids.get(self.position).cloned();
+        self.position += usize::from(next.is_some());
+        Ok(next)
+    }
+
+    async fn add_monitors_made_meanwhile(
+        &mut self,
+        deps: &ExecutorDeps,
+        actor: &TemplateChangeActor,
+    ) -> Result<(), HandlerError> {
+        let (Some(rule_id), Some(template_id)) = (self.auto_import_rule_id, self.template_id)
+        else {
+            return Ok(());
+        };
+        if self.stopped || self.kind != "link" || self.rule_append_rounds >= MAX_RULE_APPEND_ROUNDS
+        {
+            return Ok(());
+        }
+        self.rule_append_rounds += 1;
+        let made = monitors_made_meanwhile(
+            deps,
+            actor,
+            (self.project_id, rule_id),
+            template_id,
+            &self.target_ids,
+        )
+        .await?;
+        if made.is_empty() || self.target_ids.len() + made.len() > MAX_MONITORS_PER_CHANGE {
+            return Ok(());
+        }
+        self.target_ids.extend(made);
+        // Kept, so a run that goes on after this one knows them.
+        sqlx::query(
+            r#"UPDATE "MonitorTemplateChange" SET "monitorIds" = $2, "updatedAt" = NOW()
+               WHERE "_id" = $1"#,
+        )
+        .bind(self.change_id)
+        .bind(json!(self.target_ids))
+        .execute(&deps.pool)
+        .await
+        .map_err(failed)?;
+        Ok(())
     }
 
     async fn fail(
@@ -545,9 +620,8 @@ impl ClaimedTemplateChange {
                 lines: &self.lines,
                 resolved_incidents: self.resolved_incidents,
                 resolved_alerts: self.resolved_alerts,
-                is_template_deleted: false,
-                is_auto_import_rule_pointed: None,
-                auto_import_rule_error: None,
+                template_end: None,
+                rule_move: None,
                 error_message: Some(error_message),
                 mark_completed: true,
             },
@@ -669,6 +743,8 @@ async fn claim_template_change_row(
         clear_template_settings,
         delete_template_when_done,
         target_ids,
+        position: 0,
+        rule_append_rounds: 0,
         lines,
         processed_ids,
         resolved_incidents,
@@ -746,8 +822,7 @@ async fn run_claimed_template_change(
     };
     let mut since_flush = 0usize;
 
-    let target_ids_snapshot = run.target_ids.clone();
-    for mid in &target_ids_snapshot {
+    while let Some(mid) = run.next_monitor(deps, &actor).await? {
         if run.processed_ids.contains(&mid.to_ascii_lowercase()) {
             continue;
         }
@@ -801,7 +876,7 @@ async fn run_claimed_template_change(
             &actor,
             &TemplateMonitorChangeInput {
                 project_id: run.project_id,
-                monitor_id_str: mid,
+                monitor_id_str: &mid,
                 kind: &run.kind,
                 target_template_id: run.template_id,
                 template: loaded_template.as_ref(),
@@ -847,23 +922,31 @@ async fn run_claimed_template_change(
         return Ok(true);
     }
 
-    let mut is_template_deleted = false;
-    let mut is_auto_import_rule_pointed: Option<bool> = None;
-    let mut auto_import_rule_error: Option<String> = None;
+    let mut template_end: Option<TemplateEnd> = None;
+    let mut rule_move: Option<RuleMove> = None;
 
-    if run.delete_template_when_done && run.kind == "unlink" {
-        if let Some(tid) = run.template_id {
-            is_template_deleted =
-                try_delete_unlinked_template(deps, &actor, run.project_id, tid).await;
+    if let Some(tid) = run.template_id {
+        let deletes_template = run.delete_template_when_done && run.kind == "unlink";
+        let moved_rule = run.auto_import_rule_id.filter(|_| run.kind == "link");
+        if deletes_template || moved_rule.is_some() {
+            // Kept first: when what follows cannot be read, the change goes on from here later.
+            persist_template_change_progress(
+                &deps.pool,
+                change_id,
+                "Running",
+                &run.target_ids,
+                &run.lines,
+                run.resolved_incidents,
+                run.resolved_alerts,
+            )
+            .await?;
         }
-    }
-
-    if let (Some(rule_id), Some(tid)) = (run.auto_import_rule_id, run.template_id) {
-        if run.kind == "link" {
-            let (pointed, err_msg) =
-                try_point_auto_import_rule(deps, &actor, run.project_id, rule_id, tid).await;
-            is_auto_import_rule_pointed = pointed;
-            auto_import_rule_error = err_msg;
+        if deletes_template {
+            template_end = Some(delete_unlinked_template(deps, &actor, run.project_id, tid).await?);
+        }
+        if let Some(rule_id) = moved_rule {
+            rule_move =
+                Some(point_auto_import_rule(deps, &actor, run.project_id, rule_id, tid).await?);
         }
     }
 
@@ -891,9 +974,8 @@ async fn run_claimed_template_change(
             lines: &run.lines,
             resolved_incidents: run.resolved_incidents,
             resolved_alerts: run.resolved_alerts,
-            is_template_deleted,
-            is_auto_import_rule_pointed,
-            auto_import_rule_error: auto_import_rule_error.as_deref(),
+            template_end: template_end.as_ref(),
+            rule_move: rule_move.as_ref(),
             error_message: None,
             mark_completed: true,
         },
@@ -1352,160 +1434,20 @@ async fn process_single_monitor_in_template_change(
     }
 }
 
-async fn try_delete_unlinked_template(
-    deps: &ExecutorDeps,
-    actor: &TemplateChangeActor,
-    project_id: Uuid,
-    template_id: Uuid,
-) -> bool {
-    let pool = &deps.pool;
-    let remaining_monitors: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "Monitor"
-           WHERE "projectId" = $1 AND "monitorTemplateId" = $2 AND "deletedAt" IS NULL"#,
-    )
-    .bind(project_id)
-    .bind(template_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(1);
-    if remaining_monitors > 0 {
-        return false;
-    }
-    let blocking_policies: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "NetworkAlertPolicy"
-           WHERE "projectId" = $1 AND "monitorTemplateId" = $2 AND "deletedAt" IS NULL"#,
-    )
-    .bind(project_id)
-    .bind(template_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
-    if blocking_policies > 0 {
-        return false;
-    }
-    let blocking_rules: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*) FROM "NetworkDeviceAutoImportRule"
-           WHERE "projectId" = $1 AND "monitorTemplateId" = $2 AND "deletedAt" IS NULL"#,
-    )
-    .bind(project_id)
-    .bind(template_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
-    if blocking_rules > 0 {
-        return false;
-    }
-
-    let Some(tpl_table) = find_table("MonitorTemplate") else {
-        return false;
-    };
-    deps.service
-        .delete_one_by_id(tpl_table, template_id, false, actor.props())
-        .await
-        .is_ok_and(|deleted| deleted > 0)
+struct TemplateChangePersistState<'a> {
+    change_id: Uuid,
+    status: &'a str,
+    target_ids: &'a [String],
+    lines: &'a [Value],
+    resolved_incidents: u64,
+    resolved_alerts: u64,
+    template_end: Option<&'a TemplateEnd>,
+    rule_move: Option<&'a RuleMove>,
+    error_message: Option<&'a str>,
+    mark_completed: bool,
 }
 
-async fn try_point_auto_import_rule(
-    deps: &ExecutorDeps,
-    actor: &TemplateChangeActor,
-    project_id: Uuid,
-    rule_id: Uuid,
-    target_template_id: Uuid,
-) -> (Option<bool>, Option<String>) {
-    let pool = &deps.pool;
-    let current_tpl: Option<Option<Uuid>> = sqlx::query_scalar(
-        r#"SELECT "monitorTemplateId"
-           FROM "NetworkDeviceAutoImportRule"
-           WHERE "_id" = $1 AND "projectId" = $2 AND "deletedAt" IS NULL"#,
-    )
-    .bind(rule_id)
-    .bind(project_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-
-    let Some(current_tpl) = current_tpl else {
-        return (
-            None,
-            Some(
-                "The rule was deleted while its monitors moved, so no rule was pointed at the template."
-                    .to_string(),
-            ),
-        );
-    };
-    if current_tpl == Some(target_template_id) {
-        return (Some(true), None);
-    }
-    let Some(old_tpl_id) = current_tpl else {
-        return (
-            None,
-            Some(
-                "The rule's monitor template was cleared while its monitors moved, so it was left as it is."
-                    .to_string(),
-            ),
-        );
-    };
-
-    let left: i64 = sqlx::query_scalar(
-        r#"SELECT COUNT(*)
-           FROM "Monitor"
-           WHERE "projectId" = $1
-             AND "monitorTemplateId" = $2
-             AND "autoProvisionedNetworkDeviceId" IS NOT NULL
-             AND "networkAlertPolicyId" IS NULL
-             AND "deletedAt" IS NULL"#,
-    )
-    .bind(project_id)
-    .bind(old_tpl_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(1);
-
-    if left > 0 {
-        return (Some(false), None);
-    }
-
-    let Some(rule_table) = find_table("NetworkDeviceAutoImportRule") else {
-        return (
-            Some(false),
-            Some("NetworkDeviceAutoImportRule table missing from schema.".to_string()),
-        );
-    };
-    let mut patch = Map::new();
-    patch.insert(
-        "monitorTemplateId".to_string(),
-        Value::String(target_template_id.to_string()),
-    );
-    match deps
-        .service
-        .update_one_by_id(rule_table, rule_id, patch, None, actor.props())
-        .await
-    {
-        Ok(0) => (
-            Some(false),
-            Some("You do not have permission to update this auto import rule.".to_string()),
-        ),
-        Ok(_) => (Some(true), None),
-        Err(err) => (Some(false), Some(err.to_string())),
-    }
-}
-
-pub(super) struct TemplateChangePersistState<'a> {
-    pub(super) change_id: Uuid,
-    pub(super) status: &'a str,
-    pub(super) target_ids: &'a [String],
-    pub(super) lines: &'a [Value],
-    pub(super) resolved_incidents: u64,
-    pub(super) resolved_alerts: u64,
-    pub(super) is_template_deleted: bool,
-    pub(super) is_auto_import_rule_pointed: Option<bool>,
-    pub(super) auto_import_rule_error: Option<&'a str>,
-    pub(super) error_message: Option<&'a str>,
-    pub(super) mark_completed: bool,
-}
-
-pub(super) async fn persist_template_change_state(
+async fn persist_template_change_state(
     pool: &PgPool,
     state: &TemplateChangePersistState<'_>,
 ) -> Result<(), HandlerError> {
@@ -1516,9 +1458,8 @@ pub(super) async fn persist_template_change_state(
         lines,
         resolved_incidents,
         resolved_alerts,
-        is_template_deleted,
-        is_auto_import_rule_pointed,
-        auto_import_rule_error,
+        template_end,
+        rule_move,
         error_message,
         mark_completed,
     } = *state;
@@ -1552,19 +1493,9 @@ pub(super) async fn persist_template_change_state(
     let mut results_obj = Map::new();
     results_obj.insert("processedCount".to_string(), json!(lines.len()));
     results_obj.insert("lines".to_string(), Value::Array(lines.to_vec()));
-    results_obj.insert(
-        "isTemplateDeleted".to_string(),
-        Value::Bool(is_template_deleted),
-    );
-    if let Some(pointed) = is_auto_import_rule_pointed {
-        results_obj.insert("isAutoImportRulePointed".to_string(), Value::Bool(pointed));
-    }
-    if let Some(err) = auto_import_rule_error {
-        results_obj.insert(
-            "autoImportRuleError".to_string(),
-            Value::String(err.to_string()),
-        );
-    }
+    results_obj.insert("isTemplateDeleted".to_string(), json!(false));
+    results_obj.extend(template_end.map(TemplateEnd::as_result));
+    results_obj.extend(rule_move.map(RuleMove::as_result));
 
     sqlx::query(
         r#"UPDATE "MonitorTemplateChange"

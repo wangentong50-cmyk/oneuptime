@@ -38,9 +38,10 @@ ou-db-pg.workspace = true
 ou-domain-core.workspace = true
 ou-domain-platform.workspace = true
 ou-frontend-host.workspace = true
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 ou-jobs.workspace = true
 ou-log-redaction.workspace = true
+ou-model-hooks.workspace = true
 ou-monitor-text.workspace = true
 ou-notifications.workspace = true
 ou-runtime.workspace = true
@@ -56,8 +57,6 @@ parking_lot.workspace = true
 rand.workspace = true
 regex-automata.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -66,7 +65,6 @@ subtle.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -78,10 +76,13 @@ ou-base-api = { workspace = true, features = ["testkit"] }
 ou-cache = { workspace = true, features = ["testing"] }
 ou-db-ch = { workspace = true, features = ["testing"] }
 ou-db-pg = { workspace = true, features = ["testing"] }
+ou-http-kit = { workspace = true, features = ["testing"] }
 ou-model-hooks.workspace = true
 ou-notifications = { workspace = true, features = ["testkit"] }
 ou-testkit.workspace = true
 rcgen.workspace = true
+rustls.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 tower.workspace = true
 tracing-subscriber.workspace = true

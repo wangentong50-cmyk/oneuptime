@@ -37,8 +37,9 @@ use uuid::Uuid;
 
 /// How many rows one write sends (`WRITE_BATCH_SIZE`).
 const WRITE_BATCH_SIZE: usize = 200;
-/// The most resources a project's account is matched against (`LIMIT_MAX`).
-const INDEX_MAX_RESOURCES: i64 = 10_000;
+/// How many of an account's archived resources changes are matched against, the last archived
+/// first (`LIMIT_MAX`); its live ones are all matched.
+const INDEX_MAX_ARCHIVED_RESOURCES: i64 = 10_000;
 /// The claims' namespace in the shared cache (`CLOUD_CHANGE_CLAIM_NAMESPACE`).
 pub const CLOUD_CHANGE_CLAIM_NAMESPACE: &str = "cloud-change-recorded";
 /// How long a claim is kept (`CLOUD_CHANGE_CLAIM_SECONDS`): longer than any read looks back.
@@ -64,6 +65,7 @@ pub mod attribute {
     pub const CLOUD_EVENT_ID: &str = "oneuptime.cloud.event_id";
     pub const CLOUD_GRANTS_ACCESS: &str = "oneuptime.cloud.grants_access";
     pub const CLOUD_CHANGES_POSTURE: &str = "oneuptime.cloud.changes_posture";
+    pub const CLOUD_REMOVES_PROTECTION: &str = "oneuptime.cloud.removes_protection";
     pub const CLOUD_ACCOUNT_RECORD_ID: &str = "oneuptime.cloud_account.id";
     pub const MADE_BY: &str = "oneuptime.change.made_by";
     pub const RUNNER_JOB_ID: &str = "oneuptime.runner_job.id";
@@ -120,6 +122,8 @@ pub struct CloudChange {
     pub grants_access: Option<bool>,
     /// Whether it changed how a resource is protected (a table's encryption), when it says.
     pub changes_posture: Option<bool>,
+    /// Whether it turned a bucket's versioning or access logging off, or on, when it says.
+    pub removes_protection: Option<bool>,
     pub resources: Vec<TouchedResource>,
     pub failed: bool,
     /// A health event's own title and description, as the provider wrote them.
@@ -465,6 +469,9 @@ pub fn build_entry_with_attribution(
         if let Some(posture) = change.changes_posture {
             put(attribute::CLOUD_CHANGES_POSTURE, posture.to_string());
         }
+        if let Some(removes) = change.removes_protection {
+            put(attribute::CLOUD_REMOVES_PROTECTION, removes.to_string());
+        }
     }
     if let Some(resource) = resource {
         put(attribute::RESOURCE_TYPE, "CloudResource".to_string());
@@ -587,7 +594,8 @@ async fn release(sink: &ChangeSink<'_>, project_id: Uuid, pending: &[Pending<'_>
     }
 }
 
-/// The resources of one account the changes are matched against (`loadIndex`).
+/// The resources of one account the changes are matched against (`loadIndex`). Archived ones too:
+/// a change that removed a resource may be read when its row is archived already.
 async fn load_index(
     pool: &PgPool,
     project_id: Uuid,
@@ -598,13 +606,18 @@ async fn load_index(
         r#"SELECT "_id", "name", "providerResourceId", "cloudResourceType" FROM "CloudResource"
            WHERE "projectId" = $1 AND "cloudProvider" = $2
              AND LOWER("cloudAccountId") = LOWER(TRIM($3)) AND "deletedAt" IS NULL
-           ORDER BY "createdAt" ASC, "_id" ASC
-           LIMIT $4"#,
+             AND ("isArchived" = FALSE OR "_id" IN (
+                 SELECT "_id" FROM "CloudResource"
+                 WHERE "projectId" = $1 AND "cloudProvider" = $2
+                   AND LOWER("cloudAccountId") = LOWER(TRIM($3)) AND "deletedAt" IS NULL
+                   AND "isArchived" = TRUE
+                 ORDER BY "archivedAt" DESC NULLS LAST
+                 LIMIT $4))"#,
     )
     .bind(project_id)
     .bind(provider)
     .bind(account_id)
-    .bind(INDEX_MAX_RESOURCES)
+    .bind(INDEX_MAX_ARCHIVED_RESOURCES)
     .fetch_all(pool)
     .await?;
     let mut resources = Vec::with_capacity(rows.len());
@@ -889,6 +902,7 @@ pub(crate) mod json {
             actor_session: None,
             grants_access: value.get("grantsAccess").and_then(Value::as_bool),
             changes_posture: value.get("changesPosture").and_then(Value::as_bool),
+            removes_protection: None,
             resources: value
                 .get("resources")
                 .and_then(Value::as_array)
@@ -1051,6 +1065,7 @@ mod tests {
             actor_session: None,
             grants_access: None,
             changes_posture: None,
+            removes_protection: None,
             resources: vec![TouchedResource {
                 id: "arn:aws:ecs:us-east-1:123456789012:service/prod/checkout-api".to_string(),
                 resource_type: None,
@@ -1230,6 +1245,7 @@ mod tests {
             actor_session: None,
             grants_access: None,
             changes_posture: None,
+            removes_protection: None,
             resources: Vec::new(),
             failed: false,
             title: Some("Updated security group".into()),

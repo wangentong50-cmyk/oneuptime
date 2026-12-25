@@ -33,6 +33,7 @@ use ou_db_pg::{
     CreateBy, DbError, HookContext, ModelHooks, OnCreate, PgHookRegistry, PgRow, PgService,
     PgServiceConfig, SqlxPgExecutor,
 };
+use ou_domain_core::network_parity::register_network_hooks;
 use ou_domain_core::{
     CoreDomainConfig, CoreDomainState, InMemoryCoreStore, MonitorRecord, MonitorStore,
 };
@@ -74,21 +75,19 @@ use uuid::Uuid;
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
-/// Minimal `ModelHooks` stand-in setting initial created state on `Incident`/`Alert`
-/// and advancing current state when `IncidentStateTimeline`/`AlertStateTimeline` rows
-/// are written (matching Node's service hooks).
+/// Minimal `ModelHooks` stand-in setting initial created state on `Incident`/`Alert`, the
+/// first status on `Monitor`, and advancing current state when
+/// `IncidentStateTimeline`/`AlertStateTimeline` rows are written (matching Node's service hooks).
 #[derive(Debug)]
 struct RecordStateHooks {
     pool: PgPool,
 }
 
 impl RecordStateHooks {
-    fn kind_of(table: &str) -> Option<(RecordKind, bool)> {
+    fn kind_of_timeline(table: &str) -> Option<RecordKind> {
         match table {
-            "Incident" => Some((RecordKind::Incident, false)),
-            "Alert" => Some((RecordKind::Alert, false)),
-            "IncidentStateTimeline" => Some((RecordKind::Incident, true)),
-            "AlertStateTimeline" => Some((RecordKind::Alert, true)),
+            "IncidentStateTimeline" => Some(RecordKind::Incident),
+            "AlertStateTimeline" => Some(RecordKind::Alert),
             _ => None,
         }
     }
@@ -107,25 +106,25 @@ impl ModelHooks for RecordStateHooks {
         ctx: HookContext<'_>,
         mut create_by: CreateBy,
     ) -> Result<OnCreate, DbError> {
-        let Some((kind, is_timeline)) = Self::kind_of(ctx.table.table_name) else {
-            return Ok(OnCreate::new(create_by));
+        // The column that holds it, and where the project's first one is.
+        let (column, table, is_first) = match ctx.table.table_name {
+            "Incident" => ("currentIncidentStateId", "IncidentState", "isCreatedState"),
+            "Alert" => ("currentAlertStateId", "AlertState", "isCreatedState"),
+            "Monitor" => (
+                "currentMonitorStatusId",
+                "MonitorStatus",
+                "isOperationalState",
+            ),
+            _ => return Ok(OnCreate::new(create_by)),
         };
-        if !is_timeline {
-            let state_table = match kind {
-                RecordKind::Incident => "IncidentState",
-                RecordKind::Alert => "AlertState",
-            };
-            let created: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                r#"SELECT "_id" FROM "{state_table}" WHERE "projectId" = $1 AND "isCreatedState" = true LIMIT 1"#
-            )))
-            .bind(Self::id_in(&create_by.data, "projectId"))
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| DbError::Database(e.to_string()))?;
-            create_by
-                .data
-                .insert(kind.current_state_column().to_string(), json!(created));
-        }
+        let first: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            r#"SELECT "_id" FROM "{table}" WHERE "projectId" = $1 AND "{is_first}" = true LIMIT 1"#
+        )))
+        .bind(Self::id_in(&create_by.data, "projectId"))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DbError::Database(e.to_string()))?;
+        create_by.data.insert(column.to_string(), json!(first));
         Ok(OnCreate::new(create_by))
     }
 
@@ -135,7 +134,7 @@ impl ModelHooks for RecordStateHooks {
         _on_create: &mut OnCreate,
         created: PgRow,
     ) -> Result<PgRow, DbError> {
-        if let Some((kind, true)) = Self::kind_of(ctx.table.table_name) {
+        if let Some(kind) = Self::kind_of_timeline(ctx.table.table_name) {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"UPDATE "{}" SET "{}" = $1 WHERE "_id" = $2"#,
                 kind.table(),
@@ -279,15 +278,30 @@ pub(super) fn build_evaluator_and_store(
     lock: Arc<dyn DistributedLock>,
 ) -> Result<(PgMonitorEvaluator, Arc<InMemoryCoreStore>), Box<dyn Error + Send + Sync>> {
     let store = Arc::new(InMemoryCoreStore::new());
+    let evaluator = PgMonitorEvaluator::new(
+        pool.clone(),
+        Arc::new(statuses_in(&store)),
+        records_on(pool)?,
+        lock,
+    );
+    Ok((evaluator, store))
+}
+
+/// Writes the monitors' statuses to `store`.
+pub(super) fn statuses_in(store: &Arc<InMemoryCoreStore>) -> CoreStatusWriter {
     let resolver = Arc::new(InMemoryAuthResolver::new(concat!(
         "wave2d",
         "-monitor-test"
     )));
-    let domain_state = Arc::new(CoreDomainState::with_in_memory_providers(
+    CoreStatusWriter::new(Arc::new(CoreDomainState::with_in_memory_providers(
         CoreDomainConfig::default(),
         resolver,
         store.clone(),
-    ));
+    )))
+}
+
+/// The monitors' incidents and alerts on `pool`, which have states as the server gives them.
+pub(super) fn records_on(pool: &PgPool) -> Result<MonitorRecords, Box<dyn Error + Send + Sync>> {
     let mut hooks = PgHookRegistry::new();
     let hook_impl = Arc::new(RecordStateHooks { pool: pool.clone() });
     for table in [
@@ -295,9 +309,11 @@ pub(super) fn build_evaluator_and_store(
         "Alert",
         "IncidentStateTimeline",
         "AlertStateTimeline",
+        "Monitor",
     ] {
         hooks.register(table, hook_impl.clone())?;
     }
+    register_network_hooks(&mut hooks)?;
     let service = Arc::new(PgService::new(
         Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
         PgServiceConfig {
@@ -305,14 +321,11 @@ pub(super) fn build_evaluator_and_store(
             ..PgServiceConfig::default()
         },
     ));
-    let records = MonitorRecords::new(pool.clone(), service, &EnvSource::new());
-    let evaluator = PgMonitorEvaluator::new(
+    Ok(MonitorRecords::new(
         pool.clone(),
-        Arc::new(CoreStatusWriter::new(domain_state)),
-        records,
-        lock,
-    );
-    Ok((evaluator, store))
+        service,
+        &EnvSource::new(),
+    ))
 }
 
 pub(super) async fn seed_monitor(
@@ -570,10 +583,10 @@ async fn multi_probe_agreement_all_quorum_any_disconnected_and_valkey_verdicts()
         return Ok(());
     };
     let valkey_client = valkey.client().clone();
-    let lock: Arc<dyn DistributedLock> = Arc::new(valkey);
+    let lock: Arc<dyn DistributedLock> = Arc::new(valkey.clone());
     let seeded = seed_project_fixture(&pool).await?;
     let (base_eval, store) = build_evaluator_and_store(&pool, lock)?;
-    let evaluator = base_eval.with_valkey(valkey_client.clone());
+    let evaluator = base_eval.with_valkey(valkey);
     let now = Utc::now();
 
     let step_id = "step-mp";
@@ -646,6 +659,23 @@ async fn multi_probe_agreement_all_quorum_any_disconnected_and_valkey_verdicts()
         Some(seeded.offline_status_id.to_string().as_str())
     );
     assert_eq!(r3.incidents_opened.len(), 1);
+    // The incident and the status event name both probes, the one added last first.
+    for (read, id) in [
+        (
+            r#"SELECT "rootCause" FROM "Incident" WHERE "_id" = $1"#,
+            r3.incidents_opened[0],
+        ),
+        (
+            r#"SELECT "rootCause" FROM "MonitorStatusTimeline" WHERE "monitorId" = $1"#,
+            mon_all,
+        ),
+    ] {
+        let root_cause: String = sqlx::query_scalar(read).bind(id).fetch_one(&pool).await?;
+        assert!(
+            root_cause.contains("\n**Probes in Agreement**: EU-West, US-East\n"),
+            "{root_cause}"
+        );
+    }
     let timeline = store.list_monitor_timeline(&mon_all.to_string()).await?;
     assert_eq!(timeline.len(), 1);
     assert!(
@@ -916,23 +946,30 @@ async fn a_check_is_kept_without_the_values_of_the_secrets_its_monitor_names() -
         build_evaluator_and_store(&pool, Arc::new(LocalCacheBackend::new(100)))?;
     let evaluator = evaluator.with_secret_values_hidden(KeySecrets::new("hide-test-secret", None));
     let now = Utc::now();
-    let api_key = "sk-live-4242-hidden-value";
-    sqlx::query(
-        r#"INSERT INTO "MonitorSecret" ("_id", "version", "projectId", "name", "monitorAccess", "secretType", "secretValue")
-           VALUES ($1, 1, $2, 'ApiKey', 'All Monitors', 'Text', $3)"#,
-    )
-    .bind(Uuid::new_v4())
-    .bind(seeded.project_id)
-    .bind(api_key)
-    .execute(&pool)
-    .await?;
+    let (api_key, pin) = ("sk-live-4242-hidden-value", "48213925");
+    for (name, value) in [("ApiKey", api_key), ("Pin", pin)] {
+        sqlx::query(
+            r#"INSERT INTO "MonitorSecret" ("_id", "version", "projectId", "name", "monitorAccess", "secretType", "secretValue")
+               VALUES ($1, 1, $2, $3, 'All Monitors', 'Text', $4)"#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(seeded.project_id)
+        .bind(name)
+        .bind(value)
+        .execute(&pool)
+        .await?;
+    }
     let step_id = "step-secret";
-    let destination = json!({ "_type": "URL", "value": "https://api.example.com/v1?key={{monitorSecrets.ApiKey}}" });
+    let destination = json!({ "_type": "URL", "value": "https://api.example.com/v1?key={{monitorSecrets.ApiKey}}&pin={{monitorSecrets.Pin}}" });
+    // The second reads the body, which is still JSON though a number in it was a secret.
     let steps = single_criteria_steps(
         step_id,
         "crit-down",
         &seeded,
-        json!([{ "checkOn": "Is Online", "filterType": "False" }]),
+        json!([
+            { "checkOn": "Is Online", "filterType": "False" },
+            { "checkOn": "JavaScript Expression", "value": "{{responseBody.queued}} > 5" },
+        ]),
         Some(("monitorDestination", destination.clone())),
     );
     let monitor = seed_monitor(&pool, &store, &seeded, "API", steps.clone(), None, true).await?;
@@ -944,9 +981,11 @@ async fn a_check_is_kept_without_the_values_of_the_secrets_its_monitor_names() -
         "probeId": probe,
         "monitorStepId": step_id,
         "isOnline": false,
-        "monitorDestination": format!("https://api.example.com/v1?key={api_key}"),
-        "responseBody": format!("{{\"echo\":\"{api_key}\"}}"),
-        "responseHeaders": { "x-echo": format!("Bearer {api_key}") },
+        "responseCode": 401,
+        "responseTimeInMs": 48_213_925,
+        "monitorDestination": format!("https://api.example.com/v1?key={api_key}&pin={pin}"),
+        "responseBody": format!(r#"{{"echo":"{api_key}","pin":{pin},"queued":12}}"#),
+        "responseHeaders": { "x-echo": format!("Bearer {}", api_key.replace('-', "%2D")) },
         "failureCause": format!("401: the key {api_key} is not valid"),
     });
     let evaluation = evaluator.evaluate_probe_response(&check, now).await?;
@@ -965,7 +1004,7 @@ async fn a_check_is_kept_without_the_values_of_the_secrets_its_monitor_names() -
         .ok_or("missing statusChangeLog")?;
     kept.push(change.to_string());
     for row in &kept {
-        assert!(!row.contains(api_key), "{row}");
+        assert!(!row.contains(api_key) && !row.contains("%2D"), "{row}");
     }
     let last_log: Option<Value> = sqlx::query_scalar(
         r#"SELECT "lastMonitoringLog" FROM "MonitorProbe" WHERE "monitorId" = $1 AND "probeId" = $2"#,
@@ -977,9 +1016,11 @@ async fn a_check_is_kept_without_the_values_of_the_secrets_its_monitor_names() -
     let last_log = last_log.ok_or("missing lastMonitoringLog")?;
     assert_eq!(
         last_log[step_id]["responseBody"],
-        json!("{\"echo\":\"[REDACTED]\"}")
+        json!(r#"{"echo":"[REDACTED]","pin":"[REDACTED]","queued":12}"#)
     );
     assert_eq!(last_log[step_id]["isOnline"], json!(false));
+    // What the probe measured is no secret, whatever its digits.
+    assert_eq!(last_log[step_id]["responseTimeInMs"], json!(48_213_925));
 
     // A monitor test: the monitor's own secrets, and for one not saved yet, the project's.
     let tested = evaluator
@@ -1104,6 +1145,16 @@ async fn remaining_probed_and_operational_monitor_types_end_to_end() -> TestResu
                     "registrar": "Cloudflare, Inc.",
                     "nameServers": ["ns1.cloudflare.com"]
                 }
+            }),
+        ),
+        (
+            // What the first of the default criteria asks: nobody owns this domain.
+            monitor_type::DOMAIN,
+            json!([{ "checkOn": "Is Online", "filterType": "False" }]),
+            json!({
+                "isOnline": false,
+                "failureCause": "The WHOIS server for example.io reports that this domain is not registered (answer: Domain not found).",
+                "domainResponse": { "isOnline": false, "domainName": "example.io" }
             }),
         ),
         (

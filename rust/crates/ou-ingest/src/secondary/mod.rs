@@ -11,6 +11,7 @@ mod pyroscope_feeds;
 mod security_events;
 #[cfg(test)]
 mod tests;
+mod vercel;
 
 pub use cloud_streams::*;
 pub use fluent_syslog::*;
@@ -19,6 +20,7 @@ pub use mqtt::*;
 use pyroscope_feeds::*;
 pub use security_events::ThreatStamps;
 use security_events::*;
+use vercel::{vercel_logs, vercel_records};
 
 pub(super) use crate::auth::{
     authenticate_http, bearer_as_sent, check_project_signal_shed_429, check_telemetry_token,
@@ -38,17 +40,16 @@ pub(super) use crate::dbt::{
 };
 pub(super) use crate::dsym::{self, DsymStoreBackend, DsymUpload, UploadedDsymPart};
 pub(super) use crate::host_collector;
+pub(super) use crate::kubernetes_cost::store_report;
 pub(super) use crate::otlp_bridge::{
     budget_gate, count_batch, datetime_to_unix_nano, ingest_otlp_logs, ingest_otlp_logs_raw,
-    ingest_otlp_metrics_raw, ingest_otlp_profiles, ingest_reserved_metrics_kept_from_their_time,
-    kv_str, materialize_otlp_logs_to_json, materialize_otlp_metrics_to_json, service_name_header,
-    OverBudget,
+    ingest_otlp_metrics_raw, ingest_otlp_profiles, kv_str, materialize_otlp_logs_to_json,
+    materialize_otlp_metrics_to_json, service_name_header, OverBudget,
 };
 pub(super) use crate::secondary_decoders::{
-    build_kubernetes_cost_rows_and_metrics, cloudwatch_log_event_to_otlp,
-    decode_pyroscope_payload_to_otlp_bounded, decompress_pyroscope_if_needed,
-    kubernetes_cost_retention, mqtt_payload_to_otlp_metrics, resolve_kubernetes_cluster_id,
-    wrap_scope_logs, PyroscopeDecodeError, PyroscopeDecodeInput,
+    decode_pyroscope_profile, decompress_pyroscope_if_needed, requested_unix_nano,
+    service_of_profile, service_of_series, unpack_pyroscope_upload, wrap_scope_logs,
+    PyroscopeDecodeError, PyroscopeDecodeInput, JFR_UNSUPPORTED_MESSAGE,
     MAX_DECOMPRESSED_PYROSCOPE_PROFILE_BYTES, MAX_DECOMPRESSED_PYROSCOPE_REQUEST_BYTES,
     PYROSCOPE_TOO_LARGE_MESSAGE,
 };
@@ -59,12 +60,12 @@ pub(super) use crate::telemetry_writer::{
     telemetry_wal_handoff, telemetry_writer_insert, telemetry_writer_shed_rate,
 };
 pub(super) use crate::wire::{
-    capture_request_id, decode_body_http, decode_http_body, extract_bearer_token, gunzip_bounded,
-    header_str, is_gzip_magic, json_error, json_refusal, json_refusal_with_retry_after,
-    log_requests_too_large, map_wire_codec_error, parse_multipart_form, read_body_within,
-    unexplained_refusal_response, verify_hmac_sha1_hex, verify_hmac_sha256_hex, write_ch_rows,
-    write_rows_http, BodyReadRefusal, ProtoReader, WireCodecError,
-    UNEXPLAINED_SERVER_ERROR_MESSAGE,
+    capture_request_id, decode_http_body, extract_bearer_token, gunzip_bounded, header_str,
+    hold_share, is_gzip_magic, json_error, json_refusal, json_refusal_with_retry_after,
+    log_requests_too_large, map_wire_codec_error, parse_multipart_form, read_body_http,
+    read_body_within, unexplained_refusal_response, unpack_in_room, verify_hmac_sha1_hex,
+    verify_hmac_sha256_hex, wait_for_room, write_ch_rows, write_own_rows_http, write_rows_http,
+    BodyReadRefusal, ProtoReader, WireCodecError, UNEXPLAINED_SERVER_ERROR_MESSAGE,
 };
 pub(super) use axum::body::{Body, Bytes};
 pub(super) use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -122,7 +123,6 @@ pub(super) use ou_telemetry::otlp_codec::{
     ScopeLogs, ScopeMetrics,
 };
 pub(super) use ou_telemetry::otlp_http::OtlpIngestService;
-pub(super) use ou_telemetry::otlp_http::ProjectPipelineConfig;
 pub(super) use ou_telemetry::service_resolution::{
     resolve_telemetry_retention_days, TelemetryPillar, SERVICE_ENTITY_TYPE,
 };
@@ -131,7 +131,6 @@ pub(super) use serde_json::{json, Map, Value};
 pub(super) use sqlx::PgPool;
 pub(super) use std::collections::{BTreeMap, HashMap, HashSet};
 pub(super) use std::net::SocketAddr;
-pub(super) use std::sync::atomic::{AtomicUsize, Ordering};
 pub(super) use std::sync::Arc;
 pub(super) use std::time::{Duration, Instant};
 pub(super) use tokio::io::{
@@ -161,10 +160,9 @@ pub const PUBSUB_MAX_DATA_BYTES: usize = 512 * 1024;
 pub const OPAMP_MAX_BYTES: usize = 1024 * 1024;
 /// Maximum Kubernetes cost allocation rows per request (`MAX_KUBERNETES_COST_ALLOCATIONS_PER_REQUEST`).
 pub const MAX_K8S_COST_ALLOCATIONS: usize = 5_000;
-/// Maximum single MQTT packet size (256 KiB payload + 8 KiB header headroom).
-pub const MQTT_MAX_PACKET_BYTES: usize = 256 * 1024 + 8 * 1024;
-/// Default MQTT maximum concurrent connections (`MQTT_MAX_CONNECTIONS`).
-pub const DEFAULT_MQTT_MAX_CONNECTIONS: usize = 10_000;
+/// How many clients can be connected over TCP, and over WebSocket, without a setting
+/// (`MQTT_MAX_CONNECTIONS`).
+pub const DEFAULT_MQTT_MAX_CONNECTIONS: usize = 5_000;
 
 /// Builds the Axum router mounting all secondary telemetry protocols under
 /// `["/telemetry", "/"]` and internal telemetry-writer endpoints at root.
@@ -182,7 +180,7 @@ pub fn router(state: TelemetryState) -> Router {
     if let Some(ref svc) = state.otlp_service {
         broker = broker.with_otlp_service(Arc::clone(svc));
     }
-    router_with_mqtt(state, Arc::new(broker))
+    router_with_mqtt(state, Some(Arc::new(broker)))
 }
 
 /// What a secondary route that reads a body takes its caller's key with, by the route's path (with
@@ -369,8 +367,9 @@ pub(super) async fn authorize_cluster_key_middleware(
         .await
 }
 
-/// Builds the secondary telemetry router with an explicitly configured `MqttBroker`.
-pub fn router_with_mqtt(state: TelemetryState, mqtt_broker: Arc<MqttBroker>) -> Router {
+/// Builds the secondary telemetry router with an explicitly configured `MqttBroker`, or without
+/// MQTT for `None`.
+pub fn router_with_mqtt(state: TelemetryState, mqtt_broker: Option<Arc<MqttBroker>>) -> Router {
     let key_store = state.key_store.clone();
     let key_state = state.clone();
     let prefixed = Router::new()
@@ -425,9 +424,12 @@ pub fn router_with_mqtt(state: TelemetryState, mqtt_broker: Arc<MqttBroker>) -> 
         )
         .with_state(state);
 
-    let ws_mqtt = Router::new()
-        .route("/mqtt", get(mqtt_ws_upgrade))
-        .with_state(mqtt_broker);
+    let ws_mqtt = match mqtt_broker {
+        Some(broker) => Router::new()
+            .route("/mqtt", get(mqtt_ws_upgrade))
+            .with_state(broker),
+        None => Router::new(),
+    };
 
     Router::new()
         .nest("/telemetry", prefixed.clone().merge(telemetry_only))
@@ -443,6 +445,7 @@ pub fn router_with_mqtt(state: TelemetryState, mqtt_broker: Arc<MqttBroker>) -> 
             key_store,
             stamp_key_use,
         ))
+        .layer(axum::middleware::from_fn(hold_share))
         .layer(axum::middleware::from_fn(log_requests_too_large))
         .layer(axum::middleware::from_fn(capture_request_id))
         .layer(axum::middleware::from_fn_with_state(
@@ -479,23 +482,4 @@ pub(super) fn json_value_to_string(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
-}
-
-pub(super) fn flatten_string_map(obj: &Map<String, Value>) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (k, v) in obj {
-        match v {
-            Value::String(s) => {
-                out.insert(k.clone(), json!(s));
-            }
-            Value::Number(n) => {
-                out.insert(k.clone(), json!(n.to_string()));
-            }
-            Value::Bool(b) => {
-                out.insert(k.clone(), json!(b.to_string()));
-            }
-            _ => {}
-        }
-    }
-    out
 }

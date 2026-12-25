@@ -8,7 +8,7 @@ use ou_http_kit::{AllowlistEntry, SsrfPolicy};
 use parking_lot::Mutex;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::irc::run_irc_send_message;
@@ -198,7 +198,7 @@ impl Ask {
 
     /// What became of it, and the run's log.
     async fn deliver(&self, server: &FakeServer) -> (Result<(), String>, Vec<String>) {
-        let mut logs = Vec::new();
+        let mut logs = StepLog::default();
         let (settings, lines) = (&self.settings, &self.lines);
         let addresses = [server.address];
         let sent = deliver(
@@ -210,7 +210,7 @@ impl Ask {
             self.pace,
             &mut logs,
         );
-        (sent.await, logs)
+        (sent.await, logs.to_vec())
     }
 }
 
@@ -323,7 +323,8 @@ async fn step(
     };
     let mut harness = StepHarness::new();
     let outcome = run_irc_send_message(&settings, &policy, None, &mut harness.context()).await?;
-    Ok((outcome.execute_port, outcome.return_values, harness.logs))
+    let values = outcome.return_values.into();
+    Ok((outcome.execute_port, values, harness.logs.to_vec()))
 }
 
 #[tokio::test]
@@ -730,9 +731,10 @@ async fn only_the_addresses_it_was_given_are_dialled() -> TestResult {
     let mut ask = Ask::of(&server);
     let port = ask.settings.port;
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let nobody = closed.local_addr()?;
-    drop(closed);
-    let mut logs = Vec::new();
+    let also_closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let (nobody, nor_here) = (closed.local_addr()?, also_closed.local_addr()?);
+    drop((closed, also_closed));
+    let mut logs = StepLog::default();
     let addresses = [nobody, server.address];
     let sent = deliver(
         &ask.settings,
@@ -745,8 +747,8 @@ async fn only_the_addresses_it_was_given_are_dialled() -> TestResult {
     );
     assert_eq!(sent.await, Ok(()));
 
-    let refused = format!("connect ECONNREFUSED 127.0.0.1:{}", nobody.port());
-    let addresses = [nobody, nobody];
+    let refused = format!("connect ECONNREFUSED {nobody}; connect ECONNREFUSED {nor_here}");
+    let addresses = [nobody, nor_here];
     for (host, name) in [
         ("irc.test.invalid", format!("irc.test.invalid:{port}")),
         ("::1", format!("[::1]:{port}")),
@@ -761,7 +763,7 @@ async fn only_the_addresses_it_was_given_are_dialled() -> TestResult {
             ask.pace,
             &mut logs,
         );
-        let error = format!("Could not connect to the IRC server {name}: {refused}; {refused}.");
+        let error = format!("Could not connect to the IRC server {name}: {refused}.");
         assert_eq!(sent.await, Err(error));
     }
     Ok(())

@@ -58,7 +58,7 @@ async fn run(
     let models = Arc::new(InMemoryBaseModelStore::default());
     let (came_to, _) = exec_step(steps, step, args, &models, "proj-1", 60_000).await?;
     let error = came_to.return_values["error"].clone();
-    Ok((came_to.execute_port, error))
+    Ok((came_to.execute_port, error.into()))
 }
 
 /// A chat server that takes every message at `chat.test`: its address, and where it was asked.
@@ -118,7 +118,7 @@ async fn what_a_step_sends_goes_through_the_proxy() -> TestResult {
             said.push(run(&steps, step, args).await?);
         }
         let refused = |host: &str| {
-            let error = format!("The outbound proxy did not open a connection to {host}:443, so the request was not sent. Ask whoever runs this OneUptime server to let the proxy reach that host.");
+            let error = format!("The outbound proxy did not open a connection to {host}:443: it answered 502 Bad Gateway. The request was not sent. Ask whoever runs this OneUptime server to let the proxy reach that host.");
             ("error".to_owned(), json!(error))
         };
         assert_eq!(

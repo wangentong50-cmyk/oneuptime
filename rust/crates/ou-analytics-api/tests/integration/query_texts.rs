@@ -1,6 +1,7 @@
 //! What a query may be written with, on a real ClickHouse server (`OU_TEST_CLICKHOUSE_URL`;
 //! skipped without it unless `OU_TEST_REQUIRE_SERVICES=1`): texts and names in quotes in PromQL
-//! and in LogQL, what the selector of a log query has to ask for (#17233), and durations (#17572).
+//! and in LogQL, what the selector of a log query has to ask for (#17233), durations (#17572), and
+//! the values of a label that several attributes make (#17573).
 
 use std::sync::Arc;
 
@@ -230,6 +231,8 @@ async fn a_logql_query_has_its_texts_in_quotes_and_asks_for_a_value() -> TestRes
 
     let nothing_asked =
         |column: u32| format!("400 parse error at line 1, col {column}: {NO_VALUE_ASKED_FOR}");
+    let too_large = "a{1000}".repeat(1_000);
+    let too_large = format!(r#"{{service_name="web"}} |~ "{too_large}""#);
     for (query, found) in [
         (r#"{service_name=~".+"}"#, "took 12ms, took dms".to_string()),
         (
@@ -264,7 +267,45 @@ async fn a_logql_query_has_its_texts_in_quotes_and_asks_for_a_value() -> TestRes
         (
             r#"{service_name=~"("}"#,
             "400 parse error at line 1, col 1: \"(\" is not a regular expression the label \
-             \"service_name\" can be matched with."
+             \"service_name\" can be matched with: a \"(\" in it is not closed."
+                .to_string(),
+        ),
+        (
+            r#"{service_name="web"} | logfmt | status=~"5(" or status="404""#,
+            "400 parse error at line 1, col 41: \"5(\" is not a regular expression the label \
+             \"status\" can be matched with: a \"(\" in it is not closed."
+                .to_string(),
+        ),
+        (
+            r#"{service_name="web"} |~ "took" or "ms)""#,
+            "400 parse error at line 1, col 35: \"ms)\" is not a regular expression that lines \
+             can be searched with: a \")\" in it closes nothing."
+                .to_string(),
+        ),
+        // What RE2 does not read is refused by Loki too.
+        (
+            r#"{service_name="web"} |~ "(?!took)""#,
+            "400 parse error at line 1, col 25: \"(?!took)\" is not a regular expression that \
+             lines can be searched with: it looks ahead or behind with \"(?!\", which RE2 does \
+             not do."
+                .to_string(),
+        ),
+        (
+            r"{service_name=~`(w)\1`}",
+            "400 parse error at line 1, col 1: \"(w)\\1\" is not a regular expression the label \
+             \"service_name\" can be matched with: \"\\1\" in it is no escape that RE2 reads."
+                .to_string(),
+        ),
+        (
+            r#"{service_name="web"} |~ "a{1001}""#,
+            "400 parse error at line 1, col 25: \"a{1001}\" is not a regular expression that \
+             lines can be searched with: \"{1001}\" in it repeats something more than 1000 times."
+                .to_string(),
+        ),
+        (
+            too_large.as_str(),
+            "400 parse error at line 1, col 25: The regular expressions of this query are too \
+             large together. Use fewer or shorter ones, or = where a label has to have one value."
                 .to_string(),
         ),
         // A name in quotes is PromQL's.
@@ -338,6 +379,35 @@ async fn a_duration_has_its_units_from_the_largest_to_the_smallest_each_once() -
     ] {
         let refusal = format!("400 parse error at line 1, col {column}: {refusal}");
         assert_eq!(lines(&router, query).await?, refusal, "{query}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_series_is_found_by_the_label_it_is_shown_with() -> TestResult {
+    let tables = ["MetricItemV3", "MutableMetricItem"];
+    let (_db, clickhouse) = ou_testkit::or_skip!(fresh_clickhouse_tables(&tables).await?);
+    let both = |old: &str, new: &str| json!({ "http.method": old, "http_method": new });
+    store_metrics(
+        &clickhouse,
+        &[
+            ("up", both("GET", "GET"), 1),
+            ("up", both("GET", "POST"), 2),
+            ("up", json!({ "http_method": "GET" }), 3),
+        ],
+    )
+    .await?;
+    let router = router(clickhouse);
+
+    let joined = "http_method=GET;GET 1, http_method=GET;POST 2";
+    for (query, found) in [
+        ("up", format!("http_method=GET 3, {joined}").as_str()),
+        (r#"up{http_method="GET;GET"}"#, "http_method=GET;GET 1"),
+        (r#"up{http_method="GET"}"#, "http_method=GET 3"),
+        (r#"up{http_method!="GET"}"#, joined),
+        (r#"up{http_method=~"GET;.+"}"#, joined),
+    ] {
+        assert_eq!(told(&router, query).await?, found, "{query}");
     }
     Ok(())
 }

@@ -2,6 +2,7 @@
 //! `packages/Probe/Config.ts` defaults and shipped-secret refusal rules.
 
 use crate::interface_addresses::read_host_addresses_setting;
+use crate::monitors::dns_domain::resolv_conf_nameservers;
 use crate::outbound_proxy::ProbeProxy;
 use crate::packet_capture::{read_packet_capture_settings, PacketCaptureSettings};
 use crate::receivers::flow_address_namer::{
@@ -138,8 +139,9 @@ pub struct ProbeConfig {
     pub network_device_poll_concurrency: usize,
     /// Concurrent synthetic browser checks (`PROBE_SYNTHETIC_MONITOR_MAX_CONCURRENCY`, default `4`).
     pub synthetic_max_concurrency: usize,
-    /// Bounded synthetic waiter queue (`PROBE_SYNTHETIC_MONITOR_MAX_QUEUE_SIZE`, default `max(4, concurrency * 4)`).
-    pub synthetic_max_queue_size: usize,
+    /// Bounded synthetic waiter queue (`PROBE_SYNTHETIC_MONITOR_MAX_QUEUE_SIZE`). When it is not
+    /// set, four for each check that runs at once.
+    pub synthetic_max_queue_size: Option<usize>,
     /// Synthetic monitor script timeout in ms (`PROBE_SYNTHETIC_MONITOR_SCRIPT_TIMEOUT_IN_MS`, default `60_000`).
     pub synthetic_script_timeout_ms: u64,
     /// The most screenshot bytes one synthetic check keeps, over every browser and screen size
@@ -326,7 +328,7 @@ struct MonitoringSettings {
     ingest_max_queue_size: usize,
     network_device_poll_concurrency: usize,
     synthetic_max_concurrency: usize,
-    synthetic_max_queue_size: usize,
+    synthetic_max_queue_size: Option<usize>,
     synthetic_script_timeout_ms: u64,
     synthetic_max_screenshot_bytes_per_check: u64,
     custom_code_script_timeout_ms: u64,
@@ -395,14 +397,11 @@ fn parse_monitoring_settings(
     let default_synthetic_queue = i64::try_from(synthetic_max_concurrency.saturating_mul(4))
         .unwrap_or(16)
         .max(4);
-    let synthetic_max_queue_size = usize::try_from(env.parse_int(
-        "PROBE_SYNTHETIC_MONITOR_MAX_QUEUE_SIZE",
-        default_synthetic_queue,
-        Some(1),
-        None,
-        warnings,
-    ))
-    .unwrap_or(16);
+    let queue_key = "PROBE_SYNTHETIC_MONITOR_MAX_QUEUE_SIZE";
+    let queue_size = env.parse_int(queue_key, default_synthetic_queue, Some(1), None, warnings);
+    let synthetic_max_queue_size = env
+        .get_non_empty(queue_key)
+        .and_then(|_| usize::try_from(queue_size).ok());
 
     // At most what a timer holds less the worker's time to start, as the TS probe's
     // MAX_SYNTHETIC_MONITOR_SCRIPT_TIMEOUT_IN_MS has it.
@@ -1274,6 +1273,10 @@ impl ProbeConfig {
             "helmDeployment": self.helm_deployment,
             "packetCaptureEnabled": self.packet_capture.is_enabled,
             "proxyConfigured": self.proxy.is_configured(),
+            "proxy": self.proxy.settings_json(),
+            "dnsServers": dns_servers_of_this_machine(),
+            "ownCaCertificates": self.trusted_cas.len(),
+            "platform": format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
             "snmpGetChunkSize": self.snmp_get_chunk_size,
             "discoveryScanTimeoutMs": self.discovery_scan_timeout_ms,
             "discoveryMaxConcurrentScans": self.discovery_max_concurrent_scans,
@@ -1302,6 +1305,13 @@ impl ProbeConfig {
         }
         ports
     }
+}
+
+/// The DNS servers that `/etc/resolv.conf` lists. Empty where there is no such file.
+fn dns_servers_of_this_machine() -> Vec<String> {
+    let listed = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let servers = resolv_conf_nameservers(&listed);
+    servers.iter().map(ToString::to_string).collect()
 }
 
 /// Computes the exact refusal hint for a blocked private-network address matching
@@ -1567,7 +1577,7 @@ mod tests {
         assert_eq!(cfg.ingest_max_queue_size, 2000);
         assert_eq!(cfg.network_device_poll_concurrency, 25);
         assert_eq!(cfg.synthetic_max_concurrency, 4);
-        assert_eq!(cfg.synthetic_max_queue_size, 16);
+        assert_eq!(cfg.synthetic_max_queue_size, None);
         assert_eq!(cfg.synthetic_script_timeout_ms, 60_000);
         assert_eq!(
             cfg.synthetic_max_screenshot_bytes_per_check,
@@ -1963,7 +1973,11 @@ mod tests {
         assert_eq!(cfg.otlp_ingest_traces_sample_ratio, Some(0.5));
         assert_eq!(cfg.prometheus_port, Some(9464));
         // OTLP header secrets must not leak into startup_settings_json.
-        let startup = cfg.startup_settings_json().to_string();
+        let startup = cfg.startup_settings_json();
+        assert!(startup["dnsServers"].is_array(), "{startup}");
+        assert_eq!(startup["ownCaCertificates"], 0);
+        assert_eq!(startup["proxy"]["https"], Value::Null);
+        let startup = startup.to_string();
         assert!(!startup.contains("secret-tok"));
         assert!(startup.contains("\"snmpGetChunkSize\":8"));
         assert!(cfg

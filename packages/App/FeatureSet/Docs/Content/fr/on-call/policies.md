@@ -36,7 +36,7 @@ Une politique n'alerte personne tant que rien ne l'exécute. Chaque incident, al
 | --- | --- | --- |
 | L'enregistrement lui-même | Le champ **Politique d'astreinte** à la création d'un incident ou d'une alerte, un modèle d'incident, ou la section repliée **Astreinte** des critères d'un moniteur | [Déclarer un incident](/docs/incidents/declaring-incidents) |
 | Règles d'astreinte | **Incidents → Règles → Règles d'astreinte** et **Alertes → Règles → Règles d'astreinte** ajoutent les politiques de chaque règle qui correspond | [Règles d'astreinte des incidents](/docs/incidents/settings#règles-dastreinte-des-incidents) |
-| Règles de regroupement | Une règle de regroupement exécute ses politiques quand elle ouvre un épisode | [Épisodes d'alertes et règles de regroupement](/docs/alerts/episodes) |
+| Règles de regroupement | Une règle de regroupement exécute ses politiques quand elle ouvre ou rouvre un épisode | [Épisodes d'alertes et règles de regroupement](/docs/alerts/episodes) |
 | À la main | **Exécuter la politique d'astreinte**, dans le menu **Actions** d'un fil d'activité, ou sur un message Slack ou Microsoft Teams | [Le fil d'activité de l'incident](/docs/incidents/notes-owners-and-feed#le-fil-dactivité-de-lincident) |
 | Chat et flux de travail | `/oneuptime page` dans Slack ou Microsoft Teams, et l'étape **Page an On-Call Policy** d'un flux de travail | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Chaque ligne montre ce qui a déclenché l'exécution, quand, son **Statut** et 
 Archiver retire une politique du service et conserve tout : ouvrez les **Paramètres** de la politique et cliquez sur **Archiver** sur sa carte d'archivage, ou sélectionnez des politiques dans la liste et choisissez **Archiver**.
 
 - Une politique archivée n'alerte personne. Les incidents et les alertes qui l'utilisent la sautent, et une exécution encore en escalade s'arrête à son étape suivante.
+- Personne n'est d'astreinte pour elle. Les personnes qu'elle alertait ne reçoivent aucun message sur leurs permanences pour elle, **Astreinte → Disponibilité** laisse de côté celles qu'aucune autre politique n'alerte, et leur [temps d'astreinte](/docs/on-call/readiness#temps-dastreinte-de-lutilisateur) pour elle prend fin. Tout reprend dès qu'elle est désarchivée.
 - Les règles, les modèles, les budgets et les critères de moniteur qui l'ont la gardent. Elle ne peut pas être ajoutée à d'autres tant qu'elle n'est pas désarchivée.
 - Elle quitte la liste **Politiques d'astreinte** pour **Astreinte → Avancé → Politiques archivées**, où **Désarchiver** la remet en service. Elle garde son nom : qui crée une nouvelle politique sous ce nom est invité à désarchiver plutôt celle-ci.
 

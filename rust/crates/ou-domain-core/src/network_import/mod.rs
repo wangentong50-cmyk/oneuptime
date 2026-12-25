@@ -3,7 +3,8 @@
 //!
 //! - [`start`] checks what a person asks for and queues it, [`runner`] brings it in as them,
 //!   and [`store`] keeps where it is;
-//! - [`auto_import`] imports what the project's auto import rules take of each scan;
+//! - [`auto_import`] imports what the project's auto import rules take of each scan, and
+//!   [`rule_monitors`] tells which monitors a rule's devices have from its template;
 //! - [`hosts`], [`names`], [`details`] and [`vendor`] say what a host is and what device is
 //!   made of it, [`name_upgrades`] gives a device the better name a later scan finds;
 //! - `routes` answers the Dashboard's requests about all of them;
@@ -14,12 +15,12 @@ pub mod auto_import;
 pub mod details;
 pub mod devices;
 pub mod hosts;
-pub mod lock;
 pub mod make;
 pub mod model;
 pub mod name_upgrades;
 pub mod names;
 pub(crate) mod routes;
+pub mod rule_monitors;
 pub mod runner;
 pub mod start;
 pub mod store;

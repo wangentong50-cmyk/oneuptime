@@ -11,6 +11,7 @@
 use super::series_pass::{fingerprint_of_a_series, SeriesToOpen};
 use super::*;
 use ou_config::js;
+use ou_config::placeholders::placeholders;
 use ou_markdown::escape::{FeedMarkdown, MarkdownArg, MarkdownText};
 use ou_markdown::series_labels::{
     build_inline_summary, display_labels_in_context, format_inline_labels,
@@ -122,7 +123,7 @@ impl SeriesRollup<'_> {
         let heading = format!("{because}{} met this criteria.", self.how_many());
         match self.series.first() {
             Some(first) if !first.root_cause.is_empty() => {
-                let name = name_of(first);
+                let name = name_of_series(first.labels, first.context);
                 let name = if name.is_empty() {
                     String::new()
                 } else {
@@ -196,43 +197,8 @@ fn names_a_series(template: &str, rendered: &str) -> bool {
             .split(|ch| js::is_whitespace(ch) || matches!(ch, '.' | '#' | '/'))
             .any(|word| SERIES_RENDERINGS.contains(&word))
     };
-    !placeholders(rendered).is_empty()
-        || placeholders(template)
-            .iter()
-            .any(|placeholder| is_of_a_series(placeholder.inner))
-}
-
-/// A `{{...}}` of a text.
-struct Placeholder<'a> {
-    start: usize,
-    end: usize,
-    inner: &'a str,
-}
-
-/// Each `{{...}}` that is closed on its own line, in order.
-fn placeholders(text: &str) -> Vec<Placeholder<'_>> {
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(offset) = text[from..].find("{{") {
-        let start = from + offset;
-        let after = start + 2;
-        let line = text[after..]
-            .split(['\n', '\r', '\u{2028}', '\u{2029}'])
-            .next()
-            .unwrap_or_default();
-        let Some(length) = line.find("}}") else {
-            from = after + line.len();
-            continue;
-        };
-        let end = after + length + 2;
-        found.push(Placeholder {
-            start,
-            end,
-            inner: &line[..length],
-        });
-        from = end;
-    }
-    found
+    placeholders(rendered).next().is_some()
+        || placeholders(template).any(|placeholder| is_of_a_series(placeholder.inner))
 }
 
 /// A text without the placeholders left in it, on one line.
@@ -263,8 +229,11 @@ fn cut_to(title: &str, room: usize) -> String {
 /// A series as a person knows it: the labels it is grouped by and what else is known of it, the
 /// most telling first (`SeriesLabelDisplay.buildInlineSummary` with a context). Empty for one
 /// that has neither.
-fn name_of(series: &SeriesToOpen<'_>) -> String {
-    format_inline_labels(&display_labels_in_context(series.labels, series.context))
+pub(crate) fn name_of_series(
+    labels: Option<&Map<String, Value>>,
+    context: Option<&Map<String, Value>>,
+) -> String {
+    format_inline_labels(&display_labels_in_context(labels, context))
 }
 
 /// Text from outside, as it reads in Markdown.
@@ -302,7 +271,7 @@ pub(super) fn resolved_root_cause(record: &OpenRecord, criteria_name: Option<&st
 
 /// The name of a series in Markdown, its fingerprint when it has none.
 fn named_in_markdown(series: &SeriesToOpen<'_>) -> MarkdownText {
-    let name = name_of(series);
+    let name = name_of_series(series.labels, series.context);
     if name.is_empty() {
         FeedMarkdown::code(series.fingerprint.unwrap_or_default())
     } else {

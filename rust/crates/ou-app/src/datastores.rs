@@ -5,14 +5,14 @@
 //! PostgreSQL's pool connects as it is first used, so a server whose
 //! database is still starting listens anyway and says so at
 //! `/status/ready`; ClickHouse is spoken to over HTTP, one request at a
-//! time. Valkey is waited for when configured (`VALKEY_HOST` / `REDIS_HOST`),
-//! enabling multi-replica HA mode; when omitted, the server runs in
+//! time. Valkey, when configured (`VALKEY_HOST` / `REDIS_HOST`), enables
+//! multi-replica HA mode, and is given a moment to answer: a server goes on
+//! without one that is away. When omitted, the server runs in
 //! single-node zero-Valkey mode backed by [`LocalCacheBackend`] (in-process
 //! moka cache, atomic counters, lease locks, and Tokio broadcast pub/sub).
 //! Blob storage defaults to a local directory (`./data/blobs`) and supports
 //! S3, GCS, Azure Blob, and in-memory backends.
 
-use std::error::Error as StdError;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,32 +20,30 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ou_blob::{BlobBackendConfig, BlobStore};
 use ou_cache::{
-    AtomicCacheBackend, AttemptPace, CacheBackend, CacheError, CacheMode, DistributedLock,
-    FailedSignInBound, FailedSignInCount, LocalCacheBackend, LockLease, LockWhileAwayToo,
-    PacedAttempt, PubSubBackend, PubSubEvent, ServerCache, ValkeyCacheBackend, ValkeyTimeouts,
-    ValkeyTls,
+    AtomicCacheBackend, AttemptPace, CacheBackend, CacheError, CacheMode, CacheScript,
+    DistributedLock, FailedSignInBound, FailedSignInCount, KeptSets, LocalCacheBackend, LockLease,
+    LockWhileAwayToo, PacedAttempt, PubSubBackend, PubSubEvent, ScriptAnswer, ServerCache,
+    ValkeyCacheBackend, ValkeyTimeouts, ValkeyTls,
 };
 use ou_config::{
     ClickHouseSettings, ConnectionShares, DatastoreConfig, EnvSource, PostgresSessionSettings,
     PostgresSettings,
 };
 use ou_db_ch::{ClickHouseClient, ClickHouseConfig, ClickHouseInsertSettings};
+use ou_db_pg::copied_values::PgCopiedValues;
 use ou_db_pg::kept_values::PgKeptValues;
 use ou_db_pg::password_file::{follow_password_file, PasswordFileNews};
+use ou_db_pg::seal::Seal;
+use ou_db_pg::tls::{tls_error, with_tls};
 use ou_db_pg::{PgPoolWaiters, ReadReplicaStats, ReplicaReads};
-use ou_domain_incidents::policy_runs::in_flight::{
-    LEVELS_IN_FLIGHT_NAMESPACE, MOVE_ONS_IN_FLIGHT_NAMESPACE, PAGES_AGAIN_IN_FLIGHT_NAMESPACE,
-    STARTED_FEEDS_PENDING_NAMESPACE,
-};
-use ou_http_kit::process_extra_certificates_pem;
-use ou_notifications::rules::ON_CALL_RULE_CLAIM_CACHE_NAMESPACE;
 use ou_runtime::app_metrics::database::{observe_postgres_pools, DbPoolRole};
-use ou_telemetry::openstack_log_defaults;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 
+use crate::cache_copy::CacheCopy;
+use crate::datastore_wait::{until_it_is_there, Datastore, DatastoreFailure, HintOptions};
+use crate::kept_keys::{copied_keys_start, KEPT_IN_POSTGRES, KEPT_SEALED};
 use crate::AppError;
 
 /// How many connections the app's PostgreSQL pool opens at most when
@@ -55,21 +53,19 @@ pub const POSTGRES_POOL_SIZE: u32 = 50;
 /// How long a ClickHouse request may take.
 pub const CLICKHOUSE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long one look at a Valkey that is away may take.
+const ASK_VALKEY_FOR: Duration = Duration::from_secs(5);
+
 /// Default maximum entry capacity of the in-process cache in single-node mode.
 pub const LOCAL_CACHE_CAPACITY: u64 = 100_000;
 
-/// What a server without Valkey keeps in PostgreSQL and not in its memory, by the namespace of its
-/// keys: what the next server needs to finish the pages this one is killed in the middle of
-/// (#17552), and which projects were given OpenStack's log filters, so that nobody who deleted
-/// them gets them back (#17567).
-const KEPT_IN_POSTGRES: &[&str] = &[
-    LEVELS_IN_FLIGHT_NAMESPACE,
-    MOVE_ONS_IN_FLIGHT_NAMESPACE,
-    PAGES_AGAIN_IN_FLIGHT_NAMESPACE,
-    STARTED_FEEDS_PENDING_NAMESPACE,
-    ON_CALL_RULE_CLAIM_CACHE_NAMESPACE,
-    openstack_log_defaults::CACHE_NAMESPACE,
-];
+/// What seals the secrets that a server without Valkey writes to PostgreSQL.
+fn seal(env: &EnvSource) -> Seal {
+    Seal::new(
+        env.encryption_secret_or_default(),
+        env.previous_encryption_secret(),
+    )
+}
 
 /// Unified cache, atomic counter, distributed lock, and pub/sub backend active
 /// for this process: Valkey in multi-replica HA mode (`VALKEY_HOST` / `REDIS_HOST`),
@@ -123,10 +119,36 @@ impl CacheBackend for AppCache {
         }
     }
 
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<String>>, CacheError> {
+        match self {
+            Self::Local(l) => l.get_many(keys).await,
+            Self::Valkey(v) => v.get_many(keys).await,
+        }
+    }
+
+    async fn run_script(
+        &self,
+        script: &CacheScript,
+        keys: Vec<String>,
+        args: Vec<String>,
+    ) -> Result<ScriptAnswer, CacheError> {
+        match self {
+            Self::Local(l) => l.run_script(script, keys, args).await,
+            Self::Valkey(v) => v.run_script(script, keys, args).await,
+        }
+    }
+
     fn as_valkey(&self) -> Option<&ValkeyCacheBackend> {
         match self {
             Self::Valkey(v) => v.as_valkey(),
             Self::Local(_) => None,
+        }
+    }
+
+    fn kept_set(&self, key: &str) -> Option<&dyn KeptSets> {
+        match self {
+            Self::Valkey(v) => v.kept_set(key),
+            Self::Local(l) => l.kept_set(key),
         }
     }
 }
@@ -449,12 +471,13 @@ impl Datastores {
                     max_capacity,
                     "running in single-node in-process cache/pubsub mode (zero Valkey: VALKEY_HOST/REDIS_HOST unset)"
                 );
-                let kept = Arc::new(PgKeptValues::new(postgres.clone()));
+                let kept = PgKeptValues::new(postgres.clone()).sealing(seal(env), KEPT_SEALED);
                 (
                     None,
                     Arc::new(
                         LocalCacheBackend::in_place_of_valkey(max_capacity)
-                            .keeping_in(kept, KEPT_IN_POSTGRES),
+                            .keeping_in(Arc::new(kept), KEPT_IN_POSTGRES)
+                            .with_a_copy_of(copied_keys_start()),
                     ),
                 )
             }
@@ -479,16 +502,23 @@ impl Datastores {
     }
 
     /// Goes on in a Valkey with what the server kept in PostgreSQL before it was given one
-    /// (#17552). What cannot be handed over is tried again at the next start.
-    pub async fn take_over_kept_values(&self) {
+    /// (#17552, #17582). What cannot be handed over is tried again at the next start.
+    pub async fn take_over_kept_values(&self, env: &EnvSource) {
         let Some(valkey) = &self.cache else {
             return;
         };
-        let kept = PgKeptValues::new(self.postgres.clone());
-        match kept.hand_over_to(valkey.as_ref()).await {
-            Ok(0) => {}
-            Ok(count) => tracing::info!(
-                count,
+        let kept = PgKeptValues::new(self.postgres.clone()).sealing(seal(env), KEPT_SEALED);
+        let copied = PgCopiedValues::new(self.postgres.clone());
+        let handed_over = async {
+            let kept = kept.hand_over_to(valkey.as_ref()).await?;
+            let copied = copied.hand_over_to(valkey, &seal(env)).await?;
+            Ok::<_, CacheError>((kept, copied))
+        };
+        match handed_over.await {
+            Ok((0, 0)) => {}
+            Ok((kept, copied)) => tracing::info!(
+                kept,
+                copied,
                 "Valkey has what this server kept in PostgreSQL while it had none"
             ),
             Err(error) => tracing::error!(
@@ -496,6 +526,15 @@ impl Datastores {
                 "Could not hand over to Valkey what this server kept in PostgreSQL while it had none, so a page that was cut short may not be finished"
             ),
         }
+    }
+
+    /// The copy in PostgreSQL of what a server without Valkey holds; none beside a Valkey.
+    pub fn cache_copy(&self, env: &EnvSource) -> Option<CacheCopy> {
+        let own = self
+            .cache
+            .is_none()
+            .then(|| Arc::clone(&self.local_cache))?;
+        Some(CacheCopy::new(own, self.postgres.clone(), seal(env)))
     }
 
     /// How this process shares its PostgreSQL pool between its queue jobs, the
@@ -651,6 +690,26 @@ pub fn server_pool_options(
     ou_db_pg::session::with_pool_timings(pool, session)
 }
 
+/// A pool of one connection that stays one session, for what PostgreSQL tells a session alone,
+/// where the server's own pool goes through a pooler that may not keep its sessions
+/// ([`PostgresSettings::for_sessions`], #17260).
+pub(crate) fn session_pool(env: &EnvSource) -> Option<PgPool> {
+    let mut warnings = Vec::new();
+    let settings = DatastoreConfig::from_env(env)
+        .postgres
+        .for_sessions(env, &mut warnings)?;
+    for warning in &warnings {
+        tracing::warn!(key = %warning.key, "{}", warning.message);
+    }
+    // What is wrong with these is said where the server's own pool is made.
+    let session = PostgresSessionSettings::from_env(env, &mut Vec::new());
+    let pool = server_pool_options(1, &settings, &session)
+        .connect_lazy_with(server_postgres_options(&settings, &session));
+    // The log says a change of the password where the server's own pool is made.
+    follow_password_file(env, vec![pool.clone()], |_| ());
+    Some(pool)
+}
+
 /// How the server's own pool connects: as [`postgres_options`], each
 /// connection asking for `session`'s settings (`DATABASE_STATEMENT_TIMEOUT_MS`,
 /// `DATABASE_LOCK_TIMEOUT_MS` and the rest) as Node's pool did. `oneuptime
@@ -672,168 +731,33 @@ pub fn postgres_options(settings: &PostgresSettings) -> PgConnectOptions {
         .password(&settings.password)
         .database(&settings.database)
         .application_name("oneuptime-app");
-    let Some(tls) = &settings.tls else {
-        return options.ssl_mode(PgSslMode::Disable);
-    };
-    let mut options = options.ssl_mode(if tls.verify {
-        PgSslMode::VerifyFull
-    } else {
-        PgSslMode::Require
-    });
-    // Without a CA of its own, the server's certificate chains to this process's
-    // roots, as Node checks it: sqlx trusts the certificates of the file
-    // NODE_EXTRA_CA_CERTS names beside the web PKI's.
-    let ca = tls.ca_pem.as_ref().map(|ca| ca.as_bytes().to_vec());
-    if let Some(ca) = ca.or_else(process_extra_certificates_pem) {
-        options = options.ssl_root_cert_from_pem(ca);
-    }
-    if let Some(cert) = &tls.cert_pem {
-        options = options.ssl_client_cert_from_pem(cert.as_bytes());
-    }
-    if let Some(key) = &tls.key_pem {
-        options = options.ssl_client_key_from_pem(key.as_bytes());
-    }
-    options
+    with_tls(options, settings.tls.as_ref())
 }
 
-/// Rustls `CertificateError` tokens mapped to human-readable descriptions and
-/// canonical error codes.
-const RUSTLS_CERT_ERRORS: &[(&str, &str, &str)] = &[
-    (
-        "UnknownIssuer",
-        "certificate signed by unknown issuer",
-        "UnknownIssuer",
-    ),
-    (
-        "NotValidForName",
-        "certificate is not valid for this host name or IP address",
-        "NotValidForName",
-    ),
-    ("Expired", "certificate has expired", "Expired"),
-    ("NotValidYet", "certificate is not yet valid", "NotValidYet"),
-    (
-        "BadSignature",
-        "certificate signature is invalid",
-        "BadSignature",
-    ),
-    (
-        "BadEncoding",
-        "certificate encoding is invalid",
-        "BadEncoding",
-    ),
-    ("Revoked", "certificate has been revoked", "Revoked"),
-    (
-        "InvalidPurpose",
-        "certificate is not valid for server authentication",
-        "InvalidPurpose",
-    ),
-    (
-        "UnhandledCriticalExtension",
-        "certificate has an unhandled critical extension",
-        "UnhandledCriticalExtension",
-    ),
-    (
-        "UnknownRevocationStatus",
-        "certificate revocation status could not be determined",
-        "UnknownRevocationStatus",
-    ),
-    (
-        "ExpiredRevocationList",
-        "certificate revocation list has expired",
-        "ExpiredRevocationList",
-    ),
-    (
-        "ApplicationVerificationFailure",
-        "certificate rejected by verification policy",
-        "ApplicationVerificationFailure",
-    ),
-];
-
-/// Extracts `(human_message, code)` from a rustls certificate verification error
-/// string, or `None` for any non-certificate error.
-pub fn find_postgres_certificate_error_text(text: &str) -> Option<(String, &'static str)> {
-    // Rustls 0.23 Display messages for rich certificate errors (e.g.
-    // `invalid peer certificate: certificate not valid for name "127.0.0.1"; ...`).
-    if let Some((_, detail)) = text.split_once("invalid peer certificate:") {
-        let trimmed = detail.trim();
-        if trimmed.contains("certificate not valid for name") {
-            return Some((trimmed.to_string(), "NotValidForName"));
-        }
-        if trimmed.contains("certificate expired") {
-            return Some((trimmed.to_string(), "Expired"));
-        }
-        if trimmed.contains("certificate not valid yet") {
-            return Some((trimmed.to_string(), "NotValidYet"));
-        }
-    }
-    for &(token, description, code) in RUSTLS_CERT_ERRORS {
-        if text.contains(token) {
-            return Some((description.to_string(), code));
-        }
-    }
-    if let Some((_, detail)) = text.split_once("invalid peer certificate:") {
-        let trimmed = detail.trim();
-        let message = if trimmed.is_empty() {
-            "peer certificate failed verification".to_string()
-        } else {
-            trimmed.to_string()
-        };
-        return Some((message, "InvalidCertificate"));
-    }
-    None
-}
-
-/// Explains a PostgreSQL TLS certificate verification failure in the operator-
-/// facing format documented in `HelmChart/Public/oneuptime/docs/databases.md`
-/// and `oneuptime-health.md` (`grep "TLS verification of PostgreSQL"`), or
-/// returns `None` if `error` is not a certificate verification failure or
-/// verification is disabled.
-pub fn describe_postgres_tls_error_text(text: &str, info: &PostgresTlsInfo) -> Option<String> {
-    if !info.verify {
-        return None;
-    }
-    let (message, code) = find_postgres_certificate_error_text(text)?;
+/// Says why PostgreSQL's certificate was refused, in the words
+/// `HelmChart/Public/oneuptime/docs/databases.md` tells operators to look for
+/// ("TLS verification of PostgreSQL"), or `None` if `error` is about something else.
+pub fn describe_postgres_tls_error_with_info(
+    error: &sqlx::Error,
+    info: &PostgresTlsInfo,
+) -> Option<String> {
+    let refusal = tls_error(error).filter(|error| info.verify && error.is_of_certificate())?;
+    let refusal = refusal.in_full();
     let signer = if info.has_ca {
         "the CA in DATABASE_SSL_CA"
     } else {
         "a public CA this server trusts, as DATABASE_SSL_CA is empty"
     };
-    let host = if info.host.trim().is_empty() {
-        "the PostgreSQL host"
-    } else {
-        info.host.trim()
+    let host = match info.host.trim() {
+        "" => "the PostgreSQL host",
+        host => host,
     };
     Some(format!(
-        "TLS verification of PostgreSQL's certificate failed: {message} ({code}). \
+        "TLS verification of PostgreSQL's certificate failed: {refusal}. \
          OneUptime checks the certificate (DATABASE_SSL_REJECT_UNAUTHORIZED=true): {signer} must have signed it, for {host}. \
          Give the CA that signed it in DATABASE_SSL_CA (externalPostgres.ssl.ca, or its existingSecret, in the Helm chart), \
          connect by a host name or address the certificate holds, or renew a certificate that expired."
     ))
-}
-
-/// Inspects `error` and its `source()` chain for a PostgreSQL TLS certificate
-/// verification failure and returns the explanatory message, or `None`.
-pub fn describe_postgres_tls_error_with_info(
-    error: &sqlx::Error,
-    info: &PostgresTlsInfo,
-) -> Option<String> {
-    if !info.verify {
-        return None;
-    }
-    if let Some(explained) = describe_postgres_tls_error_text(&error.to_string(), info) {
-        return Some(explained);
-    }
-    let mut source = error.source();
-    for _ in 0..8 {
-        let Some(cause) = source else {
-            break;
-        };
-        if let Some(explained) = describe_postgres_tls_error_text(&cause.to_string(), info) {
-            return Some(explained);
-        }
-        source = cause.source();
-    }
-    None
 }
 
 /// Convenience wrapper around [`describe_postgres_tls_error_with_info`] taking [`PostgresSettings`].
@@ -895,9 +819,14 @@ pub fn valkey_endpoint_label(url: &str) -> String {
     }
 }
 
-/// Connects to the Valkey at `url`, trying again each second until `wait`
-/// has passed, as Node's boot waits for Redis; each connection and command
-/// held to `timeouts` (`VALKEY_CONNECT_TIMEOUT_MS`, `VALKEY_COMMAND_TIMEOUT_MS`).
+/// Connects to the Valkey at `url`, each connection and command held to `timeouts`
+/// (`VALKEY_CONNECT_TIMEOUT_MS`, `VALKEY_COMMAND_TIMEOUT_MS`), and gives it `wait` to answer. One
+/// that does not is away, as when a server that runs loses it: this server goes on without it,
+/// the log says what is wrong, and it is used as soon as it is there (#17777).
+///
+/// # Errors
+///
+/// When the settings lead to no Valkey, however long one waits.
 pub async fn connect_valkey(
     url: &str,
     tls: &ValkeyTls,
@@ -905,34 +834,44 @@ pub async fn connect_valkey(
     wait: Duration,
 ) -> Result<ValkeyCacheBackend, AppError> {
     let endpoint = valkey_endpoint_label(url);
-    let deadline = Instant::now() + wait;
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let attempt = tokio::time::timeout(
-            left.max(Duration::from_secs(1)),
-            ValkeyCacheBackend::connect_with(url, tls, timeouts),
-        )
-        .await;
-        let error = match attempt {
-            Ok(Ok(backend)) => {
-                // The server's one connection: Node's `primary` client.
-                backend.record_connection_metrics("primary");
-                return Ok(backend);
-            }
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "it did not answer".to_string(),
-        };
-        if Instant::now() >= deadline {
-            return Err(AppError::Datastore(format!(
-                "Valkey at {endpoint} could not be reached: {error}"
-            )));
-        }
-        tracing::warn!(
-            endpoint = %endpoint,
-            %error,
-            "Valkey could not be reached yet; trying again"
+    let backend = ValkeyCacheBackend::connect_or_go_on(url, tls, timeouts, wait)
+        .await
+        .map_err(|error| {
+            AppError::Datastore(format!("Valkey at {endpoint} cannot be used: {error}"))
+        })?;
+    // The server's one connection: Node's `primary` client.
+    backend.record_connection_metrics("primary");
+    if backend.is_away() {
+        tracing::error!(
+            %endpoint,
+            "Valkey does not answer, and OneUptime goes on without it: checks, incidents and paging go on, and it is used as soon as it is there."
         );
-        tokio::time::sleep(Duration::from_secs(1).min(left)).await;
+        let (url, tls) = (url.to_string(), tls.clone());
+        tokio::spawn(async move {
+            until_it_is_there(
+                Datastore::Valkey,
+                &endpoint,
+                HintOptions::of_valkey_url(&url),
+                || ask_valkey(&url, &tls),
+            )
+            .await;
+        });
+    }
+    Ok(backend)
+}
+
+/// Whether the Valkey at `url` answers, on a connection of its own: what is wrong when it does
+/// not.
+pub async fn ask_valkey(url: &str, tls: &ValkeyTls) -> Result<(), DatastoreFailure> {
+    let connect = ValkeyCacheBackend::connect_with_tls(url, tls);
+    match tokio::time::timeout(ASK_VALKEY_FOR, connect).await {
+        Ok(connected) => connected
+            .map(drop)
+            .map_err(|error| DatastoreFailure::of_valkey(&error)),
+        Err(_) => Err(DatastoreFailure::of_message(
+            Datastore::Valkey,
+            "it did not answer in time",
+        )),
     }
 }
 

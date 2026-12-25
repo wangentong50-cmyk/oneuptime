@@ -287,25 +287,10 @@ pub(super) async fn host_needs_attention(
     body: Bytes,
 ) -> Result<Json<Value>, DomainError> {
     let (project_id, props, _) = auth_project_request(&state, &headers, qp, &body, false).await?;
-    let visible_hosts =
-        rbac::visible_ids_for_caller(&state, "Host", &project_id, &props, None, 20_000).await?;
-    let (mut hosts, is_truncated) = state
-        .store
-        .list_hosts_needing_attention(&project_id)
-        .await?;
-    if let Some(ref allowed) = visible_hosts {
-        hosts.retain(|h| {
-            let id_str = h
-                .get("_id")
-                .or_else(|| h.get("id"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            Uuid::parse_str(id_str).is_ok_and(|u| allowed.contains(&u))
-        });
-    }
+    let found = hosts_needing_attention::read(&state, &project_id, &props).await?;
     Ok(Json(json!({
-        "hosts": hosts,
-        "isTruncated": is_truncated,
+        "hosts": found.hosts,
+        "isTruncated": found.is_truncated,
     })))
 }
 
@@ -419,63 +404,31 @@ pub(super) async fn host_log_session_lines(
     headers: HeaderMap,
     Query(qp): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, DomainError> {
-    let sid = parse_uuid(&id, "Invalid host log session ID.")?;
-    let (project_id, props, _) =
-        auth_project_request(&state, &headers, qp, &Bytes::new(), false).await?;
+    const NOT_FOUND: &str =
+        "This log session was not found in this project. It may have been deleted with its device.";
+    let sid = parse_uuid(
+        &id,
+        "That is not a log session's ID. Open the session from a device's Logs page and download its lines there.",
+    )?;
+    let props = authenticate(&state, &headers, HashMap::new(), qp, None).await?;
+    let project_id = assert_tenant_scoped(&props)?;
+    assert_reads_project_records(&props, &project_id)?;
     assert_can_see(
         &state,
         "HostLogSession",
         &sid,
         &project_id,
         &props,
-        "Host log session not found.",
+        NOT_FOUND,
     )
     .await?;
     let session = state
         .store
         .get_host_log_session(&project_id, &sid)
         .await?
-        .ok_or_else(|| DomainError::NotFound("Host log session not found.".to_string()))?;
-    if let Some(ch) = state.clickhouse.as_ref() {
-        let Some(started_ms) = session.started_at_ms else {
-            return Err(DomainError::BadData(
-                "This host log session has not started yet.".to_string(),
-            ));
-        };
-        let host_ident = session
-            .host_identifier
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                DomainError::BadData(
-                    "This host log session is missing its host identifier.".to_string(),
-                )
-            })?;
-        let asked_ms = session.created_at_ms.unwrap_or(started_ms);
-        let over_ms = session.ended_at_ms.unwrap_or_else(|| state.now_ms());
-        let res = query_host_log_session_lines_from_clickhouse(
-            ch,
-            &project_id,
-            &session.id,
-            host_ident,
-            asked_ms,
-            over_ms,
-        )
-        .await?;
-        return Ok(Json(res));
-    }
-    let host_ident = session
-        .host_identifier
-        .as_deref()
-        .unwrap_or(&session.host_id);
-    let content = session.lines.join("\n");
-    Ok(Json(json!({
-        "fileName": host_log_file_name(host_ident, &session.id),
-        "content": content,
-        "lineCount": session.lines.len(),
-        "isTruncated": false,
-    })))
+        .ok_or_else(|| DomainError::NotFound(NOT_FOUND.to_string()))?;
+    let file = log_session_file(&state, &project_id, &props, &session).await?;
+    Ok(Json(file))
 }
 
 // ============================================================================
@@ -741,10 +694,7 @@ pub(super) async fn iot_device_summary(
 #[cfg(test)]
 mod coverage_push_tests {
     use super::super::ai_access::{k8s_ai_access_reset_agent, k8s_ai_access_status};
-    use super::super::ai_access_org::{
-        append_pending_cloud_ai_agent_key, mint_cloud_ai_agent_key, persist_cloud_account_agent_key,
-    };
-    use super::super::ai_access_types::CLOUD_AI_AGENT_MAX_PENDING_KEYS;
+    use super::super::ai_access_org::{mint_cloud_ai_agent_key, persist_cloud_account_agent_key};
     use super::super::ai_logs_insights::{k8s_ai_access_insights, k8s_ai_access_logs};
     use super::*;
     use crate::pg_store::PgCoreStore;
@@ -755,6 +705,7 @@ mod coverage_push_tests {
         AuthResolver, InMemoryAuthResolver, ProjectAuthState, UserSessionClaims, HEADER_PROJECT_ID,
     };
     use ou_db_pg::{UserGlobalAccessPermission, UserPermission, UserTenantAccessPermission};
+    use ou_model_hooks::resource_ai_access::agent_keys::{AccountAgentKeys, MAX_PENDING_KEYS};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -811,19 +762,14 @@ mod coverage_push_tests {
     fn coverage_push_ai_agent_key_rotation() {
         let (k, h) = mint_cloud_ai_agent_key("ACC-1");
         assert!(k.starts_with("ouca_acc-1_"));
-        let mut keys =
-            append_pending_cloud_ai_agent_key(None, &h, Some("u-1"), "2026-12-01T00:00:00Z");
+        let now = chrono::Utc::now();
+        let mut keys = AccountAgentKeys::with_new(None, &h, Some("u-1"), now);
         for i in 0..7 {
-            keys = append_pending_cloud_ai_agent_key(
-                Some(&keys),
-                &format!("h-{i}"),
-                None,
-                "2026-12-01T00:00:00Z",
-            );
+            keys = AccountAgentKeys::with_new(Some(keys), &format!("h-{i}"), None, now);
         }
         assert_eq!(
-            keys["pending"].as_array().map(Vec::len),
-            Some(CLOUD_AI_AGENT_MAX_PENDING_KEYS)
+            keys.to_stored()["pending"].as_array().map(Vec::len),
+            Some(MAX_PENDING_KEYS)
         );
     }
 

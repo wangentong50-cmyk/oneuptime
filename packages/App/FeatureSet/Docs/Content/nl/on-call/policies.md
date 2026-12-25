@@ -36,7 +36,7 @@ Een beleid roept niemand op tot iets het uitvoert. Elk incident, elke waarschuwi
 | --- | --- | --- |
 | Het record zelf | Het veld **Bereikbaarheidsbeleid** bij het aanmaken van een incident of waarschuwing, een incidentsjabloon, of het ingeklapte deel **Bereikbaarheid** in de criteria van een monitor | [Een incident melden](/docs/incidents/declaring-incidents) |
 | Bereikbaarheidsregels | **Incidenten → Regels → Bereikbaarheidsregels** en **Waarschuwingen → Regels → Bereikbaarheidsregels** voegen het beleid van elke passende regel toe | [Bereikbaarheidsregels voor incidenten](/docs/incidents/settings#bereikbaarheidsregels-voor-incidenten) |
-| Groeperingsregels | Een groeperingsregel voert het eigen beleid uit wanneer die een episode opent | [Waarschuwingsepisoden en groeperingsregels](/docs/alerts/episodes) |
+| Groeperingsregels | Een groeperingsregel voert het eigen beleid uit wanneer die een episode opent of heropent | [Waarschuwingsepisoden en groeperingsregels](/docs/alerts/episodes) |
 | Met de hand | **Bereikbaarheidsdienstbeleid uitvoeren**, in het menu **Acties** van een feed, of bij een bericht in Slack of Microsoft Teams | [De incidentfeed](/docs/incidents/notes-owners-and-feed#de-incidentfeed) |
 | Chat en workflows | `/oneuptime page` in Slack of Microsoft Teams, en de stap **Page an On-Call Policy** van een workflow | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Elke rij toont wat de uitvoering startte, wanneer, de **Status** ervan en wie ha
 Archiveren neemt een beleid uit dienst en bewaart alles: open de **Instellingen** van het beleid en klik op **Archiveren** op de archiefkaart ervan, of selecteer beleid in de lijst en kies **Archiveren**.
 
 - Een gearchiveerd beleid roept niemand op. Incidenten en waarschuwingen die het gebruiken slaan het over, en een uitvoering die nog escaleert, stopt bij haar volgende stap.
+- Niemand heeft er dienst voor. De mensen die het opriep, krijgen geen berichten over hun diensten ervoor, **Bereikbaarheid → Gereedheid** laat iedereen weg die door geen ander beleid wordt opgeroepen, en hun [bereikbaarheidstijd](/docs/on-call/readiness#bereikbaarheidstijd-gebruiker) ervoor eindigt. Dit alles begint opnieuw zodra het uit het archief is gehaald.
 - Regels, sjablonen, budgetten en monitorcriteria die het hebben, houden het. Het kan pas aan andere worden toegevoegd als het uit het archief is gehaald.
 - Het verdwijnt uit de lijst **Bereikbaarheidsbeleid** naar **Bereikbaarheid → Geavanceerd → Gearchiveerde beleidsregels**, waar **Uit het archief halen** het weer in dienst neemt. Het houdt zijn naam: wie een nieuw beleid met die naam aanmaakt, krijgt de melding dit beleid in plaats daarvan uit het archief te halen.
 

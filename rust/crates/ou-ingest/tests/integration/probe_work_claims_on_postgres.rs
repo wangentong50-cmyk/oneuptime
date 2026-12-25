@@ -3,9 +3,9 @@
 //!   with matching `server-monitor-ingest` / `incoming-email-ingest` job names;
 //! - Real PG-backed claim endpoints for `network-device/list`,
 //!   `network-device-diagnostic/list`, `discovery-scan/list`,
-//!   `packet-capture/{capability,list}`, `snmp-trap/receiver`, and all 8
+//!   `packet-capture/{capability,list}`, `snmp-trap/receiver`, and the
 //!   agentless/data work routes (`host`, `vmware`, `xcp-ng`, `storage-array`,
-//!   `openstack`, `openstack/checks`, `data-security`, `data-observability`);
+//!   `openstack`, `openstack/checks`, `data-security`);
 //! - `monitor-test-ingest` sender probe verification, `status-report/offline`
 //!   ICMP-only `needsEmail` classification, and `/metrics/queue-size` overdue count.
 
@@ -351,7 +351,7 @@ async fn network_device_diagnostic_discovery_packet_capture_and_snmp_trap_work_o
     );
     assert_eq!(d1["snmpMonitor"]["tables"][0]["maxRows"], json!(128));
 
-    // Verify /probe/network-device/response/ingest & ingest-batch stamp dataReceivedAt & probeCapabilities.
+    // Each poll is a job of its own, which says when it came in and what its probe can do.
     jobs.clear();
     let (ing_st, _) = post_json(
         &router,
@@ -376,7 +376,7 @@ async fn network_device_diagnostic_discovery_packet_capture_and_snmp_trap_work_o
         single_job.payload
     );
     assert_eq!(
-        single_job.payload["probeCapabilities"],
+        single_job.payload["payload"]["probeCapabilities"],
         json!(["network-device-ping", "snmp-tables"])
     );
 
@@ -388,22 +388,36 @@ async fn network_device_diagnostic_discovery_packet_capture_and_snmp_trap_work_o
             "probeId": probe_id.to_string(),
             "probeKey": probe_key,
             "probeCapabilities": ["network-device-ping"],
-            "responses": [{ "networkDeviceId": dev1_id.to_string(), "isOnline": true }]
+            "responses": [
+                { "networkDeviceId": dev1_id.to_string(), "isOnline": true },
+                { "networkDeviceId": dev2_id.to_string(), "isOnline": false,
+                  "probeCapabilities": ["snmp-tables"] },
+            ]
         }),
     )
     .await?;
     assert_eq!(batch_st, StatusCode::OK);
-    let batch_job = jobs.snapshot().pop().ok_or("expected batch poll job")?;
-    assert_eq!(batch_job.queue, "probe-network-device-poll-batch");
-    assert!(batch_job.payload["dataReceivedAt"].is_string());
+    let of_batch = jobs.snapshot();
+    let of_batch: Vec<Value> = of_batch
+        .iter()
+        .map(|job| {
+            let report = &job.payload["payload"];
+            let came_in = job.payload["dataReceivedAt"].is_string();
+            json!([
+                job.queue,
+                came_in,
+                report["networkDeviceId"],
+                report["probeCapabilities"]
+            ])
+        })
+        .collect();
+    let queue = "probe-network-device-poll";
     assert_eq!(
-        batch_job.payload["probeCapabilities"],
-        json!(["network-device-ping"])
-    );
-    assert!(batch_job.payload["responses"][0]["dataReceivedAt"].is_string());
-    assert_eq!(
-        batch_job.payload["responses"][0]["probeCapabilities"],
-        json!(["network-device-ping"])
+        of_batch,
+        [
+            json!([queue, true, dev1_id, ["network-device-ping"]]),
+            json!([queue, true, dev2_id, ["snmp-tables"]]),
+        ]
     );
 
     // Second immediate poll sees nothing due.
@@ -1071,8 +1085,10 @@ async fn all_agentless_and_data_work_endpoints_claim_and_decrypt_from_postgres()
         r#"INSERT INTO "OpenStackCloudCheck"
              ("_id", "version", "projectId", "probeId", "openStackCloudId",
               "isApiCheckEnabled", "isLifecycleCheckEnabled", "authUrl", "credentialKind",
-              "applicationCredentialId", "credentialSecret", "lifecycleProjectName", "osProfilerKey")
-           VALUES ($1, 1, $2, $3, $4, true, true, 'https://keystone.internal:5000/v3', 'ApplicationCredential', 'chk-app-1', $5, 'canary-check', $6)"#,
+              "applicationCredentialId", "credentialSecret", "lifecycleProjectName", "osProfilerKey",
+              "isCredentialSet", "credentialBinding")
+           VALUES ($1, 1, $2, $3, $4, true, true, 'https://keystone.internal:5000/v3', 'ApplicationCredential', 'chk-app-1', $5, 'canary-check', $6,
+                   true, jsonb_build_object('endpointKey', 'keystone.internal:5000', 'probeId', $3::text))"#,
     )
     .bind(chk_id)
     .bind(project_id)
@@ -1110,7 +1126,6 @@ async fn all_agentless_and_data_work_endpoints_claim_and_decrypt_from_postgres()
         chk_id.to_string()
     );
     assert_eq!(chk_work["apiChecks"][0]["cloudName"], "os-prod");
-    assert_eq!(chk_work["apiChecks"][0]["credentialSecret"], "chk-secret");
     assert_eq!(
         chk_work["apiChecks"][0]["credential"],
         json!({
@@ -1139,7 +1154,7 @@ async fn all_agentless_and_data_work_endpoints_claim_and_decrypt_from_postgres()
         "profiler-hmac-key"
     );
 
-    // 6. Data Security + Data Observability (`DataStore`)
+    // 6. Data Security (`DataStore`)
     let ds_id = Uuid::new_v4();
     sqlx::query(
         r#"INSERT INTO "DataStore"
@@ -1174,25 +1189,6 @@ async fn all_agentless_and_data_work_endpoints_claim_and_decrypt_from_postgres()
         "ONEUPTIME_DATASTORE_WAREHOUSE"
     );
     assert_eq!(sec_work["stores"][0]["watchedPaths"], "public/orders");
-
-    let (st, obs_work) = post_json(
-        &router,
-        "/probe/data-observability/work",
-        json!({ "probeId": probe_id.to_string(), "probeKey": probe_key }),
-    )
-    .await?;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(obs_work["stores"][0]["dataStoreId"], ds_id.to_string());
-    assert_eq!(obs_work["stores"][0]["databaseName"], "analytics");
-
-    // Touch Row import cleanly.
-    let updated_row =
-        sqlx::query(r#"SELECT "tableHealthDatabaseName" FROM "DataStore" WHERE "_id" = $1"#)
-            .bind(ds_id)
-            .fetch_one(&pool)
-            .await?;
-    let db_name: Option<String> = updated_row.try_get("tableHealthDatabaseName")?;
-    assert_eq!(db_name.as_deref(), Some("analytics"));
 
     Ok(())
 }

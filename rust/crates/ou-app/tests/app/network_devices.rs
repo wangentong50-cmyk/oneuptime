@@ -19,6 +19,10 @@ use uuid::Uuid;
 
 use crate::support::{composition, on_a_stack_of_its_own, post_json, Services, TestResult, LIMIT};
 
+mod poll_times;
+mod probe_work;
+mod site_defaults;
+mod sites;
 mod templates;
 
 /// `polls`: what the probe of release 18.8.0 reports of a device, recorded from its own code.
@@ -178,9 +182,38 @@ impl Network {
         self.create("NetworkDevice", with(device, more)).await
     }
 
+    /// A discovery scan of the probe that is done and found these hosts.
+    async fn found(&self, addresses: &[&str]) -> TestResult {
+        let host = |address: &&str| json!({ "ipAddress": address, "snmpReachable": true });
+        sqlx::query(
+            r#"INSERT INTO "NetworkDeviceDiscoveryScan"
+                 ("version", "projectId", "probeId", "cidr", "status", "completedAt", "discoveredDevices")
+               VALUES (1, $1, $2::uuid, '10.60.0.0/24', 'Completed', NOW(), $3)"#,
+        )
+        .bind(self.project)
+        .bind(self.probe["probeId"].as_str())
+        .bind(Value::from_iter(addresses.iter().map(host)))
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
     async fn site(&self, name: &str, more: Value) -> TestResult<Uuid> {
         self.create("NetworkSite", with(json!({ "name": name }), more))
             .await
+    }
+
+    /// One of the site types that a project starts with.
+    async fn site_type(&self, name: &str) -> TestResult<Uuid> {
+        let of_that_name = format!(r#""name" = '{name}'"#);
+        self.first("NetworkSiteType", &of_that_name).await
+    }
+
+    /// A site of one of the types that a project starts with.
+    async fn site_of_type(&self, site_type: &str, name: &str, more: Value) -> TestResult<Uuid> {
+        let site_type = self.site_type(site_type).await?;
+        let site = with(json!({ "networkSiteTypeId": site_type }), more);
+        self.site(name, site).await
     }
 
     /// A site whose alerts are on, and at it a device, both named as the monitor that the device
@@ -303,6 +336,14 @@ impl Network {
         let path = "/probe-ingest/probe/network-device/response/ingest-batch";
         self.post(path, json!({ "responses": reports })).await?;
         Ok(())
+    }
+
+    /// The devices that are due, as the probe is handed them when it asks.
+    async fn handed_out(&self) -> TestResult<Vec<Value>> {
+        let can = json!({ "probeCapabilities": ["networkDevicePing", "snmpTables"] });
+        let path = "/probe-ingest/probe/network-device/list";
+        let mut answer = self.post(path, can).await?;
+        Ok(serde_json::from_value(answer["devices"].take())?)
     }
 
     /// Runs a job as its schedule does.
@@ -547,11 +588,12 @@ fn a_site_follows_its_devices_down_and_back() -> TestResult {
             return Ok(());
         };
         let severity = network.first("AlertSeverity", "TRUE").await?;
-        let region = network.site("Germany", json!({})).await?;
+        let region = network.site_of_type("Region", "Germany", json!({}));
+        let region = region.await?;
         let berlin = json!({
             "parentSiteId": region, "shouldAlertWhenUnhealthy": true, "alertSeverityId": severity,
         });
-        let berlin = network.site("Berlin", berlin).await?;
+        let berlin = network.site_of_type("Unit", "Berlin", berlin).await?;
         let owner = json!({ "networkSiteId": berlin, "userId": network.owner.user_id });
         network.create("NetworkSiteOwnerUser", owner).await?;
         let policy = json!({ "name": "Network team" });

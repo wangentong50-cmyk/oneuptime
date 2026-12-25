@@ -1,7 +1,7 @@
 use super::direct_page::{
     direct_page_paging_message, has_direct_page_waited_for_acknowledgement, DirectPageAbout,
-    DirectPageNotPagedReason, DirectPageRequest, DirectPageTargets, DirectPageWorkflow,
-    DIRECT_PAGE_ACKNOWLEDGE_WAIT_MINUTES, MAX_DIRECT_PAGE_TARGETS,
+    DirectPageAsk, DirectPageNotPagedReason, DirectPageRequest, DirectPageTargets,
+    DirectPageWorkflow, DIRECT_PAGE_ACKNOWLEDGE_WAIT_MINUTES, MAX_DIRECT_PAGE_TARGETS,
 };
 use super::*;
 use crate::policy_runs::in_flight::{LevelInFlight, PageAgainInFlight};
@@ -160,6 +160,7 @@ async fn direct_page_covers_validation_teams_schedules_overrides_merges_and_unde
             },
             title: "Empty".to_string(),
             targets: DirectPageTargets::default(),
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: false,
         })
@@ -179,6 +180,7 @@ async fn direct_page_covers_validation_teams_schedules_overrides_merges_and_unde
                 team_ids: Vec::new(),
                 schedule_ids: Vec::new(),
             },
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: false,
         })
@@ -202,6 +204,7 @@ async fn direct_page_covers_validation_teams_schedules_overrides_merges_and_unde
                 ],
                 schedule_ids: vec![sched_active.clone(), sched_gap.clone()],
             },
+            asked: DirectPageAsk::default(),
             workflow: Some(DirectPageWorkflow {
                 id: Uuid::new_v4().to_string(),
                 name: "Auto Triage".to_string(),
@@ -232,6 +235,7 @@ async fn direct_page_covers_validation_teams_schedules_overrides_merges_and_unde
                 team_ids: Vec::new(),
                 schedule_ids: Vec::new(),
             },
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: false,
         })
@@ -259,6 +263,7 @@ async fn direct_page_covers_validation_teams_schedules_overrides_merges_and_unde
                 team_ids: Vec::new(),
                 schedule_ids: Vec::new(),
             },
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: true,
         })
@@ -319,7 +324,6 @@ async fn execution_engine_covers_working_hours_holds_schedule_wake_resume_and_pa
             name: "OffHours".to_string(),
             timezone: Some("UTC".to_string()),
             covers_only_active_hours: true,
-            roster_off_hours_until: Some(now + Duration::hours(4)),
             layers: vec![off_layer],
             ..OnCallScheduleRecord::default()
         })
@@ -478,14 +482,18 @@ async fn execution_engine_covers_working_hours_holds_schedule_wake_resume_and_pa
                 is_test_page: true,
             },
             true,
-            Some("Alert".to_string()),
-            Some(Uuid::new_v4().to_string()),
+            TestRun {
+                record_kind: "Alert".to_string(),
+                severity_id: Some(Uuid::new_v4().to_string()),
+                sent_by_user_id: Some(ack_user.clone()),
+            },
         )
         .await;
     assert!(test_exec.is_ok());
     if let Ok((log, outcome)) = test_exec {
         assert!(log.walks_escalation);
         assert_eq!(log.test_page_record_kind.as_deref(), Some("Alert"));
+        assert_eq!(log.started_by_user_id.as_ref(), Some(&ack_user));
         assert!(outcome.claimed);
 
         // 4. resume_level with LocalCacheBackend & first_user_ids + missing rule fallback
@@ -540,7 +548,7 @@ async fn execution_engine_covers_working_hours_holds_schedule_wake_resume_and_pa
         assert!(adv.is_ok());
     }
 
-    // 7. resolve_rule_targets captures earliest_off_hours_end for covers_only_active_hours schedule
+    // 7. resolve_rule_targets says when the on-call hours of a schedule in its off hours begin
     if let Ok(Some(policy)) = store.get_policy(&policy_id).await {
         let rules = store
             .list_escalation_rules(&policy_id)
@@ -550,7 +558,8 @@ async fn execution_engine_covers_working_hours_holds_schedule_wake_resume_and_pa
             let res = engine
                 .resolve_rule_targets(&policy, r1, &[], &HashSet::new(), now)
                 .await;
-            assert!(res.is_ok_and(|(_, off)| off.is_some()));
+            let tuesday_at_nine = now + Duration::hours(30);
+            assert!(res.is_ok_and(|(_, off)| off == Some(tuesday_at_nine)));
         }
     }
 }
@@ -637,9 +646,10 @@ async fn execution_engine_covers_undelivered_level_fallback_empty_level_and_give
             .advance_from_undelivered(
                 &log.id,
                 &NotDeliveredLevel {
-                    rule_id: r1.clone(),
-                    wait_ends_at: now + Duration::minutes(10),
+                    place: log.place(),
+                    is_escalated: false,
                 },
+                None,
             )
             .await;
         let _ = cache;
@@ -709,8 +719,11 @@ async fn execution_engine_covers_undelivered_level_fallback_empty_level_and_give
                 is_test_page: true,
             },
             true,
-            Some("Incident".to_string()),
-            None,
+            TestRun {
+                record_kind: "Incident".to_string(),
+                severity_id: None,
+                sent_by_user_id: None,
+            },
         )
         .await;
     assert!(started_test.is_ok());

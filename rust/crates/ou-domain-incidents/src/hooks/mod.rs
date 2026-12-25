@@ -21,6 +21,7 @@ mod monitor_holds;
 mod moved_together;
 mod oncall;
 mod paging;
+mod policy_roles;
 mod postmortem_hooks;
 mod public_notes;
 mod records;
@@ -29,9 +30,11 @@ mod roles;
 mod shift_reminder_logs;
 mod state_lists;
 mod state_on_update;
+mod state_repair;
 pub(crate) mod user_overrides;
 mod video_calls;
 
+pub use crate::episode_causes::STATE_CHANGED_BY_EPISODE;
 pub use analytics::{
     FormFollowUpStateChangeNotifier, FormFollowUpStateChangeRelay, IncidentAnalyticsMilestone,
     MeasuredRecordKind, MeasurementAndAnalyticsSink, NoopMeasurementAndAnalyticsSink,
@@ -44,9 +47,10 @@ pub use episode_roles::{
 };
 pub use external_calendars::EXTERNAL_CALENDAR_LIMIT_MESSAGE;
 pub(crate) use feeds::{
-    actor_root_props, enqueue_episode_members_added_post, episode_members_added_post,
-    raise_episode_severity_via_service, sync_episode_after_member_change,
-    sync_episode_count_and_templates, write_feed_entry, FeedEntryWrite, FeedRecordKind,
+    actor_root_props, enqueue_episode_members_added_post, enqueue_follow_up_job,
+    episode_members_added_post, follow_up_job, raise_episode_severity_via_service,
+    sync_episode_after_member_change, sync_episode_count_and_templates, write_feed_entry,
+    FeedEntryWrite, FeedRecordKind,
 };
 pub use incident_roles::{
     ALREADY_HOLDS_INCIDENT_ROLE_MESSAGE, ALREADY_HOLDS_TARGET_ROLE_MESSAGE,
@@ -57,13 +61,14 @@ pub use incident_templates::unreadable_status_pages_message;
 pub use incidents::PRIMARY_ROLE_TAKES_ONE_MESSAGE;
 #[cfg(test)]
 pub(crate) use lifecycle::TimelineStateLock;
-pub use lifecycle::STATE_CHANGED_BY_EPISODE;
 pub use monitor_holds::{register_monitor_pause_hooks, MONITOR_STATUS_LOCKED_AFTER_START_MESSAGE};
+pub(crate) use oncall::open_policy_time_log_if_needed;
 pub use oncall::{
     OnCallDutyPolicyCreateCarryForward, OnCallRunCreateCarryForward,
     LAST_ACTIVE_ON_CALL_POLICY_MESSAGE, ON_CALL_POLICY_ARCHIVED_NOT_EXECUTED_MESSAGE,
     ON_CALL_POLICY_REQUIRED_MESSAGE, ON_CALL_TEST_PAGE_STARTED_ELSEWHERE_MESSAGE,
 };
+pub(crate) use policy_roles::PagedByPolicy;
 pub use postmortem_hooks::MAX_POSTMORTEM_VERSION_NAME_LENGTH;
 pub(crate) use postmortem_hooks::TRACKED_FROM_NOTE_FLAG;
 pub use public_notes::{
@@ -72,12 +77,13 @@ pub use public_notes::{
     ONE_NOTE_AT_A_TIME_MESSAGE, PRIVATE_EPISODE_PUBLIC_NOTE_MESSAGE,
     PRIVATE_INCIDENT_PUBLIC_NOTE_MESSAGE,
 };
-pub(crate) use records::{follow_on_props, DECLARED_BY_ALERT_INCIDENT_RULE_KEY};
+pub(crate) use records::DECLARED_BY_ALERT_INCIDENT_RULE_KEY;
 pub use records::{MISSING_ON_CALL_POLICY_MESSAGE, NO_POSTGRES_MESSAGE};
 pub use shift_reminder_logs::SHIFT_REMINDER_LOGS_WORKER_ONLY_MESSAGE;
 pub use state_on_update::{
     STATE_CHANGED_WITH_ALERT, STATE_CHANGED_WITH_EPISODE, STATE_CHANGED_WITH_INCIDENT,
 };
+pub(crate) use state_repair::put_states_right;
 pub use user_overrides::{
     GLOBAL_USER_OVERRIDE_ADD_REFUSAL, GLOBAL_USER_OVERRIDE_DELETE_REFUSAL,
     GLOBAL_USER_OVERRIDE_EDIT_REFUSAL, USER_OVERRIDE_CONFLICT_WHAT_TO_DO,
@@ -521,7 +527,7 @@ async fn read(
 async fn in_the_background(work: impl std::future::Future<Output = ()> + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => {
-            runtime.spawn(work);
+            ou_runtime::requests::spawn_on(&runtime, work);
         }
         Err(_) => work.await,
     }

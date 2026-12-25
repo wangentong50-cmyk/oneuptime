@@ -55,6 +55,8 @@ flowchart TB
 
 新安装运行 `postgres:17`：`npm start` 会在 PostgreSQL 首次启动之前，在 `config.env` 中设置 `POSTGRES_VERSION=17`。`config.env` 中没有 `POSTGRES_VERSION` 的安装运行 `postgres:15`，直到 `npm run upgrade-postgres` 把它迁移到 PostgreSQL 17 和 `postgres-17` 卷，如[将 PostgreSQL 升级到更新的主要版本](#将-postgresql-升级到更新的主要版本)所述。独立快速开始运行 `postgres:15`。
 
+没有 Valkey 时，`app` 把本应由 Valkey 保存的内容放在自己的内存中。它在停止时把这些内容写入 PostgreSQL，因此重启或更新 OneUptime 不会丢失任何内容。如果它被强制终止，或其服务器发生故障，它正要呼叫的每个人仍会被呼叫：丢失的只是少数计数的最后几秒，而当时正在登录的人需要重新开始。以后为 OneUptime 配上 Valkey 时，下一次启动会把保存的内容移到那里。
+
 > [!NOTE]
 > 要运行 `valkey` 服务，请在 `config.env` 中把 `ha` 加入 `COMPOSE_PROFILES`，并设置 `VALKEY_HOST=valkey`。它运行 [Valkey](https://valkey.io)，即 Redis 7.2 的 BSD 许可分支，通过 `VALKEY_*` 设置进行配置。任何支持 Redis 协议的服务器都可以使用：如果你愿意，可以把 `VALKEY_HOST` 指向托管的 Redis。这些设置在 13.0.0 之前名为 `REDIS_*`；旧名称仍然会被读取，容器也仍然响应主机名 `redis`。较旧的 `config.env` 无需修改：当其中的 `VALKEY_HOST` 或 `REDIS_HOST` 指向 `valkey` 服务而没有任何东西启动它时，`npm start` 会清空该设置并说明这一点。
 
@@ -93,7 +95,7 @@ Docker 把 OneUptime 的数据库保存在它的数据根目录 `/var/lib/docker
 | 4100 | `browser-runner` | `GLOBAL_PROBE_1_BROWSER_RUNNER_PORT` | Where `probe-1` hands it synthetic checks, on `127.0.0.1` only. When another program holds the port, `npm start` says so: set this to a free one. |
 | 5140，UDP 和 TCP | `probe-1` | `GLOBAL_PROBE_1_SYSLOG_RECEIVER_PORT` | 来自你的网络设备的 syslog。请参阅[网络事件](/docs/monitor/network-events)。 |
 | 2055、4739 和 6343，UDP | `probe-1` | `GLOBAL_PROBE_1_NETFLOW_RECEIVER_PORT`、`GLOBAL_PROBE_1_IPFIX_RECEIVER_PORT`、`GLOBAL_PROBE_1_SFLOW_RECEIVER_PORT` | 来自你的网络设备的 NetFlow、IPFIX 和 sFlow。请参阅[网络流量](/docs/monitor/network-traffic)。 |
-| 162，UDP | `probe-1` | `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT` | SNMP trap。探测器没有使用 1024 以下端口的权限，因此在大多数服务器上它无法打开这个端口：请设置一个 1024 以上的端口，例如 `1162`，并把你的设备的 trap 发送到那里。请参阅[网络设备监控](/docs/monitor/network-device-monitor)。 |
+| 162，UDP | `probe-1` | `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT` | SNMP trap。如果服务器上的其他程序占用了这个端口，请设置一个 1024 以上的端口，例如 `1162`，并把你的设备的 trap 发送到那里。请参阅[网络设备监控](/docs/monitor/network-device-monitor)。 |
 
 `probe-1` 使用主机的网络，因此它会在服务器的每个地址上监听 syslog、流记录和 SNMP trap。请通过防火墙只让你的网络设备访问这些端口。要关闭某个接收器，请在 `config.env` 中把它的设置设为 `false`，然后运行 `npm start`：`GLOBAL_PROBE_1_SYSLOG_RECEIVER_ENABLED`、`GLOBAL_PROBE_1_NETFLOW_RECEIVER_ENABLED`（全部三个流端口）或 `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED`。设为 `0` 的流端口只关闭该端口。低内存覆盖配置 `docker-compose.low-ram.yml` 会关闭 syslog 接收器和流收集器。
 
@@ -164,7 +166,7 @@ docker compose -f compose.quickstart.yml logs app | grep "Create the admin accou
 docker compose -f compose.quickstart.yml run --rm doctor
 ```
 
-它检查 PostgreSQL、Valkey 和 ClickHouse 是否响应、应用是否就绪，像 `npm run doctor` 一样询问 OneUptime 对自身的观察，并列出有问题的地方，最严重的排在最前，每项都附有修复方法；然后列出值得了解但并非故障的情况，标记为 •，例如哪些产品已关闭。当有标记为 ✗ 的项需要修复时，它以 `1` 退出，并像 `npm run doctor` 一样接受 `--json` 和 `--quiet`。它看不到容器本身，会提示你运行 `docker compose -f compose.quickstart.yml ps` 来查看它们，除非你在这次运行时把 Docker 套接字以只读方式交给它：
+它检查 PostgreSQL 和 ClickHouse（以及 `.env` 中指定的 Valkey）是否响应、应用是否就绪，像 `npm run doctor` 一样询问 OneUptime 对自身的观察，并列出有问题的地方，最严重的排在最前，每项都附有修复方法；然后列出值得了解但并非故障的情况，标记为 •，例如哪些产品已关闭。当有标记为 ✗ 的项需要修复时，它以 `1` 退出，并像 `npm run doctor` 一样接受 `--json` 和 `--quiet`。它看不到容器本身，会提示你运行 `docker compose -f compose.quickstart.yml ps` 来查看它们，除非你在这次运行时把 Docker 套接字以只读方式交给它：
 
 ```bash
 docker compose -f compose.quickstart.yml run --rm -u root -v /var/run/docker.sock:/var/run/docker.sock:ro doctor
@@ -1398,7 +1400,7 @@ DATABASE_PORT=6432
 
 你也可以直接在 `config.env` 中通过 `POSTGRES_SHARED_BUFFERS`、`POSTGRES_EFFECTIVE_CACHE_SIZE`、`POSTGRES_MAX_CONNECTIONS`、`POSTGRES_WORK_MEM`、`POSTGRES_MAINTENANCE_WORK_MEM`、`POSTGRES_AUTOVACUUM_WORK_MEM`、`POSTGRES_AUTOVACUUM_MAX_WORKERS`、`CLICKHOUSE_MAX_CONCURRENT_QUERIES`、`CLICKHOUSE_MAX_SERVER_MEMORY_USAGE_RATIO`、`CLICKHOUSE_MARK_CACHE_SIZE`、`CLICKHOUSE_INDEX_MARK_CACHE_SIZE` 以及 Valkey 的内存来微调数据存储的上限：在此覆盖配置下，Valkey 的内存是 `SCALE_VALKEY_MAX_MEMORY`（为空时为 `4gb`），而不是 `VALKEY_MAX_MEMORY`。
 
-使用 `pgbouncer` 配置档时，PostgreSQL 只能看到 PgBouncer 连接池打开的连接：最多 `PGBOUNCER_DEFAULT_POOL_SIZE` 个（默认 200），上限为 `PGBOUNCER_MAX_DB_CONNECTIONS`。这些连接全部被占用后，语句会在 PgBouncer 中等待，并在 `PGBOUNCER_QUERY_WAIT_TIMEOUT`（30 秒）之后被拒绝。**健康状况 > 容量** 读取 PgBouncer 的连接池：一旦某条语句在其中等待了一秒，或者在相隔一秒的两次读取中都有语句在等待，**PostgreSQL 连接** 就接近其上限，主管理员会收到一封邮件。已满但没有任何等待的连接池是健康的。请在 `config.env` 中调高 `PGBOUNCER_DEFAULT_POOL_SIZE`，但不超过 `PGBOUNCER_MAX_DB_CONNECTIONS`（默认 450）和 `POSTGRES_MAX_CONNECTIONS`（默认 500），需要更多时也一并调高它们，然后运行 `npm start`。或者给 PostgreSQL 更多 CPU，让每条语句占用连接的时间更短。
+使用 `pgbouncer` 配置档时，PostgreSQL 只能看到 PgBouncer 连接池打开的连接：最多 `PGBOUNCER_DEFAULT_POOL_SIZE` 个（默认 200），上限为 `PGBOUNCER_MAX_DB_CONNECTIONS`。这些连接全部被占用后，语句会在 PgBouncer 中等待，并在 `PGBOUNCER_QUERY_WAIT_TIMEOUT`（30 秒）之后被拒绝。**健康状况 > 容量** 读取 PgBouncer 的连接池：一旦某条语句在其中等待了一秒，或者在相隔一秒的两次读取中都有语句在等待，**PostgreSQL 连接** 就接近其上限，主管理员会收到一封邮件。已满但没有任何等待的连接池是健康的。请在 `config.env` 中调高 `PGBOUNCER_DEFAULT_POOL_SIZE`，但不超过 `PGBOUNCER_MAX_DB_CONNECTIONS`（默认 450）和 `POSTGRES_MAX_CONNECTIONS`（默认 500），需要更多时也一并调高它们，然后运行 `npm start`。或者给 PostgreSQL 更多 CPU，让每条语句占用连接的时间更短。除了连接池的连接，每台运行后台任务的服务器在 PostgreSQL 上还有一个连接，用来获知新任务。
 
 要让该覆盖配置及其配置档在 `npm start` 和 `npm run update` 中保持开启，请在 `config.env` 中设置它们：`COMPOSE_FILE=docker-compose.yml:docker-compose.scale.yml`，以及列出你运行的配置档的 `COMPOSE_PROFILES`，例如 `worker,pgbouncer`。`config.example.env` 列出了该覆盖配置读取的每项设置。
 
@@ -1783,7 +1785,7 @@ npm run --silent doctor -- --quiet
 
 OneUptime 的后台任务每 5 分钟检查一次它对自身的观察，并把发现保留 90 天。**OneUptime 健康状况** 显示最近一次检查，以及每个问题从何时开始存在、过去 24 小时内哪些问题已消除；它的“历史记录”页面显示过去 30 天：每个问题何时开始、何时消除，以及每天没有发现需要修复的问题的检查所占的比例。“历史记录”页面还会显示服务器上发生的变化：每个启动的 `app` 或 `worker` 进程及其运行的版本、每次版本变更、每次迁移运行，以及每次保存服务器设置（包括设置的名称和保存者，但绝不包括它们的值）。在版本变更、设置变更或迁移运行之后 2 小时内开始的问题会与之一起显示。如果最近一次检查已超过 15 分钟，两个页面都会指出这一点：请检查 `app` 服务（或扩展覆盖配置的 `worker` 服务）是否在运行。页面上的“重新检查”、`npm run doctor` 和 `diagnose.sh` 始终会立即检查。
 
-应用启动时会等待 PostgreSQL、ClickHouse 以及（如果使用）Valkey，直到每一个都有响应，而不是重启。每次重试时，它的日志都会说明在等哪一个、原因以及要检查什么。doctor 也会显示同样的原因：
+应用启动时会等待 PostgreSQL，直到它有响应，而不是重启。ClickHouse 以及（如果使用）Valkey 有几秒钟的时间响应，之后应用会在没有它们的情况下启动：监视器、事件和值班呼叫继续运行，`/status/ready` 和 **OneUptime 健康状况** 会说明缺少哪一个。每次重试时，它的日志都会说明在等哪一个、原因以及要检查什么。doctor 也会显示同样的原因：
 
 ```text
 Waiting for Valkey at valkey:6379: authentication failed (WRONGPASS). Check VALKEY_PASSWORD in config.env (Helm: valkey.auth.password, or externalValkey.password or its existingSecret). Trying again in 20 s.
@@ -1928,10 +1930,10 @@ echo "SELECT pg_drop_replication_slot('old_standby');" | sh Scripts/Install/With
 :::
 
 :::details 错误消息给出了参考编号
-参考编号（例如 `1a2b3c4d`）是失败请求的 ID 的开头部分，OneUptime 对该请求的响应会在 `X-Request-Id` 标头中给出完整的 ID。ingress 和应用都会在该请求的日志行中写入这个 ID：ingress 写在访问日志行的末尾，形式为 `req=` 加上 ID；应用写在响应期间所写的每一行的时间和级别之后，形式为 `[ref 1a2b3c4d]`。应用会把错误连同其堆栈写在单独一行中，并注明参考编号，因此在两份日志中搜索该参考编号，就能看到什么失败了以及在哪里失败：
+参考编号（例如 `1a2b3c4d`）是失败请求的 ID 的开头部分，OneUptime 对该请求的响应会在 `X-Request-Id` 标头中给出完整的 ID。ingress 和应用都会在该请求的日志行中写入这个 ID：ingress 写在访问日志行的末尾，形式为 `req=` 加上 ID；应用写在响应期间所写的每一行的时间和级别之后，形式为 `[ref 1a2b3c4d]`。对于失败的请求，应用还会写一行，说明是哪个请求以及出了什么问题，因此在两份日志中搜索该参考编号，就能看到什么失败了以及为什么失败：
 
 ```bash
-sh Scripts/Install/WithConfig.sh docker compose logs app ingress | grep -i -A 20 1a2b3c4d
+sh Scripts/Install/WithConfig.sh docker compose logs app ingress | grep -i 1a2b3c4d
 ```
 
 使用 `LOG_FORMAT=json` 时，应用的每一行都会在 `reference` 字段中包含参考编号，在 `requestId` 中包含完整的 ID。

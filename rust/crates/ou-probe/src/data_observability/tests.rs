@@ -1,7 +1,6 @@
 use super::athena::*;
 use super::bigquery::*;
 use super::databricks::*;
-use super::dataverse::*;
 use super::egress::GuardedHttpClient;
 use super::mongodb::*;
 use super::oracle::*;
@@ -27,7 +26,9 @@ use parking_lot::Mutex;
 use rustls::crypto::aws_lc_rs as rustls_aws_lc_rs;
 use rustls::ServerConfig;
 use rustls_pki_types::CertificateDer;
+use sqlx::postgres::PgConnectOptions;
 use sqlx::ConnectOptions as _;
+use std::str::FromStr as _;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -1236,6 +1237,8 @@ fn work_with_row_count_check(engine: &str, check_sql: &str) -> DataObservability
         freshness_reads: Vec::new(),
         wait_when_busy: false,
         query_history_lookback_in_seconds: 3600,
+        watched_tables: Vec::new(),
+        skipped_tables: None,
     }
 }
 
@@ -1783,138 +1786,6 @@ async fn athena_collector_signs_sigv4_for_glue_tables_and_athena_checks() -> Tes
     Ok(())
 }
 
-#[tokio::test]
-async fn dataverse_collector_discovers_tenant_reads_odata_entities_counts_freshness_and_columns(
-) -> TestResult {
-    // Also verify safe SQL parameter inlining (escaping single quotes).
-    assert_eq!(
-        inline_dataverse_sql_parameters(
-            "SELECT COUNT(*) AS value FROM dbo.account WHERE name = @p1",
-            &["O'Brien".to_string()],
-        )?,
-        "SELECT COUNT(*) AS value FROM dbo.account WHERE name = N'O''Brien'"
-    );
-
-    let conn_json = json!({
-        "host": "contoso.crm.dynamics.com",
-        "clientId": "dv-client-id",
-        "clientSecret": "dv-client-secret-777",
-        "tables": ["new_widget"]
-    })
-    .to_string();
-
-    let app = Router::new()
-        .route(
-            "/api/data/v9.2/",
-            get(|| async {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    [(
-                        "www-authenticate",
-                        "Bearer authorization_uri=https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/oauth2/authorize",
-                    )],
-                    "",
-                )
-            }),
-        )
-        .route(
-            "/11111111-2222-3333-4444-555555555555/oauth2/v2.0/token",
-            post(|body: String| async move {
-                assert!(body.contains("client_credentials"));
-                assert!(body.contains("contoso.crm.dynamics.com"));
-                Json(json!({ "access_token": "entra-dv-token", "expires_in": 3600 }))
-            }),
-        )
-        .route(
-            "/api/data/v9.2/EntityDefinitions",
-            get(|Query(q): Query<HashMap<String, String>>| async move {
-                if q.contains_key("$expand") {
-                    Json(json!({
-                        "value": [{
-                            "LogicalName": "account",
-                            "Attributes": [
-                                {
-                                    "LogicalName": "accountid",
-                                    "AttributeType": "Uniqueidentifier",
-                                    "IsValidForRead": true,
-                                    "RequiredLevel": { "Value": "SystemRequired" },
-                                    "ColumnNumber": 1
-                                },
-                                {
-                                    "LogicalName": "name",
-                                    "AttributeType": "String",
-                                    "IsValidForRead": true,
-                                    "RequiredLevel": { "Value": "None" },
-                                    "ColumnNumber": 2
-                                }
-                            ]
-                        }]
-                    }))
-                } else {
-                    Json(json!({
-                        "value": [
-                            { "LogicalName": "account", "EntitySetName": "accounts", "IsCustomEntity": false },
-                            { "LogicalName": "new_widget", "EntitySetName": "new_widgets", "IsCustomEntity": true },
-                            { "LogicalName": "internal_private", "EntitySetName": "privs", "IsPrivate": true }
-                        ]
-                    }))
-                }
-            }),
-        )
-        .route(
-            "/api/data/v9.2/{path}",
-            get(|Path(path): Path<String>| async move {
-                if path.starts_with("RetrieveTotalRecordCount") {
-                    return Json(json!({
-                        "EntityRecordCountCollection": {
-                            "Keys": ["account", "new_widget"],
-                            "Values": [42, 7]
-                        }
-                    }));
-                }
-                Json(json!({
-                    "value": [{ "modifiedon": "2026-12-22T00:00:00Z" }]
-                }))
-            }),
-        );
-
-    let addr = serve(app).await?;
-    let base = format!("http://{addr}");
-    let work = DataObservabilityProbeStoreWork {
-        data_store_id: STORE_ID.to_string(),
-        engine: Some("dataverse".to_string()),
-        probe_connection_variable: "DV_CONN".to_string(),
-        max_tables: 100,
-        max_columns: 1000,
-        exclusions: Vec::new(),
-        checks: Vec::new(),
-        freshness_reads: Vec::new(),
-        wait_when_busy: false,
-        query_history_lookback_in_seconds: 0,
-    };
-    let snap = collect_dataverse_with_endpoints(
-        &conn_json,
-        &base,
-        &base,
-        &work,
-        &TrustedCas::default(),
-        &default_data_observability_ssrf_policy(),
-    )
-    .await?;
-
-    assert_eq!(snap.engine, "dataverse");
-    assert_eq!(snap.tables.len(), 2);
-    let acct = snap
-        .tables
-        .iter()
-        .find(|t| t.name == "account")
-        .ok_or("account missing")?;
-    assert_eq!(acct.estimated_rows, Some(42));
-    assert!(acct.seconds_since_change.is_some());
-    assert_eq!(acct.columns.as_ref().map(Vec::len), Some(2));
-    Ok(())
-}
-
 /// The driver keeps each type a server describes inside the one made of it, and lets go of them a
 /// step of the stack for each. This many would end the probe.
 #[tokio::test]
@@ -1945,7 +1816,7 @@ async fn a_mongodb_server_that_nests_its_answers_without_end_is_an_error_of_its_
 {
     let hello = ::mongodb::bson::doc! { "isWritablePrimary": true, "maxWireVersion": 21, "ok": 1 };
     let answer = ou_mongodb_relay::testing::nested_answer(&hello, 100_000)?;
-    let port = ou_mongodb_relay::testing::serve(answer, None).await?;
+    let port = ou_mongodb_relay::testing::serve(answer).await?;
     let report = collect_store(
         &json!({
             "dataStoreId": STORE_ID,
@@ -1960,6 +1831,22 @@ async fn a_mongodb_server_that_nests_its_answers_without_end_is_an_error_of_its_
     let error = report.error.unwrap_or_default();
     assert!(error.contains("deeper than 200 levels"), "{error}");
     Ok(())
+}
+
+/// `#17558`: a database on the machine that runs the probe's container has the name that Docker
+/// gives this machine, and is looked up like one in the private network.
+#[tokio::test]
+async fn a_database_on_the_machine_that_runs_the_containers_is_looked_up() {
+    let host = "host.docker.internal";
+    let own = resolve_and_pin_host(host, 5432, &default_data_observability_ssrf_policy()).await;
+    // Whether this machine's DNS knows the name or not.
+    assert!(!own.is_err_and(|why| why.starts_with("Refused")));
+    assert_eq!(
+        resolve_and_pin_host(host, 5432, &SsrfPolicy::egress(true)).await,
+        Err(format!(
+            "Refused connection to private host {host} (SSRF policy)."
+        ))
+    );
 }
 
 #[tokio::test]

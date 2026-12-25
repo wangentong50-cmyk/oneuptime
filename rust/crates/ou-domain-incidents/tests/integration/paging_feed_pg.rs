@@ -8,9 +8,10 @@
 //! through the page routes, a provider's report, and the stuck-notification job.
 
 use async_trait::async_trait;
-use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use http_body_util::BodyExt;
 use ou_ai::{
@@ -21,11 +22,13 @@ use ou_base_api::{InMemoryAuthResolver, ProjectAuthState, UserSessionClaims, HEA
 use ou_cache::{CacheBackend, LocalCacheBackend};
 use ou_config::EnvSource;
 use ou_db_pg::on_call_run_feed::{OnCallRunFeedNews, OnCallRunFeedRelay};
+use ou_db_pg::testing::ToldWorkflows;
 use ou_db_pg::workspace_messaging::{
-    ChannelMembersNotAdded, PlaybookApproval, WorkspaceAccount, WorkspaceChannelNameSource,
-    WorkspaceChannelsCreated, WorkspaceInviteReason, WorkspaceMessage, WorkspaceMessagesOfMany,
-    WorkspaceMessaging, WorkspaceMessagingRelay, WorkspacePostedMessage, WorkspaceRecord,
-    WorkspaceRecordChannel, WorkspaceType,
+    ChannelMembersNotAdded, OnCallRunReader, PlaybookApproval, WorkspaceAccount,
+    WorkspaceChannelNameSource, WorkspaceChannelsCreated, WorkspaceEventType,
+    WorkspaceInviteReason, WorkspaceMessage, WorkspaceMessagesOfMany, WorkspaceMessaging,
+    WorkspaceMessagingRelay, WorkspacePostedMessage, WorkspaceRecord, WorkspaceRecordChannel,
+    WorkspaceType, WorkspaceUpdateKind,
 };
 use ou_db_pg::{
     find_table, CreateBy, DbError, HookContext, InteractionProps, ModelHooks, OnCreate,
@@ -38,9 +41,9 @@ use ou_domain_incidents::custom_channel_actions::{
     CUSTOM_CHANNEL_NOT_A_CHANNEL_PAGE_MESSAGE,
 };
 use ou_domain_incidents::escalation::{
-    DirectPageAbout, DirectPageNotPaged, DirectPageNotPagedReason, DirectPageRequest,
-    DirectPageRun, DirectPageTargets, DirectPageWorkflow, EscalationEngine, StartExecutionRequest,
-    TriggeredRecordKind,
+    DirectPageAbout, DirectPageAsk, DirectPageNotPaged, DirectPageNotPagedReason,
+    DirectPageRequest, DirectPageRun, DirectPageTargets, DirectPageWorkflow, EscalationEngine,
+    StartExecutionRequest, TriggeredRecordKind,
 };
 use ou_domain_incidents::hooks::{register_model_hooks, IncidentsHookDeps};
 use ou_domain_incidents::live_notifications::LiveNotificationDispatcher;
@@ -84,18 +87,27 @@ use ou_notifications::notification_records::{
     record_provider_report, PROVIDER_REPORT_MOVES_ON_FROM,
 };
 use ou_notifications::on_call_answers::OnCallKeypadAnswersRelay;
+use ou_notifications::provider_webhooks::{Webhook, PUBLIC_BASE};
 use ou_notifications::router::call_keypad::{
     sign_on_call_keypad_token, CallKeypadHandler, InMemoryKeypadReplayGuard, KeypadPressRequest,
     PgCallKeypadHandler,
 };
-use ou_notifications::router::{NotificationDataStore, PgNotificationDataStore};
+use ou_notifications::router::{
+    notification_router, NotificationDataStore, NotificationRouterState, PgNotificationDataStore,
+};
+use ou_notifications::saved_telephony::save_server_telephony;
+use ou_notifications::slack::SlackClient;
+use ou_notifications::voice_sms::TwimlStep;
+use ou_notifications::workspace_messaging::LiveWorkspaceMessaging;
 use ou_testkit::TestPgDatabase;
+use ou_workers::user_notifications::{ChannelDispatcher, NotificationAbout};
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
+use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -107,6 +119,7 @@ const ADA: &str = "22222222-2222-4222-8222-222222222222";
 const GRACE: &str = "33333333-3333-4333-8333-333333333333";
 const INC_1: &str = "55555555-5555-4555-8555-555555555551";
 const INC_STATE: &str = "77777777-7777-4777-8777-777777777771";
+const INC_ACKNOWLEDGED: &str = "77777777-7777-4777-8777-777777777772";
 const INC_SEV: &str = "88888888-8888-4888-8888-888888888881";
 const TEAM: &str = "99999999-9999-4999-8999-999999999991";
 const POLICY: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
@@ -194,11 +207,15 @@ struct World {
     store: Arc<dyn OnCallStore>,
     /// The live dispatcher, which the person-page job sends through.
     live: Arc<LiveNotificationDispatcher>,
+    /// The project's chats: none until a test connects one.
+    workspaces: WorkspaceMessagingRelay,
     dispatcher: Arc<dyn NotificationDispatcher>,
     undelivered_levels: UndeliveredLevelsRelay,
     state: Arc<IncidentsDomainState>,
     app: Router,
     ada: String,
+    /// The workflows the server would start on what it writes itself.
+    told: ToldWorkflows,
 }
 
 async fn seed(pool: &PgPool) -> TestResult {
@@ -209,7 +226,8 @@ async fn seed(pool: &PgPool) -> TestResult {
            INSERT INTO "Project" ("_id", "name", "slug", "version", "createdByActorType", "createdAt", "updatedAt")
            VALUES ('{PROJ}', 'Acme Corp', 'acme-corp-1', 1, 'System', now(), now());
            INSERT INTO "IncidentState" ("_id", "projectId", "name", "slug", "color", "order", "isCreatedState", "isAcknowledgedState", "isResolvedState", "version", "createdByActorType", "createdAt", "updatedAt")
-           VALUES ('{INC_STATE}', '{PROJ}', 'Investigating', 'investigating-1', '#dc2626', 1, true, false, false, 1, 'System', now(), now());
+           VALUES ('{INC_STATE}', '{PROJ}', 'Investigating', 'investigating-1', '#dc2626', 1, true, false, false, 1, 'System', now(), now()),
+                  ('{INC_ACKNOWLEDGED}', '{PROJ}', 'Acknowledged', 'acknowledged-1', '#f59e0b', 2, false, true, false, 1, 'System', now(), now());
            INSERT INTO "IncidentSeverity" ("_id", "projectId", "name", "slug", "color", "order", "version", "createdByActorType", "createdAt", "updatedAt")
            VALUES ('{INC_SEV}', '{PROJ}', 'Critical', 'critical-1', '#dc2626', 1, 1, 'System', now(), now());
            INSERT INTO "Team" ("_id", "projectId", "name", "slug", "version", "createdByActorType", "createdAt", "updatedAt")
@@ -283,16 +301,19 @@ async fn world() -> Result<Option<World>, Box<dyn std::error::Error>> {
         return Ok(None);
     };
     seed(&pool).await?;
+    let told = ToldWorkflows::install(&pool);
     let dashboard = DashboardUrl::new(true, HOST);
     let cache = Arc::new(LocalCacheBackend::new(500));
     let mut hooks = PgHookRegistry::new();
     let undelivered_levels = UndeliveredLevelsRelay::default();
+    let workspaces = WorkspaceMessagingRelay::default();
     register_model_hooks(
         &mut hooks,
         &IncidentsHookDeps::new(false)
             .with_postgres(pool.clone())
             .with_dashboard_url(dashboard.clone())
             .with_undelivered_levels(undelivered_levels.clone())
+            .with_workspace_messaging(workspaces.clone())
             .with_cache(Arc::clone(&cache) as Arc<dyn CacheBackend>),
     )?;
     let service = Arc::new(PgService::new(
@@ -303,7 +324,8 @@ async fn world() -> Result<Option<World>, Box<dyn std::error::Error>> {
         },
     ));
     let feed = PagingFeed::new(pool.clone(), Arc::clone(&service), dashboard)
-        .with_cache(Arc::clone(&cache) as Arc<dyn CacheBackend>);
+        .with_cache(Arc::clone(&cache) as Arc<dyn CacheBackend>)
+        .with_workspace_messaging(Arc::new(workspaces.clone()) as Arc<dyn WorkspaceMessaging>);
     let (mail, transports) = mail_service(&service);
     let live = Arc::new(
         LiveNotificationDispatcher::new(
@@ -399,11 +421,13 @@ async fn world() -> Result<Option<World>, Box<dyn std::error::Error>> {
         engine,
         store,
         live,
+        workspaces,
         dispatcher,
         undelivered_levels,
         state: Arc::clone(&state),
         app: ou_domain_incidents::build_router(state),
         ada,
+        told,
     }))
 }
 
@@ -623,6 +647,13 @@ async fn a_page_tells_the_incident_whom_it_is_paging_by_what_and_who_answered() 
             GREEN.to_string()
         )
     );
+    // The workflows that wait for the run hear that it ended, once.
+    let told = w.told.updated("OnCallDutyPolicyExecutionLog");
+    let ended: Vec<&str> = (told.iter())
+        .filter(|(_, columns)| columns["status"] == "Execution Completed")
+        .map(|(ended, _)| ended.as_str())
+        .collect();
+    assert_eq!(ended, [run.as_str()]);
     // Her acknowledged email still names the channel the page went out by.
     assert_eq!(w.channels_of_line(&run, ADA).await?, Some(json!(["Email"])));
     Ok(())
@@ -821,71 +852,13 @@ async fn answered(
     .await
 }
 
-/// A key pressed on a call that another provider than Twilio placed - Sinch, Azure
-/// Communication Services, a SIP voice gateway - is written through the records' service, as
-/// one pressed on Twilio's call: Ada's 1 acknowledges the call, and its step's channel list,
-/// which did not name the call the dispatcher wrote, names it now. A second press changes
-/// nothing; a 2 on another call passes it on, and is told the same way.
-#[tokio::test]
-async fn a_key_pressed_on_another_providers_call_is_written_as_one_pressed_on_twilios() -> TestResult
-{
-    let w = ou_testkit::or_skip!(world().await?);
-    // Ada's rules email her again after ten minutes, so her page stays open until she answers.
-    w.email_again_after(ADA, 10).await?;
-    let run = w.start().await?;
-    let (_, line) = w.notification_of(&run, ADA).await?;
-    let call = insert_notification(&w.pool, &run, line, ADA, CALL, "Calling", Utc::now()).await?;
-    assert_eq!(w.channels_of_line(&run, ADA).await?, Some(json!(["Email"])));
-    let store = PgNotificationDataStore::new(w.pool.clone(), Arc::clone(&w.service));
-
-    assert!(
-        store
-            .apply_on_call_keypad_digit(&call.to_string(), "1")
-            .await?
-    );
-    assert_eq!(
-        answered(&w.pool, call).await?,
-        (Some("Acknowledged".to_string()), Some(true), true)
-    );
-    assert_eq!(
-        w.channels_of_line(&run, ADA).await?,
-        Some(json!(["Call", "Email"]))
-    );
-    assert!(
-        !store
-            .apply_on_call_keypad_digit(&call.to_string(), "1")
-            .await?
-    );
-    assert!(
-        !store
-            .apply_on_call_keypad_digit(&call.to_string(), "2")
-            .await?
-    );
-
-    let text = insert_notification(&w.pool, &run, line, ADA, SMS, "Sent", Utc::now()).await?;
-    assert!(
-        store
-            .apply_on_call_keypad_digit(&text.to_string(), "2")
-            .await?
-    );
-    assert_eq!(
-        answered(&w.pool, text).await?,
-        (Some("Passed On".to_string()), None, false)
-    );
-    assert_eq!(
-        w.channels_of_line(&run, ADA).await?,
-        Some(json!(["Call", "SMS", "Email"]))
-    );
-    Ok(())
-}
-
 #[tokio::test]
 async fn the_stuck_check_tells_the_feed_of_what_it_settles_within_a_day_only() -> TestResult {
     let w = ou_testkit::or_skip!(world().await?);
     let run = w.start().await?;
     let (_, line) = w.notification_of(&run, ADA).await?;
     let now = Utc::now();
-    // An SMS still Sending twenty minutes after it was written: its result never came back.
+    // An SMS still Sending when the day in which it is sent again is over.
     let stuck = insert_notification(
         &w.pool,
         &run,
@@ -893,7 +866,7 @@ async fn the_stuck_check_tells_the_feed_of_what_it_settles_within_a_day_only() -
         ADA,
         SMS,
         "Sending",
-        now - Duration::minutes(20),
+        now - Duration::minutes(25 * 60 + 30),
     )
     .await?;
     // One still Sending from two days ago, which a check that did not run left behind.
@@ -907,7 +880,7 @@ async fn the_stuck_check_tells_the_feed_of_what_it_settles_within_a_day_only() -
         now - Duration::hours(48),
     )
     .await?;
-    // One written a minute ago, still on its way.
+    // One written two hours ago, which is sent again.
     let fresh = insert_notification(
         &w.pool,
         &run,
@@ -915,7 +888,7 @@ async fn the_stuck_check_tells_the_feed_of_what_it_settles_within_a_day_only() -
         ADA,
         SMS,
         "Sending",
-        now - Duration::minutes(1),
+        now - Duration::hours(2),
     )
     .await?;
     let before = w.feed().await?.len();
@@ -1053,6 +1026,193 @@ async fn a_level_none_of_whose_pages_was_delivered_moves_on_at_once() -> TestRes
     .await?;
     assert_eq!((status.as_str(), wait), ("Executing", 30));
     assert_eq!(w.lines(&run).await?.len(), lines.len());
+    Ok(())
+}
+
+/// The only page of Ada's level is a WhatsApp message, which Meta takes and then reports that it
+/// could not deliver: Grace, at the next level, is paged now. Once three in a row went that way,
+/// On-Call Readiness names Ada's number, and why.
+#[tokio::test]
+async fn a_level_whose_only_page_whatsapp_did_not_deliver_moves_on_at_once() -> TestResult {
+    use ou_domain_incidents::readiness;
+    use ou_notifications::messaging_push::WhatsAppClient;
+    use ou_notifications::provider_webhooks::{Webhook, PUBLIC_BASE};
+    use ou_notifications::router::{notification_router, NotificationRouterState};
+    use ou_notifications::PgWhatsAppStatusStore;
+    use ou_workers::user_notifications::{ChannelDispatcher, NotificationAbout};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let w = ou_testkit::or_skip!(world().await?);
+    w.looks_levels_again();
+    let run = w.start().await?;
+    let (mut page, _) = w.notification_of(&run, ADA).await?;
+    let (phone, server) = (Uuid::new_v4(), Uuid::nil());
+    // Ada has a WhatsApp number and no email, and is to be sent a message now.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO "UserWhatsApp" ("_id", "projectId", "userId", "phone", "verificationCode",
+               "isVerified", "version")
+           VALUES ('{phone}', '{PROJ}', '{ADA}', '+14155550100', '123456', true, 1);
+           INSERT INTO "GlobalConfig" ("_id", "version") VALUES ('{server}', 1)
+           ON CONFLICT ("_id") DO NOTHING;
+           UPDATE "GlobalConfig" SET "metaWhatsAppAccessToken" = 'token',
+               "metaWhatsAppPhoneNumberId" = '1';
+           UPDATE "Project" SET "enableWhatsAppNotifications" = true;
+           UPDATE "UserOnCallLogTimeline" SET "userEmailId" = NULL, "userWhatsAppId" = '{phone}',
+               "status" = 'Sending', "statusMessage" = 'Sending'
+           WHERE "_id" = '{page}';"#
+    )))
+    .execute(&w.pool)
+    .await?;
+    let taken = Arc::new(AtomicUsize::new(1));
+    let meta = Router::new().fallback(move || {
+        let id = format!("wamid.{}", taken.fetch_add(1, Ordering::SeqCst));
+        async move { axum::Json(json!({ "messages": [{ "id": id }] })) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, meta).await });
+    let (pool, env) = (w.pool.clone(), EnvSource::new());
+    let sender = ChannelDispatcher::new(pool, None, &env, false, PUBLIC_BASE)
+        .with_whatsapp_client(WhatsAppClient::new(address));
+    let routes = NotificationRouterState {
+        whatsapp_app_secret: Some("secret-1".to_owned()),
+        whatsapp_statuses: Arc::new(PgWhatsAppStatusStore::new(w.pool.clone())),
+        ..NotificationRouterState::default()
+    };
+    let routes = routes.with_pg_stores(w.pool.clone(), Arc::clone(&w.service), None);
+    let routes = notification_router(Arc::new(routes));
+
+    for message in 1..=3 {
+        if message > 1 {
+            // Ada's next page.
+            page = sqlx::query_scalar(
+                r#"INSERT INTO "UserOnCallLogTimeline" ("projectId", "userId",
+                       "userNotificationLogId", "onCallDutyPolicyId",
+                       "onCallDutyPolicyExecutionLogId", "onCallDutyPolicyExecutionLogTimelineId",
+                       "userNotificationEventType", "triggeredByIncidentId", "userWhatsAppId",
+                       "status", "statusMessage", "version")
+                   SELECT "projectId", "userId", "userNotificationLogId", "onCallDutyPolicyId",
+                       "onCallDutyPolicyExecutionLogId", "onCallDutyPolicyExecutionLogTimelineId",
+                       "userNotificationEventType", "triggeredByIncidentId", "userWhatsAppId",
+                       'Sending', 'Sending', 1
+                   FROM "UserOnCallLogTimeline" WHERE "_id" = $1
+                   RETURNING "_id""#,
+            )
+            .bind(page)
+            .fetch_one(&w.pool)
+            .await?;
+        }
+        let about = NotificationAbout {
+            project_id: Some(Uuid::parse_str(PROJ)?),
+            user_on_call_log_timeline_id: Some(page),
+            ..NotificationAbout::default()
+        };
+        let (to, says) = ("+14155550100", "API Outage");
+        let sent = sender
+            .send_whatsapp(to, "outage", "en", says, &[], &HashMap::new(), says, &about)
+            .await;
+        assert!(sent.sent, "{}", sent.status_message);
+
+        let failed = json!({
+            "id": format!("wamid.{message}"), "status": "failed",
+            "timestamp": Utc::now().timestamp().to_string(),
+            "errors": [{ "code": 131_026, "title": "Message undeliverable" }],
+        });
+        let event = json!({
+            "object": "whatsapp_business_account",
+            "entry": [{ "changes": [{ "value": { "statuses": [failed] } }] }],
+        });
+        let report = Webhook::with_json("WhatsApp", "secret-1", "/whatsapp/webhook", &event)?;
+        let answer = routes.clone().oneshot(report.request()?).await?;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let lines = w.lines(&run).await?;
+        assert!(w.is_on(&run, RULE_2).await?, "{message}: {lines:?}");
+    }
+
+    let store = PgOnCallStore::new(w.pool.clone(), String::new(), None);
+    let readiness = readiness::summary(&store, PROJ, Some(POLICY), Utc::now()).await?;
+    let mut people = readiness.people.iter();
+    let ada = people.find(|person| person.user_name == "Ada Lovelace");
+    let reasons = &ada.ok_or("Ada is on the policy")?.reasons;
+    let why = " were not delivered (Meta error 131026: Meta could not deliver the message to this number, for example because it does not use WhatsApp)";
+    assert!(
+        reasons.iter().any(|reason| {
+            reason.starts_with("The last 3 WhatsApp messages to +1") && reason.ends_with(why)
+        }),
+        "{reasons:?}"
+    );
+    Ok(())
+}
+
+/// The only page of Ada's level is a call, which Twilio takes and then reports that it could not
+/// connect: Grace, at the next level, is paged now.
+#[tokio::test]
+async fn a_level_whose_only_page_was_a_failed_call_moves_on_at_once() -> TestResult {
+    let w = ou_testkit::or_skip!(world().await?);
+    w.looks_levels_again();
+    let run = w.start().await?;
+    let (page, _) = w.notification_of(&run, ADA).await?;
+    let phone = Uuid::new_v4();
+    // Ada has a phone and no email, and is to be called now.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO "UserCall" ("_id", "projectId", "userId", "phone", "verificationCode",
+               "isVerified", "version")
+           VALUES ('{phone}', '{PROJ}', '{ADA}', '+14155550100', '123456', true, 1);
+           UPDATE "Project" SET "enableCallNotifications" = true;
+           UPDATE "UserOnCallLogTimeline" SET "userEmailId" = NULL, "userCallId" = '{phone}',
+               "status" = 'Sending', "statusMessage" = 'Sending'
+           WHERE "_id" = '{page}';"#
+    )))
+    .execute(&w.pool)
+    .await?;
+    let account = json!({
+        "twilioAccountSID": "AC1", "twilioAuthToken": "secret-1",
+        "twilioPrimaryPhoneNumber": "+15550001111",
+    });
+    save_server_telephony(&w.pool, &account).await?;
+    let asked: Arc<Mutex<String>> = Arc::default();
+    let kept = Arc::clone(&asked);
+    let twilio = Router::new().fallback(move |body: String| {
+        *kept.lock() = body;
+        async { axum::Json(json!({ "sid": "CA1" })) }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, twilio).await });
+
+    let (pool, env) = (w.pool.clone(), EnvSource::new());
+    let sender =
+        ChannelDispatcher::new(pool, None, &env, false, PUBLIC_BASE).with_twilio_base_url(address);
+    let about = NotificationAbout {
+        project_id: Some(Uuid::parse_str(PROJ)?),
+        user_on_call_log_timeline_id: Some(page),
+        ..NotificationAbout::default()
+    };
+    let message = "API Outage".to_owned();
+    let steps = [TwimlStep::Say { message }];
+    let called = sender.make_call("+14155550100", "API Outage", &steps, &about);
+    let called = called.await;
+    assert!(called.sent, "{}", called.status_message);
+
+    // Twilio reports to the address that the call gave it.
+    let asked = asked.lock().clone();
+    let form: HashMap<_, _> = url::form_urlencoded::parse(asked.as_bytes()).collect();
+    let path = form["StatusCallback"].split('#').next().unwrap_or_default();
+    let path = path.strip_prefix(&format!("{PUBLIC_BASE}/notification"));
+    let path = path.ok_or("the address of another server")?;
+    let routes = NotificationRouterState {
+        twilio_public_base_url: PUBLIC_BASE.to_owned(),
+        ..NotificationRouterState::default()
+    };
+    let routes = routes.with_pg_stores(w.pool.clone(), Arc::clone(&w.service), None);
+    let routes = notification_router(Arc::new(routes));
+    for (status, level) in [("ringing", RULE_1), ("failed", RULE_2)] {
+        let report = Webhook::by("Twilio", "secret-1", path, &[("CallStatus", status)])?;
+        let answer = routes.clone().oneshot(report.request()?).await?;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let lines = w.lines(&run).await?;
+        assert!(w.is_on(&run, level).await?, "{status}: {lines:?}");
+    }
     Ok(())
 }
 
@@ -1322,9 +1482,11 @@ async fn a_custom_channels_resolve_link_resolves_the_incident_as_its_person() ->
     Ok(())
 }
 
-/// On the server, a key pressed on a call another provider placed is answered by the incidents
-/// domain as one pressed on Twilio's call: Ada's 1 on a call still ringing acknowledges her page,
-/// and the incident's feed says she did; Grace's 2 on hers passes the page on.
+/// A key pressed on a call that another provider than Twilio placed - Sinch, Azure
+/// Communication Services, a SIP voice gateway - is answered by the incidents domain as one
+/// pressed on Twilio's call: Ada's 1 on a call still ringing acknowledges her page, the
+/// incident's feed says she did, and its step's channel list, which did not name the call the
+/// dispatcher wrote, names it now. A second press changes nothing.
 #[tokio::test]
 async fn a_key_pressed_on_another_providers_call_answers_the_page_as_twilios_does() -> TestResult {
     let w = ou_testkit::or_skip!(world().await?);
@@ -1332,10 +1494,8 @@ async fn a_key_pressed_on_another_providers_call_answers_the_page_as_twilios_doe
     let run = w.start().await?;
     let (_, line) = w.notification_of(&run, ADA).await?;
     let call = insert_notification(&w.pool, &run, line, ADA, CALL, "Calling", Utc::now()).await?;
-    let answers = OnCallKeypadAnswersRelay::default();
-    assert!(answers.fill(Arc::new(DomainKeypadAnswers::new(Arc::clone(&w.state)))));
-    let store = PgNotificationDataStore::new(w.pool.clone(), Arc::clone(&w.service))
-        .with_keypad_answers(answers);
+    assert_eq!(w.channels_of_line(&run, ADA).await?, Some(json!(["Email"])));
+    let store = w.keypad_store();
 
     assert!(
         store
@@ -1345,6 +1505,10 @@ async fn a_key_pressed_on_another_providers_call_answers_the_page_as_twilios_doe
     assert_eq!(
         answered(&w.pool, call).await?,
         (Some("Acknowledged".to_string()), Some(true), true)
+    );
+    assert_eq!(
+        w.channels_of_line(&run, ADA).await?,
+        Some(json!(["Call", "Email"]))
     );
     let feed = w.feed().await?;
     assert_eq!(feed.len(), 3, "{feed:?}");
@@ -1371,11 +1535,13 @@ async fn a_key_pressed_on_another_providers_call_answers_the_page_as_twilios_doe
         ),
         "{feed:?}"
     );
-    assert!(
-        !store
-            .apply_on_call_keypad_digit(&call.to_string(), "1")
-            .await?
-    );
+    for digit in ["1", "2"] {
+        assert!(
+            !store
+                .apply_on_call_keypad_digit(&call.to_string(), digit)
+                .await?
+        );
+    }
     Ok(())
 }
 
@@ -1388,10 +1554,7 @@ async fn a_two_pressed_on_another_providers_call_passes_the_page_on() -> TestRes
     let run = w.start().await?;
     let (_, line) = w.notification_of(&run, ADA).await?;
     let call = insert_notification(&w.pool, &run, line, ADA, CALL, "Sent", Utc::now()).await?;
-    let answers = OnCallKeypadAnswersRelay::default();
-    assert!(answers.fill(Arc::new(DomainKeypadAnswers::new(Arc::clone(&w.state)))));
-    let store = PgNotificationDataStore::new(w.pool.clone(), Arc::clone(&w.service))
-        .with_keypad_answers(answers);
+    let store = w.keypad_store();
     assert_eq!(w.transports.sent.lock().len(), 1, "Ada's email");
 
     assert!(
@@ -1400,6 +1563,14 @@ async fn a_two_pressed_on_another_providers_call_passes_the_page_on() -> TestRes
             .await?
     );
     assert_eq!(w.transports.sent.lock().len(), 2, "Grace's email went out");
+    assert_eq!(
+        answered(&w.pool, call).await?,
+        (Some("Passed On".to_string()), None, false)
+    );
+    assert_eq!(
+        w.channels_of_line(&run, ADA).await?,
+        Some(json!(["Call", "Email"]))
+    );
     assert!(
         !store
             .apply_on_call_keypad_digit(&call.to_string(), "2")
@@ -1448,6 +1619,7 @@ impl World {
                 },
                 title: "API Outage".to_string(),
                 targets,
+                asked: DirectPageAsk::default(),
                 workflow: Some(DirectPageWorkflow {
                     id: WORKFLOW.to_string(),
                     name: "Escalate outages".to_string(),
@@ -1745,6 +1917,7 @@ async fn a_page_that_could_not_be_written_is_reported_and_its_run_says_why() -> 
             },
             title: "Gone".to_string(),
             targets: users(&[GRACE]),
+            asked: DirectPageAsk::default(),
             workflow: None,
             is_observer_page: false,
         })
@@ -1819,7 +1992,10 @@ impl World {
     /// worker runs it, sharing the World's cache so `OnCallRunStartedFeedPending` markers flow
     /// between writers and the worker just as they do over Valkey in production.
     async fn tick_runs(&self, now: DateTime<Utc>) -> Result<PendingRunsExecuted, DomainError> {
-        let run_messages = RunMessageConfig::default();
+        let run_messages = RunMessageConfig {
+            messaging: Some(Arc::new(self.workspaces.clone()) as Arc<dyn WorkspaceMessaging>),
+            dashboard_url: DashboardUrl::new(true, HOST),
+        };
         let done = execute_pending_runs(
             ExecutePendingDeps {
                 pool: &self.pool,
@@ -1861,6 +2037,18 @@ impl World {
         .bind(incident_id)
         .fetch_all(&self.pool)
         .await
+    }
+
+    /// The notification stores, asking the incidents domain what a key answers, as on the server.
+    fn keypad_store(&self) -> PgNotificationDataStore {
+        PgNotificationDataStore::new(self.pool.clone(), Arc::clone(&self.service))
+            .with_keypad_answers(self.keypad_answers())
+    }
+
+    fn keypad_answers(&self) -> OnCallKeypadAnswersRelay {
+        let answers = OnCallKeypadAnswersRelay::default();
+        answers.fill(Arc::new(DomainKeypadAnswers::new(Arc::clone(&self.state))));
+        answers
     }
 
     /// A relay pre-filled with this World's `PagingFeed`, mirroring `ou-app` wiring.
@@ -1984,6 +2172,46 @@ async fn a_direct_page_nobody_answers_ends_half_an_hour_in_once_its_pages_are_ov
     Ok(())
 }
 
+/// The workflows that wait for a policy's run start as the run is made and each time the server
+/// moves it on by itself, handed what changed: those that watch its status, as the shipped "Tell
+/// Slack when an on-call policy changes status" does, when that did, and none in a minute that
+/// moves nothing.
+#[tokio::test]
+async fn every_step_of_a_run_starts_the_workflows_that_wait_for_it() -> TestResult {
+    let w = ou_testkit::or_skip!(world().await?);
+    let runs = "OnCallDutyPolicyExecutionLog";
+    let run = w.start().await?;
+    assert_eq!(w.told.created(runs), [run.as_str()]);
+    let changes_of = |column: &str| -> Vec<Value> {
+        (w.told.updated(runs).iter())
+            .filter_map(|(_, columns)| columns.get(column).cloned())
+            .collect()
+    };
+    assert_eq!(changes_of("status"), ["Started", "Executing"]);
+    assert_eq!(changes_of("lastExecutedEscalationRuleId"), [RULE_1]);
+
+    let started_at = w.paging_started_at(&run).await?;
+    let steps = w.told.updated(runs).len();
+    w.tick_runs(started_at + Duration::minutes(29)).await?;
+    assert_eq!(w.told.updated(runs).len(), steps);
+    // Nobody answered: the next level is paged and, after it, the run ends.
+    w.tick_runs(started_at + Duration::minutes(30)).await?;
+    assert_eq!(changes_of("lastExecutedEscalationRuleId"), [RULE_1, RULE_2]);
+    assert_eq!(changes_of("status"), ["Started", "Executing"]);
+    w.tick_runs(started_at + Duration::minutes(60)).await?;
+    assert_eq!(
+        changes_of("status"),
+        ["Started", "Executing", "Execution Completed"]
+    );
+    assert!(w
+        .told
+        .updated(runs)
+        .iter()
+        .all(|(record, _)| *record == run));
+    assert_eq!(w.told.created(runs), [run]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_direct_page_stays_open_while_a_page_of_it_is_still_going_out() -> TestResult {
     let w = ou_testkit::or_skip!(world().await?);
@@ -2056,57 +2284,44 @@ async fn a_direct_page_merged_into_an_open_page_stays_open_while_that_page_is() 
 // (OnCallRunStartedFeedPending).
 // ---------------------------------------------------------------------------
 
+/// The incident's feed says that the policy stopped paging because Ada acknowledged, once for
+/// each of her answers, whichever route of the notifications crate heard the key.
 #[tokio::test]
-async fn keypad_endings_outside_domain_incidents_tell_the_incidents_feed() -> TestResult {
+async fn a_key_answers_the_page_whichever_route_hears_it() -> TestResult {
     let w = ou_testkit::or_skip!(world().await?);
-    let relay = w.run_feed_relay();
+    let stopped = (
+        format!(
+            "On-call policy **{}** stopped paging because the incident is acknowledged or resolved.",
+            policy_link()
+        ),
+        GREEN.to_string(),
+    );
+    let stops = || async {
+        let feed = w.feed().await?;
+        Ok::<_, sqlx::Error>(feed.iter().filter(|entry| **entry == stopped).count())
+    };
 
-    // 1. `PgNotificationDataStore::apply_on_call_keypad_digit` (fallback keypad SQL).
+    // The route of the calls Sinch, Azure Communication Services and a SIP gateway place.
     w.email_again_after(ADA, 10).await?;
     let run_1 = w.start().await?;
     let (item_1, _) = w.notification_of(&run_1, ADA).await?;
-    let data_store = PgNotificationDataStore::new(w.pool.clone(), Arc::clone(&w.service))
-        .with_run_feed(relay.clone());
+    let data_store = w.keypad_store();
     assert!(
         data_store
             .apply_on_call_keypad_digit(&item_1.to_string(), "1")
             .await?
     );
-    let keypad_stopped = (
-        format!(
-            "On-call policy **{}** stopped paging.\n\nAcknowledged via phone keypad.",
-            policy_link()
-        ),
-        GREEN.to_string(),
-    );
-    let feed = w.feed().await?;
-    assert!(
-        feed.contains(&keypad_stopped),
-        "expected keypad stop entry from PgNotificationDataStore, got: {feed:?}"
-    );
+    assert_eq!(stops().await?, 1, "{:?}", w.feed().await?);
 
-    // 2. `PgCallKeypadHandler` without `keypad_answers` (fallback `acknowledge_in_pg` SQL).
+    // The route of the calls Twilio places.
     let run_2 = w.start().await?;
     let (item_2, _) = w.notification_of(&run_2, ADA).await?;
-    let handler_stopped = (
-        format!(
-            "On-call policy **{}** stopped paging.\n\nNotification acknowledged by user.",
-            policy_link()
-        ),
-        GREEN.to_string(),
-    );
-    let before_count = w
-        .feed()
-        .await?
-        .iter()
-        .filter(|e| **e == handler_stopped)
-        .count();
     let handler = PgCallKeypadHandler::new(
         w.pool.clone(),
         Arc::new(data_store),
         Arc::new(InMemoryKeypadReplayGuard::new()),
     )
-    .with_run_feed(relay);
+    .with_keypad_answers(w.keypad_answers());
     let signing_secret = "keypad-test-secret";
     let twilio_auth_token = "twilio-test-auth-token";
     let mut answers = Map::new();
@@ -2150,17 +2365,7 @@ async fn keypad_endings_outside_domain_incidents_tell_the_incidents_feed() -> Te
         })
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    let after_count = w
-        .feed()
-        .await?
-        .iter()
-        .filter(|e| **e == handler_stopped)
-        .count();
-    assert_eq!(
-        after_count,
-        before_count + 1,
-        "expected PgCallKeypadHandler fallback to emit one stopped entry"
-    );
+    assert_eq!(stops().await?, 2, "{:?}", w.feed().await?);
     Ok(())
 }
 
@@ -2346,8 +2551,7 @@ async fn monitor_takeover_and_ai_writers_tell_the_records_feed() -> TestResult {
             shared_report_of: None,
         },
     )
-    .with_record_writer(Arc::clone(&w.service), ada_props)
-    .with_run_feed(relay.clone());
+    .with_record_writer(Arc::clone(&w.service), ada_props);
     let mut tool_args = Map::new();
     tool_args.insert("onCallDutyPolicyId".to_string(), json!(POLICY));
     tool_args.insert("incidentId".to_string(), json!(INC_1));
@@ -2355,7 +2559,7 @@ async fn monitor_takeover_and_ai_writers_tell_the_records_feed() -> TestResult {
         .execute_observability_tool(PROJ, "page_on_call_policy", &tool_args)
         .await?;
     assert!(
-        tool_outcome.success && tool_outcome.text.contains("executionLogId"),
+        tool_outcome.success && tool_outcome.text.starts_with("Paged on-call policy "),
         "{tool_outcome:?}"
     );
     let ai_tool_entry = (
@@ -2639,16 +2843,8 @@ async fn page_again_writes_nodes_paged_again_entry_including_last() -> TestResul
     .execute(&w.pool)
     .await?;
 
-    // Seed an acknowledged state and move the incident into it (acknowledged, NOT resolved).
-    let ack_state = Uuid::new_v4();
-    sqlx::query(
-        r#"INSERT INTO "IncidentState" ("_id", "projectId", "name", "slug", "color", "order", "isCreatedState", "isAcknowledgedState", "isResolvedState", "version", "createdByActorType", "createdAt", "updatedAt")
-           VALUES ($1, $2, 'Acknowledged', 'acknowledged-1', '#f59e0b', 2, false, true, false, 1, 'System', now(), now())"#,
-    )
-    .bind(ack_state)
-    .bind(proj_uuid)
-    .execute(&w.pool)
-    .await?;
+    // The incident is acknowledged, not resolved.
+    let ack_state = Uuid::parse_str(INC_ACKNOWLEDGED)?;
     sqlx::query(r#"UPDATE "Incident" SET "currentIncidentStateId" = $1 WHERE "_id" = $2"#)
         .bind(ack_state)
         .bind(inc_uuid)
@@ -3039,10 +3235,14 @@ impl WorkspaceMessaging for RecordingOnCallMessaging {
     async fn refresh_channel_topic(&self, _record: &WorkspaceRecord) {}
     async fn refresh_announcement_card(&self, _record: &WorkspaceRecord) {}
 
-    fn refresh_on_call_policy_run_message(&self, execution_log_id: &str) {
-        self.refreshed_runs
-            .lock()
-            .push(execution_log_id.to_string());
+    async fn draw_on_call_run(
+        &self,
+        _project_id: &str,
+        run_id: &str,
+        _reader: &dyn OnCallRunReader,
+    ) -> Result<(), String> {
+        self.refreshed_runs.lock().push(run_id.to_string());
+        Ok(())
     }
 
     async fn post_playbook_approval(&self, _approval: &PlaybookApproval) -> usize {
@@ -3054,7 +3254,7 @@ impl WorkspaceMessaging for RecordingOnCallMessaging {
 
 /// On-call policy run hooks and `PagingFeed` write their `IncidentFeed` rows via `RecordFeeds`
 /// (feed-only, avoiding per-step channel spam) AND refresh the single live workspace run message
-/// (`WorkspaceMessaging::refresh_on_call_policy_run_message`) across creation, status updates
+/// (`WorkspaceMessaging::draw_on_call_run`) across creation, status updates
 /// (including non-feed-news transitions like `Executing`), and step writes.
 #[tokio::test]
 async fn on_call_run_hooks_and_paging_feed_refresh_workspace_run_message_without_spam() -> TestResult
@@ -3121,6 +3321,7 @@ async fn on_call_run_hooks_and_paging_feed_refresh_workspace_run_message_without
         .to_string();
     let run_id = Uuid::parse_str(&run_id_str)?;
 
+    on_their_way::finish().await;
     assert_eq!(
         messaging.refreshed_runs.lock().as_slice(),
         std::slice::from_ref(&run_id_str),
@@ -3145,6 +3346,7 @@ async fn on_call_run_hooks_and_paging_feed_refresh_workspace_run_message_without
             &InteractionProps::root(),
         )
         .await?;
+    on_their_way::finish().await;
     assert_eq!(
         messaging.refreshed_runs.lock().as_slice(),
         std::slice::from_ref(&run_id_str),
@@ -3168,6 +3370,7 @@ async fn on_call_run_hooks_and_paging_feed_refresh_workspace_run_message_without
             &InteractionProps::root(),
         )
         .await?;
+    on_their_way::finish().await;
     assert_eq!(
         messaging.refreshed_runs.lock().as_slice(),
         std::slice::from_ref(&run_id_str)
@@ -3185,6 +3388,7 @@ async fn on_call_run_hooks_and_paging_feed_refresh_workspace_run_message_without
         },
     )
     .await;
+    on_their_way::finish().await;
     assert_eq!(
         messaging.refreshed_runs.lock().as_slice(),
         std::slice::from_ref(&run_id_str)
@@ -3204,5 +3408,220 @@ async fn on_call_run_hooks_and_paging_feed_refresh_workspace_run_message_without
         "expected started + completed + paged-again rows: {feed_rows:?}"
     );
     assert!(messaging.posted.lock().is_empty());
+    Ok(())
+}
+
+// ------------------------------------------- the message that follows a run in the chats
+
+/// What a fake Slack was asked: the methods of its API, each with what it was sent.
+type SlackCalls = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// Answers as Slack does for a workspace whose one channel is `ops`.
+async fn slack(State(calls): State<SlackCalls>, uri: Uri, body: Bytes) -> Json<Value> {
+    let method = uri.path().trim_start_matches("/api/").to_string();
+    let mut calls = calls.lock();
+    calls.push((
+        method.clone(),
+        serde_json::from_slice(&body).unwrap_or_default(),
+    ));
+    Json(match method.as_str() {
+        "conversations.list" => {
+            json!({ "ok": true, "channels": [{ "id": "C_OPS", "name": "ops" }] })
+        }
+        "chat.postMessage" => {
+            json!({ "ok": true, "channel": "C_OPS", "ts": format!("{}.1", calls.len()) })
+        }
+        _ => json!({ "ok": true }),
+    })
+}
+
+/// What was sent to `method` since the last look, in order.
+fn take(calls: &SlackCalls, method: &str) -> Vec<Value> {
+    let mut calls = calls.lock();
+    let (taken, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *calls)
+        .into_iter()
+        .partition(|(asked, _)| asked == method);
+    *calls = rest;
+    taken.into_iter().map(|(_, body)| body).collect()
+}
+
+/// A Slack message's words, with every moment in them as `TIME`.
+fn words(message: &Value) -> String {
+    let mut words = String::new();
+    for block in message["blocks"].as_array().into_iter().flatten() {
+        words.push_str(block["text"]["text"].as_str().unwrap_or_default());
+    }
+    while let Some(start) = words.find("<!date^") {
+        let end = words[start..]
+            .find('>')
+            .map_or(words.len(), |end| start + end + 1);
+        words.replace_range(start..end, "TIME");
+    }
+    words
+}
+
+impl World {
+    /// Connects the project to a fake Slack, whose channel `ops` is told of its incidents, each
+    /// in a thread of its own.
+    async fn connect_slack(&self) -> Result<SlackCalls, Box<dyn std::error::Error>> {
+        let calls = SlackCalls::default();
+        let app = Router::new().fallback(slack).with_state(Arc::clone(&calls));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let api = format!("http://{}/api", listener.local_addr()?);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let connection = json!({
+            "projectId": PROJ, "workspaceType": "Slack", "authToken": "xoxb",
+            "workspaceProjectId": "T_ACME", "miscData": { "botUserId": "U_BOT" },
+        });
+        self.service
+            .create(
+                find_table("WorkspaceProjectAuthToken").ok_or("no such table")?,
+                connection.as_object().cloned().unwrap_or_default(),
+                &InteractionProps::root(),
+                Vec::new(),
+            )
+            .await?;
+        sqlx::query(
+            r#"INSERT INTO "WorkspaceNotificationRule" ("_id", "version", "projectId", "name",
+                   "eventType", "workspaceType", "notificationRule")
+               VALUES (gen_random_uuid(), 1, $1::uuid, 'Operations', 'Incident', 'Slack', $2)"#,
+        )
+        .bind(PROJ)
+        .bind(json!({
+            "shouldPostToExistingChannel": true, "existingChannelNames": "ops",
+            "shouldPostUpdatesInThread": true, "shouldBroadcastKeyUpdatesInChannel": true,
+        }))
+        .execute(&self.pool)
+        .await?;
+        let engine = LiveWorkspaceMessaging::new(
+            self.pool.clone(),
+            Arc::clone(&self.service),
+            format!("https://{HOST}"),
+        )
+        .with_slack_client(SlackClient::new(api, false));
+        self.workspaces
+            .fill(Arc::new(engine) as Arc<dyn WorkspaceMessaging>);
+        Ok(calls)
+    }
+
+    /// Posts what says that the incident was created: the message its thread hangs on.
+    async fn announce_incident(&self) -> Option<String> {
+        let record = WorkspaceRecord::new(PROJ, WorkspaceEventType::Incident, INC_1);
+        let mut message = WorkspaceMessage::new(record, "Incident INC-1 created");
+        message.announces_record = true;
+        message.update_kinds = Some(vec![WorkspaceUpdateKind::Created]);
+        let posted = self.workspaces.post_message(&message).await;
+        posted.first().map(|posted| posted.message_id.clone())
+    }
+}
+
+/// #17047: the incident's channel hears of its run in one message, in the incident's thread: the
+/// policy and the incident with their links, the level and until when it waits, and who was
+/// paged how. It is edited as the run goes on, and a new message says that nobody acknowledged.
+#[tokio::test]
+async fn a_run_is_told_level_by_level_until_nobody_is_left_to_page() -> TestResult {
+    let w = ou_testkit::or_skip!(world().await?);
+    let slack = w.connect_slack().await?;
+    let thread = w.announce_incident().await.ok_or("not announced")?;
+    take(&slack, "chat.postMessage");
+    let dashboard = format!("https://{HOST}/dashboard/{PROJ}");
+    let policy = format!("*<{dashboard}/on-call-duty/policies/{POLICY}|Payments>*");
+    let incident = format!("*<{dashboard}/incidents/{INC_1}|Incident INC-1>*");
+
+    let run = w.start().await?;
+    let every_step =
+        format!("<{dashboard}/on-call-duty/execution-logs/{run}|See every step in OneUptime>");
+    let posted = take(&slack, "chat.postMessage");
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0]["channel"], "C_OPS");
+    assert_eq!(posted[0]["thread_ts"], thread.as_str());
+    assert_eq!(posted[0]["text"], "Payments is paging for Incident INC-1");
+    // The pages that go out behind the message may have edited it already.
+    let edited = take(&slack, "chat.update");
+    assert_eq!(
+        words(edited.last().unwrap_or(&posted[0])),
+        format!(
+            "📟 {policy} is paging for {incident}\n\n\
+             *Level 1 of 2*: if nobody acknowledges by TIME, Level 2 of 2 is next.\n\n\
+             • *Ada Lovelace*: paged once · by email\n\n{every_step}"
+        )
+    );
+
+    // Nobody acknowledged for half an hour.
+    let now = Utc::now();
+    w.tick_runs(now + Duration::minutes(31)).await?;
+    let edited = take(&slack, "chat.update");
+    assert_eq!(
+        words(edited.last().ok_or("not edited")?),
+        format!(
+            "📟 {policy} is paging for {incident}\n\n\
+             *DBA leads (Level 2 of 2)*: if nobody acknowledges by TIME, paging stops.\n\n\
+             • *Ada Lovelace*: paged once · by email\n\
+             • *Grace Hopper*: paged once · by email\n\n{every_step}"
+        )
+    );
+    assert_eq!(take(&slack, "chat.postMessage"), Vec::<Value>::new());
+
+    // Nor for the next one: somebody has to take it, and whoever is in the channel reads so.
+    for minutes in [62, 93] {
+        w.tick_runs(now + Duration::minutes(minutes)).await?;
+    }
+    let edited = take(&slack, "chat.update");
+    assert_eq!(
+        words(edited.last().ok_or("not edited")?),
+        format!(
+            "⚠️ {policy} went through every escalation rule for {incident} and nobody \
+             acknowledged\n\n\
+             • *Ada Lovelace*: paged once · by email\n\
+             • *Grace Hopper*: paged once · by email\n\n{every_step}"
+        )
+    );
+    let alarms = take(&slack, "chat.postMessage");
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    assert_eq!(alarms[0]["thread_ts"], thread.as_str());
+    assert_eq!(alarms[0]["reply_broadcast"], true);
+    assert_eq!(
+        words(&alarms[0]),
+        format!(
+            "⚠️ Nobody has acknowledged {incident}. {policy} paged Ada Lovelace and Grace \
+             Hopper, went through every escalation rule and has stopped paging. Someone needs to \
+             take it."
+        )
+    );
+    Ok(())
+}
+
+/// #17047: once somebody the run paged acknowledges, its message says who.
+#[tokio::test]
+async fn a_run_s_message_says_who_acknowledged() -> TestResult {
+    let w = ou_testkit::or_skip!(world().await?);
+    let slack = w.connect_slack().await?;
+    w.announce_incident().await.ok_or("not announced")?;
+    // Ada's rules email her again after ten minutes, so her page stays open until she answers.
+    w.email_again_after(ADA, 10).await?;
+    w.start().await?;
+    take(&slack, "chat.postMessage");
+    take(&slack, "chat.update");
+
+    let (status, body) = w
+        .post_as_ada(
+            &format!("/on-call-page/acknowledge/incident/{INC_1}"),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let edited = take(&slack, "chat.update");
+    let told = words(edited.last().ok_or("not edited")?);
+    let dashboard = format!("https://{HOST}/dashboard/{PROJ}");
+    assert!(
+        told.starts_with(&format!(
+            "✅ *Ada Lovelace* acknowledged *<{dashboard}/incidents/{INC_1}|Incident INC-1>*, so \
+             *<{dashboard}/on-call-duty/policies/{POLICY}|Payments>* stopped paging\n\n\
+             • *Ada Lovelace*: acknowledged · paged once · by email\n\n"
+        )),
+        "{told}"
+    );
     Ok(())
 }

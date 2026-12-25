@@ -27,11 +27,13 @@ pub(super) use crate::replay_artifacts::{
     DEFAULT_RECORDER_PUBLIC_DIR, IMMUTABLE_RECORDER_CACHE_CONTROL, LOADER_CACHE_CONTROL,
     RECORDER_CACHE_CONTROL,
 };
-pub(super) use crate::replay_liveness::{ApplicationLiveness, InMemoryApplicationLiveness};
+pub(super) use crate::replay_liveness::{
+    ApplicationLiveness, InMemoryApplicationLiveness, ReplayMark,
+};
 pub(super) use crate::replay_policy::{
     frustration_signals_config, is_origin_allowed, is_sampled, normalize_frustration_settings,
-    parse_masking_mode, FrustrationSignalsConfig, InMemorySessionReplayPolicySource,
-    SessionReplayGate, SessionReplayGatePolicy, SessionReplayPageRules, SessionReplayPolicyRefusal,
+    FrustrationSignalsConfig, InMemorySessionReplayPolicySource, SessionReplayGate,
+    SessionReplayGatePolicy, SessionReplayPageRules, SessionReplayPolicyRefusal,
 };
 pub(super) use crate::replay_valkey::{
     consume_target, daily_project_byte_key, decode_uri_component, is_session_erased,
@@ -44,10 +46,11 @@ pub(super) use crate::rum_metrics::{
     SIGNAL_NAME_ATTRIBUTE, SIGNAL_SESSIONS,
 };
 pub(super) use crate::session_replay_scrub::{
-    scrub_replay_events, scrub_replay_tags, ReplayFormFields, ReplayScrubRules,
+    scrub_replay_events, scrub_replay_tags, NodeValue, ReplayFormFields, ReplayScrubRules,
 };
 pub(super) use crate::wire::{
-    capture_request_id, count_json, gunzip_bounded, header_str, write_ch_rows, WireCodecError,
+    capture_request_id, count_json, gunzip_bounded, header_str, hold_share,
+    json_refusal_with_retry_after, write_ch_rows, WireCodecError, NO_ROOM_RETRY_AFTER_SECONDS,
 };
 pub(super) use axum::body::{Body, Bytes};
 pub(super) use axum::extract::{Path, State};
@@ -65,6 +68,7 @@ pub(super) use http_body_util::BodyExt;
 pub(super) use ou_blob::{BlobError, BlobStore};
 pub(super) use ou_config::{js_json, ConfigWarning, EnvSource};
 pub(super) use ou_db_ch::IngestBuffer;
+use ou_model_hooks::rum_application::replay_settings::parse_masking_mode;
 pub(super) use ou_runtime::app_metrics::telemetry_ingest::{self, IngestRoute};
 pub(super) use ou_runtime::ingest_metrics::{
     ingest_metrics_middleware, route_ending, IngestRoutes,
@@ -329,6 +333,10 @@ pub struct SessionReplayChunkEnvelope {
     /// Masking mode reported by the recorder.
     #[serde(default)]
     pub masking_mode: String,
+    /// Whether the recorder says that it hid the texts of the page itself, all but those that the
+    /// page shows with the class `oneuptime-unmask`.
+    #[serde(default)]
+    pub has_hidden_texts: bool,
     /// Recorder build version string.
     #[serde(default)]
     pub recorder_version: String,
@@ -383,6 +391,8 @@ pub struct SessionReplayParseOk {
     pub refused_frames: Vec<RefusedSessionReplayFrame>,
     /// Total wire payload bytes across `frames`.
     pub total_payload_bytes: usize,
+    /// What the events of `frames` take once they are read.
+    pub events_bytes: usize,
 }
 
 /// Parse failure from `SessionReplayEnvelopeParser::parse`.
@@ -417,6 +427,7 @@ impl SessionReplayEnvelopeParser {
         let mut refused_frames = Vec::new();
         let mut offset = 0usize;
         let mut total_payload_bytes = 0usize;
+        let mut events_bytes = 0;
         let mut remaining_decompressed_bytes = MAX_SESSION_REPLAY_DECOMPRESSED_REQUEST_BYTES;
 
         while offset < body.len() {
@@ -559,7 +570,8 @@ impl SessionReplayEnvelopeParser {
                 payload_slice,
                 &mut remaining_decompressed_bytes,
             )?;
-            count_replay_events(decompressed_payload.as_deref().unwrap_or(payload_slice))?;
+            events_bytes +=
+                count_replay_events(decompressed_payload.as_deref().unwrap_or(payload_slice))?;
 
             let envelope = build_replay_chunk_envelope(
                 obj,
@@ -596,17 +608,22 @@ impl SessionReplayEnvelopeParser {
             frames,
             refused_frames,
             total_payload_bytes,
+            events_bytes,
         })
     }
 }
 
-/// Refuses a frame whose events take more than is read at once.
-fn count_replay_events(payload: &[u8]) -> Result<(), SessionReplayParseErr> {
-    let counted = count_json(payload, &mut Unpacked::decoded());
-    counted.map(|_| ()).map_err(|_| SessionReplayParseErr {
-        error: SessionReplayEnvelopeError::SnapshotTooLarge,
-        message: "The events of a frame take more than is read at once.".to_string(),
-    })
+/// What the events of a frame take once they are read. One that takes more than is read at once is
+/// refused.
+fn count_replay_events(payload: &[u8]) -> Result<usize, SessionReplayParseErr> {
+    let mut events = Unpacked::decoded();
+    let counted = count_json(payload, &mut events);
+    counted
+        .map(|_| events.bytes())
+        .map_err(|_| SessionReplayParseErr {
+            error: SessionReplayEnvelopeError::SnapshotTooLarge,
+            message: "The events of a frame take more than is read at once.".to_string(),
+        })
 }
 
 fn decode_replay_frame_payload(
@@ -698,7 +715,7 @@ fn build_replay_chunk_envelope(
         .unwrap_or("sampled")
         .to_string();
 
-    let masking_mode = parse_masking_mode(obj.get("maskingMode")).to_string();
+    let said_mode = obj.get("maskingMode").and_then(Value::as_str);
     let snapshot_part = obj.get("snapshotPart").and_then(Value::as_object);
     let snapshot_part_index = snapshot_part
         .and_then(|p| p.get("index"))
@@ -761,7 +778,8 @@ fn build_replay_chunk_envelope(
         trace_ids: read_string_array(obj.get("traceIds"), 64, 64),
         fidelity_notices: read_string_array(obj.get("fidelityNotices"), 32, 128),
         capabilities: read_string_array(obj.get("capabilities"), 32, 64),
-        masking_mode,
+        masking_mode: parse_masking_mode(said_mode).to_string(),
+        has_hidden_texts: said_mode == Some("MaskAllText"),
         recorder_version: read_trimmed_str(obj.get("recorderVersion"), 32),
         rrweb_version: read_trimmed_str(obj.get("rrwebVersion"), 32),
         snapshot_part_index,
@@ -1234,18 +1252,42 @@ impl SessionReplayState {
     }
 
     /// Records the application seen alive, without waiting for the write
-    /// (`markApplicationAlive`).
-    pub(super) fn mark_application_alive(&self, rum_application_id: &str) {
+    /// (`markApplicationAlive`), and then what came of its chunks (`mark`).
+    pub(super) fn mark_application_alive(
+        &self,
+        rum_application_id: &str,
+        mark: Option<ReplayMark>,
+    ) {
         let liveness = self.liveness.clone();
         let id = rum_application_id.to_string();
-        tokio::spawn(async move {
+        ou_runtime::requests::spawn(async move {
             if let Err(err) = liveness.update_last_seen(&id).await {
                 let message = format!(
                     "Could not refresh RUM application liveness from session replay: {err}"
                 );
                 tracing::warn!("{message}");
             }
+            // After it, not beside it: both write the application's row.
+            if let Some(mark) = mark {
+                mark_replay(liveness.as_ref(), &id, mark).await;
+            }
         });
+    }
+
+    /// Records that a chunk of the application was refused for a used-up budget, without waiting
+    /// for the write.
+    pub(super) fn mark_budget_used_up(&self, rum_application_id: &str) {
+        let liveness = self.liveness.clone();
+        let id = rum_application_id.to_string();
+        tokio::spawn(async move {
+            mark_replay(liveness.as_ref(), &id, ReplayMark::BudgetUsedUp).await;
+        });
+    }
+}
+
+async fn mark_replay(liveness: &dyn ApplicationLiveness, id: &str, mark: ReplayMark) {
+    if let Err(error) = liveness.mark_replay(id, mark).await {
+        tracing::warn!(%error, ?mark, "a RUM application's replay health was not written");
     }
 }
 
@@ -1269,6 +1311,7 @@ pub fn router(state: SessionReplayState) -> Router {
     Router::new()
         .nest("/telemetry", prefixed.clone())
         .merge(prefixed)
+        .layer(axum::middleware::from_fn(hold_share))
         .layer(axum::middleware::from_fn_with_state(
             state.key_store,
             stamp_key_use,

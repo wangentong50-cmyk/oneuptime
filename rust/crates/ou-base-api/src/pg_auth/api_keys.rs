@@ -257,7 +257,7 @@ impl PgAuthResolver {
     }
 
     /// The clock's time, for a query.
-    fn now(&self) -> DateTime<Utc> {
+    pub(super) fn now(&self) -> DateTime<Utc> {
         DateTime::from_timestamp_millis(self.now_ms()).unwrap_or_default()
     }
 
@@ -506,7 +506,7 @@ impl PgAuthResolver {
                 .execute(&self.pool)
                 .await;
         if let Err(error) = stamped {
-            tracing::warn!(%error, api_key_id, "Could not stamp lastUsedAt for an API key.");
+            tracing::warn!(%error, key_id = api_key_id, "Could not stamp lastUsedAt for an API key.");
         }
     }
 

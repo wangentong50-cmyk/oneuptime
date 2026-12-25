@@ -113,11 +113,11 @@ impl ToolImportTransport for AddressTransport {
             self.resolver.as_ref(),
         )
         .await
-        .map_err(|message| {
-            refused(if message.is_empty() {
+        .map_err(|refusal| {
+            refused(if refusal.words.is_empty() {
                 format!("{} could not be reached.", self.tool_name)
             } else {
-                message
+                refusal.words
             })
         })?;
         let mut pinned: Vec<IpAddr> = Vec::new();
@@ -135,9 +135,7 @@ impl ToolImportTransport for AddressTransport {
             } else {
                 vec!["https".to_string()]
             },
-            allow_private_networks: !self.block_private,
-            allowlist: Vec::new(),
-            opaque_errors: self.block_private,
+            ..SsrfPolicy::egress(self.block_private)
         };
         let response = send_pinned_request(
             &policy,

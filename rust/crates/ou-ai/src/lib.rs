@@ -46,6 +46,9 @@
 //! - `service`: one way for any crate to call a project's configured LLM provider, as Node's
 //!   `AIService.executeWithLogging` does: [`ProjectLlm`], and [`AiService`] over the stores.
 
+// The future of a conversation holds everything a tool may do, deeper than rustc looks unasked.
+#![recursion_limit = "256"]
+
 pub mod adaptive_autonomy;
 pub(crate) mod agent_command;
 pub mod agentic;
@@ -71,6 +74,8 @@ pub mod code_webhooks;
 mod command_switches;
 pub mod daily_limits;
 pub mod daily_usage;
+pub mod dashboard_record_pages;
+pub mod data_security_actions;
 pub mod docs_tool_reads;
 pub(crate) mod evidence_for_viewer;
 pub mod external_mcp;
@@ -80,6 +85,7 @@ pub mod fix_rules;
 pub mod governance;
 pub mod hooks;
 pub mod import_query;
+mod incident_follow_up;
 pub mod incidents_tool_reads;
 pub mod insight_scan;
 pub mod insight_triage;
@@ -116,10 +122,12 @@ pub mod prompt_text;
 pub mod provider_exchanges;
 pub mod provider_test;
 pub mod recent_changes;
+mod record_actions;
 pub mod redaction;
 pub(crate) mod redaction_readings;
 pub mod rejected_parameter;
 pub mod remediation;
+pub mod report_text;
 pub mod resource_telemetry;
 mod root_cause_post;
 pub mod run_attempts;
@@ -129,6 +137,7 @@ pub mod run_transcript;
 pub mod service;
 pub mod service_knowledge;
 pub mod setup_actions;
+pub mod shared_tool_reads;
 pub mod slo_budget;
 pub mod stack_frame_enricher;
 pub mod store;
@@ -137,24 +146,28 @@ pub mod telemetry;
 pub mod telemetry_ai;
 pub mod telemetry_read_scope;
 pub mod tokens;
+mod tool_answers;
 pub mod tool_frame;
 pub mod tool_serialize;
 pub mod toolbox;
 pub mod unified_approval;
 pub mod usage;
 pub(crate) mod viewer;
+mod workflow_draft;
+mod workflow_reads;
 
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{Json, Router};
-use ou_wire::{build_error_response, ErrorField, ExceptionCode};
-use serde_json::Value;
+use axum::Router;
+use ou_runtime::requests::{answer_error, failed_because};
+use ou_wire::{ErrorField, ExceptionCode};
+use serde_json::{Map, Value};
 use std::sync::Arc;
 use thiserror::Error;
 
 /// The in-memory observability stand-in exists in test builds only (#14408).
 #[cfg(any(test, feature = "testkit"))]
 pub use agentic::InMemoryObservabilityExecutor;
+pub use agentic::RunEnd;
 pub use agentic::{
     build_observability_toolbox_definitions, build_observability_toolbox_instructions,
     build_structured_output_instructions, build_structured_output_repair_prompt,
@@ -164,9 +177,9 @@ pub use agentic::{
     validate_against_json_schema, AgenticStepRunRequest, AgenticStepRunResult, AgenticStepRunner,
     AgenticStepToolExecutionSummary, AgenticToolSource, AnswerPart, CancellationProbe,
     ExternalMcpToolExecutor, ExternalReadOnlyMcpTool, ExtractedJson, JsonExtractionMethod,
-    JsonSchemaValidationError, LlmCompletionBackend, ObservabilityToolExecutor, ResolvedTools,
-    StructuredOutputFailure, StructuredOutputMatch, ToolCallInterruption, ToolExecutionOutcome,
-    UnavailableObservabilityExecutor, AGENTIC_OBSERVABILITY_TOOL_NAMES,
+    JsonSchemaValidationError, LlmCompletionBackend, ObservabilityToolExecutor, ReadDetails,
+    ResolvedTools, StructuredOutputFailure, StructuredOutputMatch, ToolCallInterruption,
+    ToolExecutionOutcome, UnavailableObservabilityExecutor, AGENTIC_OBSERVABILITY_TOOL_NAMES,
     CALL_MCP_TOOL_WITH_APPROVAL_TOOL_NAME, CONTINUE_ANSWER_INSTRUCTION, DEFAULT_AGENTIC_MAX_STEPS,
     DEFAULT_AGENTIC_MAX_TOOL_CALLS, DEFAULT_SCHEMA_REPAIR_ATTEMPTS, MAX_AGENTIC_MAX_STEPS,
     MAX_ANSWER_CONTINUATIONS, MAX_OUTPUT_SCHEMA_BYTES, MAX_PATTERN_LENGTH, MAX_SCHEMA_DEPTH,
@@ -214,14 +227,14 @@ pub use governance::{
     RUNBOOK_AI_STEP_FEATURE, TOOL_OUTPUT_PAGE_CHARS, WORKFLOW_AI_FEATURE,
 };
 pub use hooks::ProjectAiDailyLimitsHooks;
+pub use incident_follow_up::check_incidents_again;
 pub use investigation::{
-    decide_ai_first_responder_hold, execute_queued_ai_run, extract_ruled_out_causes,
-    release_first_responder_holds_in_pg, release_first_responder_holds_in_pg_with_feed,
-    resolve_project_llm_provider_config, run_agentic_investigation, AiFirstResponderHoldDecision,
-    ExecutedInvestigationResult, InvestigationServices, InvestigationToRun, QueuedRunServices,
-    AI_HOLD_OUTAGE_RECORD_COUNT, AI_HOLD_OUTAGE_WINDOW_MINUTES, AI_HOLD_PAGE_NOW_PRESSED,
-    AI_HOLD_RECURRENCE_WINDOW_HOURS, DEFAULT_AI_HOLD_MINUTES, MAX_AI_HOLD_MINUTES,
-    MIN_AI_HOLD_MINUTES,
+    decide_ai_first_responder_hold, execute_queued_ai_run, release_first_responder_holds_in_pg,
+    release_first_responder_holds_in_pg_with_feed, resolve_project_llm_provider_config,
+    run_agentic_investigation, AiFirstResponderHoldDecision, ExecutedInvestigationResult,
+    InvestigationServices, InvestigationToRun, QueuedRunServices, AI_HOLD_OUTAGE_RECORD_COUNT,
+    AI_HOLD_OUTAGE_WINDOW_MINUTES, AI_HOLD_PAGE_NOW_PRESSED, AI_HOLD_RECURRENCE_WINDOW_HOURS,
+    DEFAULT_AI_HOLD_MINUTES, MAX_AI_HOLD_MINUTES, MIN_AI_HOLD_MINUTES,
 };
 pub use investigation_recording::{
     compress_recording, get_for_run as get_investigation_recording, inflate_recording,
@@ -363,9 +376,19 @@ pub enum AiError {
         /// Seconds until the caller may try again (`>= 1`).
         retry_after_seconds: u64,
     },
-    /// HTTP 500 Internal Server Error.
+    /// HTTP 500 Internal Server Error, in a developer's words: the answer says that nothing
+    /// explains it, and the log says why.
     #[error("{0}")]
     Internal(String),
+    /// HTTP 500 Internal Server Error, in words meant for the person.
+    #[error("{0}")]
+    Failed(String),
+    /// HTTP 503 Service Unavailable.
+    #[error("{0}")]
+    ServiceUnavailable(String),
+    /// HTTP 504: the database stopped a read at its time limit.
+    #[error("{0}")]
+    QueryTimeout(String),
 }
 
 impl AiError {
@@ -381,8 +404,30 @@ impl AiError {
             Self::TooManyRequests(_) | Self::TooManyRequestsRetryAfter { .. } => {
                 ExceptionCode::TooManyRequestsException
             }
-            Self::Internal(_) => ExceptionCode::ServerException,
+            Self::Internal(_) | Self::Failed(_) => ExceptionCode::ServerException,
+            Self::ServiceUnavailable(_) => ExceptionCode::ServiceUnavailableException,
+            Self::QueryTimeout(_) => ExceptionCode::QueryTimeoutException,
         }
+    }
+
+    /// The error's answer, with `details` beside its message.
+    pub(crate) fn answer_with(&self, details: Option<&Map<String, Value>>) -> Response {
+        let message = match self {
+            Self::Internal(why) => {
+                failed_because(why);
+                String::new()
+            }
+            told => told.to_string(),
+        };
+        let retry_after = match self {
+            Self::TooManyRequestsRetryAfter {
+                retry_after_seconds,
+                ..
+            } => Some((*retry_after_seconds).max(1)),
+            _ => None,
+        };
+        let code = self.exception_code();
+        answer_error(code, &message, ErrorField::Message, details, retry_after)
     }
 }
 
@@ -405,7 +450,8 @@ impl From<LlmError> for AiError {
             | LlmError::SsrfBlocked(m)
             | LlmError::Unanswered(m)
             | LlmError::ProviderHttp { message: m, .. } => Self::BadData(m),
-            other => Self::Internal(other.to_string()),
+            // Node's `APIException`: why the provider gave nothing is the person's to read.
+            other => Self::Failed(other.to_string()),
         }
     }
 }
@@ -427,37 +473,17 @@ impl From<ou_db_pg::DbError> for AiError {
             }
             ou_db_pg::DbError::Conflict(m) => Self::Conflict(m),
             ou_db_pg::DbError::TooManyRequests(m) => Self::TooManyRequests(m),
-            ou_db_pg::DbError::Database(m)
-            | ou_db_pg::DbError::ServiceUnavailable(m)
-            | ou_db_pg::DbError::QueryTimeout(m) => Self::Internal(m),
+            ou_db_pg::DbError::Database(m) => Self::Internal(m),
+            ou_db_pg::DbError::Failed(m) => Self::Failed(m),
+            ou_db_pg::DbError::ServiceUnavailable(m) => Self::ServiceUnavailable(m),
+            ou_db_pg::DbError::QueryTimeout(m) => Self::QueryTimeout(m),
         }
     }
 }
 
 impl IntoResponse for AiError {
     fn into_response(self) -> Response {
-        let envelope = build_error_response(
-            self.exception_code(),
-            &self.to_string(),
-            ErrorField::Message,
-            None,
-            None,
-            None,
-        );
-        let status =
-            StatusCode::from_u16(envelope.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let mut response = (status, Json(Value::Object(envelope.body))).into_response();
-        if let Self::TooManyRequestsRetryAfter {
-            retry_after_seconds,
-            ..
-        } = self
-        {
-            response.headers_mut().insert(
-                http::header::RETRY_AFTER,
-                http::HeaderValue::from(retry_after_seconds.max(1)),
-            );
-        }
-        response
+        self.answer_with(None)
     }
 }
 

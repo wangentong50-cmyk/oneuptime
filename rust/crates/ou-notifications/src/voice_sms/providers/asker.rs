@@ -13,9 +13,9 @@ use tokio::sync::Semaphore;
 use url::{Position, Url};
 
 use crate::messaging_push::WEBHOOK_MAX_RESPONSE_BYTES;
+use crate::tries::{Tries, WayOut};
 use crate::voice_sms::provider_address::allowed_target;
-use crate::voice_sms::provider_tries::{Tries, FIRST_WAIT};
-use crate::voice_sms::{request_error, TelephonyError};
+use crate::voice_sms::{request_error, target_error, TelephonyError};
 
 /// How many requests one account has open at most (Node `DEFAULT_MAX_IN_FLIGHT`): a large
 /// incident pages many people at once, and a provider refuses what comes too fast.
@@ -96,7 +96,7 @@ impl Asker {
     pub(crate) fn new(ssrf_policy: SsrfPolicy) -> Self {
         Self {
             ssrf_policy,
-            first_wait: FIRST_WAIT,
+            first_wait: WayOut::Sms.tries().first_wait,
             stand_in: None,
         }
     }
@@ -145,15 +145,20 @@ impl Asker {
                 None => request,
             }
         };
+        let way = if question.purpose == Purpose::Call {
+            WayOut::Call
+        } else {
+            WayOut::Sms
+        };
         let tries = Tries {
             first_wait: self.first_wait,
-            repeats_unanswered: question.purpose != Purpose::Call,
+            ..way.tries()
         };
         let needs_whole_answer = question.purpose == Purpose::Answer;
         let answer = tries
             .answer(request, WEBHOOK_MAX_RESPONSE_BYTES, needs_whole_answer)
             .await
-            .map_err(|error| request_error(question.provider, error))?;
+            .map_err(|unanswered| request_error(question.provider, unanswered.error))?;
         Ok(Answer {
             asked,
             status: answer.status,
@@ -177,13 +182,16 @@ impl Asker {
         let (url, addresses) = allowed_target(&self.ssrf_policy, "Webhook URL", url.as_str())
             .await
             .map_err(|refusal| {
-                TelephonyError::Validation(format!("{provider}: request failed ({refusal})."))
+                let words = format!("{provider}: request failed ({refusal}).");
+                target_error(&refusal, words)
             })?;
-        let builder = match ca_pem {
+        let mut builder = match ca_pem {
             Some(pem) => trusting_only(Client::builder(), pem.as_bytes()),
             None => trusting_process_roots(Client::builder()),
+        };
+        if takes_any_certificate {
+            builder = builder.danger_accept_invalid_certs(true);
         }
-        .danger_accept_invalid_certs(takes_any_certificate);
         Ok(pinned_client(builder, &url, addresses))
     }
 }

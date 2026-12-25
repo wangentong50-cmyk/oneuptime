@@ -26,7 +26,8 @@ use ou_cache::{AtomicCacheBackend, CacheBackend};
 use ou_db_pg::server_products::{ProductKey, ServerProducts};
 use ou_db_pg::service::{AuditEmitter, AuditEvent};
 use ou_db_pg::{validate_uuid, DbError, InteractionProps, PgService, UserType};
-use ou_wire::error::{build_error_response, ErrorField, ExceptionCode};
+use ou_runtime::requests::{answer_error, answer_unexplained};
+use ou_wire::error::{ErrorField, ExceptionCode};
 use parking_lot::RwLock;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -79,9 +80,13 @@ pub enum DomainError {
     /// HTTP 504 (`QueryTimeoutException`): a read stopped at its time limit.
     #[error("{0}")]
     QueryTimeout(String),
-    /// HTTP 500 Internal Server Error.
+    /// HTTP 500 Internal Server Error, in a developer's words: the answer says that nothing
+    /// explains it, and the log says why.
     #[error("{0}")]
     Internal(String),
+    /// HTTP 500 Internal Server Error, in words meant for the person.
+    #[error("{0}")]
+    Failed(String),
 }
 
 impl DomainError {
@@ -100,7 +105,7 @@ impl DomainError {
             Self::TooManyRequests(_) => ExceptionCode::TooManyRequestsException,
             Self::ServiceUnavailable(_) => ExceptionCode::ServiceUnavailableException,
             Self::QueryTimeout(_) => ExceptionCode::QueryTimeoutException,
-            Self::Internal(_) => ExceptionCode::ServerException,
+            Self::Internal(_) | Self::Failed(_) => ExceptionCode::ServerException,
         }
     }
 
@@ -130,6 +135,7 @@ impl From<DbError> for DomainError {
             DbError::ServiceUnavailable(m) => Self::ServiceUnavailable(m),
             DbError::QueryTimeout(m) => Self::QueryTimeout(m),
             DbError::Database(m) => Self::Internal(m),
+            DbError::Failed(m) => Self::Failed(m),
         }
     }
 }
@@ -137,28 +143,20 @@ impl From<DbError> for DomainError {
 impl IntoResponse for DomainError {
     fn into_response(self) -> Response {
         let mut details = Map::new();
-        if matches!(self, Self::RecordInAnotherEpisode(_)) {
-            details.insert(
-                "errorCode".to_string(),
-                Value::String("RecordInAnotherEpisode".to_string()),
-            );
+        match &self {
+            Self::Internal(why) => return answer_unexplained(why, ErrorField::Message),
+            Self::RecordInAnotherEpisode(_) => {
+                details.insert(
+                    "errorCode".to_string(),
+                    Value::String("RecordInAnotherEpisode".to_string()),
+                );
+            }
+            _ => {}
         }
-        let details_opt = if details.is_empty() {
-            None
-        } else {
-            Some(&details)
-        };
-        // No domain error carries a retry time, so the wire response never has a Retry-After.
-        let wire = build_error_response(
-            self.exception_code(),
-            &self.to_string(),
-            ErrorField::Message,
-            details_opt,
-            None,
-            None,
-        );
-        let status = StatusCode::from_u16(wire.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(Value::Object(wire.body))).into_response()
+        // No domain error carries a retry time, so the answer never has a Retry-After.
+        let message = self.to_string();
+        let code = self.exception_code();
+        answer_error(code, &message, ErrorField::Message, Some(&details), None)
     }
 }
 
@@ -555,8 +553,6 @@ pub struct IncidentsDomainState {
     pub timeline_engine: Arc<crate::state_timeline::StateTimelineEngine>,
     /// Episode grouping engine (priority rules + HMAC + lock + waiting buffer + flapping).
     pub grouping_engine: Arc<crate::grouping::EpisodeGroupingEngine>,
-    /// Public note approval engine.
-    pub approval_engine: Arc<crate::postmortem::PublicNoteApprovalEngine>,
     /// Escalation execution & merged-page engine.
     pub escalation_engine: Arc<crate::escalation::EscalationEngine>,
     /// The products switched off on this server, by key (`ServerProducts`, read by
@@ -692,15 +688,14 @@ impl IncidentsDomainState {
             secret.clone(),
             Arc::clone(&clock),
         ));
-        let approval_engine = Arc::new(crate::postmortem::PublicNoteApprovalEngine::new(
-            Arc::clone(&incidents_store),
-            Arc::clone(&clock),
-        ));
-        let escalation_engine = Arc::new(crate::escalation::EscalationEngine::new(
-            Arc::clone(&oncall_store),
-            Arc::clone(&notification_dispatcher),
-            Arc::clone(&clock),
-        ));
+        let escalation_engine = Arc::new(
+            crate::escalation::EscalationEngine::new(
+                Arc::clone(&oncall_store),
+                Arc::clone(&notification_dispatcher),
+                Arc::clone(&clock),
+            )
+            .with_cache(Arc::clone(&shared.cache)),
+        );
         Arc::new(Self {
             auth_resolver,
             incidents_store,
@@ -717,7 +712,6 @@ impl IncidentsDomainState {
             clock,
             timeline_engine,
             grouping_engine,
-            approval_engine,
             escalation_engine,
             server_disabled_products: RwLock::new(HashSet::new()),
             server_products: RwLock::new(None),

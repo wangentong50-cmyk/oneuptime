@@ -61,6 +61,7 @@ OneUptime の SMPP v3.4 トランシーバークライアントを使い、社�
 
 - **シグナリング:** UDP、TCP、または TLS 上の RFC 3261 SIP。RFC 2617 MD5 および RFC 7616 SHA-256 ダイジェスト認証に対応しています。
 - **メディア:** RFC 3550 8 kHz G.711 PCMU（`PT 0`）および PCMA（`PT 8`）による RTP ストリーミング。
+- **呼び出し時間:** 呼び出された人の電話は 30 秒間鳴ります。その間に誰も応答しない場合、ゲートウェイは呼び出しを止め、応答がなかったことを OneUptime に伝えます。
 - **対話型 DTMF:** RFC 4733 `telephone-event` パケットとインバンドの Goertzel 音声トーンの両方を検出し、再生中の即時割り込み（バージイン）に対応します（`1` 確認応答、`2` エスカレーション、`3` 解決）。
 - **オフライン音声合成:** `/voices` にマウントされたローカルの Piper ONNX ニューラル音声モデルがある場合はそれを使用し、ない場合は組み込みの eSpeak-NG 多言語合成に自動でフォールバックします。
 - **認証:** すべての `/call`、`/test`、アクションリンク、通話ステータス Webhook のリクエストは HMAC-SHA256（`X-OneUptime-Signature`）で署名されます。
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > 1 件の通話は音声用ポート範囲のうち 2 つのポートを使うため、デフォルトの範囲（10000 から 10200）では同時に 101 件まで通話できます。それより多くの人に同時に電話をかけると、次の通話はポートが空くのを最長 1 分待ちます。その後は空いている別のポートを使いますが、この範囲だけを通すファイアウォールがあると、音声が届かないことがあります。範囲を広げるには、`sipVoiceGateway.rtp.portMin` と `sipVoiceGateway.rtp.portMax`、または `config.env` の `SIP_RTP_PORT_MIN` と `SIP_RTP_PORT_MAX` を設定してください。
 
+> [!IMPORTANT]
+> 音声用ポート（10000 から 10200）に到達する必要があるのは PBX だけです。ファイアウォールでは、これらのポートを PBX のアドレスにだけ開いてください。PBX が電話機に音声を直接送らせる場合（direct media）は、電話機のアドレスにも開きます。ゲートウェイは、PBX が通話ごとに指定したアドレスからの音声とキー操作だけを受け付けます。アドレス変換（NAT）がある場合は、実際のアドレスを通話の開始時に一度だけ学習します。それ以外のものを破棄したときは、通話ごとに一度ログに記録します。PBX が音声を暗号化できる場合は、`config.env` で `SIP_SRTP_MODE=required` を設定するか、`sipVoiceGateway.sip.srtpMode: required` を設定してください。
+
 ### オフラインの Piper ニューラル音声をインストールする
 
 コンテナイメージには **Piper ONNX** ニューラル TTS バイナリ（`piper`）と **eSpeak-NG** の両方が同梱されており、実行時のダウンロードなしでオフライン音声通話がすぐに動作します。eSpeak-NG から自然な多言語ニューラル音声（フランス語 `fr_FR`、ドイツ語 `de_DE`、英語 `en_US` など）に切り替えるには、ペアの `.onnx` と `.onnx.json` ファイルを `/voices` に配置します。
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 Docker Compose では、`config.env` に `SIP_REGISTER_ENABLED=true`、`SIP_REGISTER_EXPIRES=300`、および必要に応じて `SIP_AUTH_USERNAME` と `SIP_PUBLIC_HOST` を設定します。現在の登録状態（`disabled`、`registering`、`registered`、`failed`）、有効期限、および劣化状態は `GET /healthz` と `POST /test` に報告され、シャットダウン時には `Expires: 0` で正常に登録解除されます。
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### 暗号化音声メディア（SDES-SRTP）
 

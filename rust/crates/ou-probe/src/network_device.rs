@@ -35,10 +35,6 @@ mod coverage_tests;
 pub const DEFAULT_MAX_NETWORK_DEVICE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Default ping timeout borrowed when a device carries no SNMP timeout (`5s`).
 pub const DEFAULT_DEVICE_PING_TIMEOUT_MS: u64 = 5_000;
-/// Maximum diagnostics claimed per tick (`NETWORK_DEVICE_DIAGNOSTIC_CLAIM_LIMIT`).
-pub const NETWORK_DEVICE_DIAGNOSTIC_CLAIM_LIMIT: usize = 10;
-/// Concurrent diagnostics executed at once (`DIAGNOSTIC_CONCURRENCY`).
-pub const DIAGNOSTIC_CONCURRENCY: usize = 5;
 
 /// Reachability check verdict reported inside `NetworkDevicePollReport.pingResponse`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -371,33 +367,21 @@ pub async fn run_network_device_diagnostic(
                     }));
                 }
             };
-            let (reach, ping_resp) = executor
+            let (reach, ping_response) = executor
                 .check_device_reachability_pinned(hostname, &approved_ips, timeout)
                 .await;
-            let packets_sent = ping_resp
-                .as_ref()
-                .map(|p| p.packets_sent)
-                .or(reach.packets_sent)
-                .unwrap_or(5);
-            let packets_received = ping_resp
-                .as_ref()
-                .map(|p| p.packets_received)
-                .or(reach.packets_received)
-                .unwrap_or(if reach.is_online { packets_sent } else { 0 });
+            // `NetworkDeviceDiagnosticPingResult`: without packets when ping could not run.
+            let mut result = json!({
+                "isOnline": reach.is_online,
+                "failureCause": reach.failure_cause.unwrap_or_default(),
+            });
+            if let Some(packets) = ping_response {
+                result["pingResponse"] = json!(packets);
+            }
             Some(json!({
                 "networkDeviceDiagnosticId": id,
                 "status": "Completed",
-                "pingResult": {
-                    "isOnline": reach.is_online,
-                    "packetsSent": packets_sent,
-                    "packetsReceived": packets_received,
-                    "packetLossPercent": reach.packet_loss_percent,
-                    "minRttMs": ping_resp.as_ref().and_then(|p| p.min_round_trip_time_in_ms),
-                    "avgRttMs": reach.avg_rtt_ms,
-                    "maxRttMs": ping_resp.as_ref().and_then(|p| p.max_round_trip_time_in_ms),
-                    "stdDevRttMs": ping_resp.as_ref().and_then(|p| p.jitter_in_ms),
-                    "failureCause": reach.failure_cause,
-                }
+                "pingResult": result,
             }))
         }
         "Traceroute" => {

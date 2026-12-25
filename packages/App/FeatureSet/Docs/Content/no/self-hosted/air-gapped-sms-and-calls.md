@@ -61,6 +61,7 @@ Den frittstående **SIP Voice Gateway** (`rust/crates/ou-sip-gateway`) gjør enh
 
 - **Signalering:** RFC 3261 SIP over UDP, TCP eller TLS med RFC 2617 MD5- og RFC 7616 SHA-256 Digest-autentisering.
 - **Medier:** RFC 3550 8 kHz G.711 PCMU (`PT 0`) og PCMA (`PT 8`) RTP-strømming.
+- **Ringetid:** Telefonen til den som varsles, ringer i 30 sekunder. Når ingen tar anropet i løpet av den tiden, stopper gatewayen ringingen og melder til OneUptime at ingen svarte.
 - **Interaktiv DTMF:** Fanger opp både RFC 4733 `telephone-event`-pakker og in-band Goertzel-lydtoner med umiddelbar avbrytelse av avspilling (`1` Bekreft, `2` Eskaler, `3` Løs).
 - **Offline talesyntese:** Bruker lokale nevrale Piper ONNX-stemmemodeller montert på `/voices` når de er til stede, og faller automatisk tilbake på innebygd flerspråklig eSpeak-NG-syntese.
 - **Autentisering:** Alle forespørsler til `/call`, `/test`, handlingslenker og webhooks for anropsstatus signeres med HMAC-SHA256 (`X-OneUptime-Signature`).
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > Hvert anrop bruker to porter i lydområdet, så standardområdet (10000 til 10200) holder til 101 samtidige anrop. Når flere personer ringes opp på én gang, venter det neste anropet i opptil ett minutt på en port. Deretter bruker det en hvilken som helst annen ledig port, og en brannmur som bare slipper gjennom området, kan gjøre anropet lydløst. Utvid området med `sipVoiceGateway.rtp.portMin` og `sipVoiceGateway.rtp.portMax`, eller med `SIP_RTP_PORT_MIN` og `SIP_RTP_PORT_MAX` i `config.env`.
 
+> [!IMPORTANT]
+> Bare PBX-en din trenger å nå lydportene (10000 til 10200). La brannmuren slippe dem gjennom bare for adressen til PBX-en, og for adressene til telefonene dine hvis PBX-en lar dem sende lyden direkte (direct media). Gatewayen tar bare imot lyd og taster fra adressen som PBX-en oppgir for et anrop. Bak en adresseoversettelse (NAT) lærer den den virkelige adressen én gang, i begynnelsen av anropet. Når den forkaster noe annet, står det i loggen, én gang per anrop. Hvis PBX-en din kan kryptere lyden, setter du `SIP_SRTP_MODE=required` i `config.env`, eller `sipVoiceGateway.sip.srtpMode: required`.
+
 ### Installer offline nevrale Piper-stemmer
 
 Containerbildet inneholder både den neurale **Piper ONNX**-TTS-binærfilen (`piper`) og **eSpeak-NG** uten nedlastinger under kjøring, slik at taleanrop fungerer offline med én gang. For å bytte fra eSpeak-NG til naturlige flerspråklige neurale stemmer (for eksempel fransk `fr_FR`, tysk `de_DE` eller engelsk `en_US`) legger du parede `.onnx`- og `.onnx.json`-filer i `/voices`:
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 For Docker Compose setter du `SIP_REGISTER_ENABLED=true`, `SIP_REGISTER_EXPIRES=300` og valgfritt `SIP_AUTH_USERNAME` og `SIP_PUBLIC_HOST` i `config.env`. Sanntids registreringsstatus (`disabled`, `registering`, `registered`, `failed`), utløpstidspunkt og degradert helse rapporteres på `GET /healthz` og `POST /test`, og gatewayen sender en kontrollert avregistrering med `Expires: 0` ved avslutning.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### Krypterte stemmemedier (SDES-SRTP)
 

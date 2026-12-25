@@ -2,7 +2,9 @@
 
 use super::egress::resolve_and_pin_host;
 use super::*;
-use ou_http_kit::SsrfPolicy;
+use ou_data_source_reader::sql_server::tiberius_row;
+use ou_http_kit::{connect_to_one_of, SsrfPolicy};
+use std::net::SocketAddr;
 
 // ============================================================================
 // SQL Server (tiberius, read-only intent + LOCK_TIMEOUT + DEADLOCK_PRIORITY LOW)
@@ -235,53 +237,6 @@ pub(super) fn rewrite_mssql_params_to_tiberius(sql: &str, param_count: usize) ->
     out
 }
 
-pub(super) fn tiberius_cell(data: &ColumnData<'static>) -> Cell {
-    match data {
-        ColumnData::U8(v) => v.map_or(Cell::Null, |n| Cell::Int(i64::from(n))),
-        ColumnData::I16(v) => v.map_or(Cell::Null, |n| Cell::Int(i64::from(n))),
-        ColumnData::I32(v) => v.map_or(Cell::Null, |n| Cell::Int(i64::from(n))),
-        ColumnData::I64(v) => v.map_or(Cell::Null, Cell::Int),
-        ColumnData::F32(v) => v.map_or(Cell::Null, |n| Cell::Float(f64::from(n))),
-        ColumnData::F64(v) => v.map_or(Cell::Null, Cell::Float),
-        ColumnData::Bit(v) => v.map_or(Cell::Null, Cell::Bool),
-        ColumnData::String(v) => v.as_ref().map_or(Cell::Null, |s| Cell::Text(s.to_string())),
-        ColumnData::Guid(v) => v.map_or(Cell::Null, |g| Cell::Text(g.to_string().to_uppercase())),
-        ColumnData::Binary(v) => v.as_ref().map_or(Cell::Null, |b| Cell::Bytes(b.to_vec())),
-        ColumnData::Numeric(v) => v.map_or(Cell::Null, |n| Cell::Float(n.into())),
-        ColumnData::Xml(v) => v.as_ref().map_or(Cell::Null, |x| Cell::Text(x.to_string())),
-        ColumnData::DateTime(_) | ColumnData::SmallDateTime(_) | ColumnData::DateTime2(_) => {
-            NaiveDateTime::from_sql(data)
-                .ok()
-                .flatten()
-                .map_or(Cell::Null, |dt| Cell::Time(dt.and_utc()))
-        }
-        ColumnData::Date(_) => NaiveDate::from_sql(data)
-            .ok()
-            .flatten()
-            .and_then(|d| d.and_hms_opt(0, 0, 0))
-            .map_or(Cell::Null, |dt| Cell::Time(dt.and_utc())),
-        ColumnData::Time(_) => NaiveTime::from_sql(data)
-            .ok()
-            .flatten()
-            .map_or(Cell::Null, |t| {
-                Cell::Time(NaiveDateTime::new(NaiveDate::default(), t).and_utc())
-            }),
-        ColumnData::DateTimeOffset(_) => DateTime::<FixedOffset>::from_sql(data)
-            .ok()
-            .flatten()
-            .map_or(Cell::Null, |dt| Cell::Time(dt.with_timezone(&Utc))),
-    }
-}
-
-pub(super) fn tiberius_row(row: &tiberius::Row) -> Row {
-    Row {
-        cells: row
-            .cells()
-            .map(|(col, data)| (col.name().to_string(), tiberius_cell(data)))
-            .collect(),
-    }
-}
-
 pub(super) async fn tiberius_run(
     client: &mut TdsClient<tokio_util::compat::Compat<TcpStream>>,
     sql: &str,
@@ -327,10 +282,11 @@ pub(super) async fn collect_sql_server(
 ) -> Result<TableHealthSnapshot, String> {
     let parsed = parse_sql_server_connection_string(connection_string)?;
     let host_only = parsed.server.split('\\').next().unwrap_or(&parsed.server);
-    let pinned_ips = resolve_and_pin_host(host_only, parsed.port, policy).await?;
-    let pinned_ip = *pinned_ips
-        .first()
-        .ok_or_else(|| format!("SQL Server host {host_only} resolved to no IP addresses."))?;
+    let approved = resolve_and_pin_host(host_only, parsed.port, policy).await?;
+    let addresses: Vec<SocketAddr> = approved
+        .iter()
+        .map(|&address| SocketAddr::new(address, parsed.port))
+        .collect();
     let mut cfg = TdsConfig::new();
     cfg.host(host_only);
     cfg.port(parsed.port);
@@ -356,7 +312,7 @@ pub(super) async fn collect_sql_server(
     }
 
     let mut client = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let tcp = TcpStream::connect((pinned_ip, parsed.port))
+        let tcp = connect_to_one_of(&addresses)
             .await
             .map_err(|e| e.to_string())?;
         tcp.set_nodelay(true).ok();
@@ -512,6 +468,8 @@ pub(super) async fn collect_sql_server(
             seconds_since_read: stat.and_then(|s| s.seconds_since_read),
             columns: None,
             is_change_time_from_data: None,
+            columns_not_read: None,
+            entity_set_name: None,
         });
     }
 

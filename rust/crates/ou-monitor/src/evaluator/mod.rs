@@ -12,7 +12,8 @@
 //! evaluation log is written to ClickHouse `MonitorLogV4`
 //! ([`crate::monitor_log`]).
 
-use crate::check_secret_values::{hide_in_check, secret_values_to_hide, HiddenSecretValues};
+use crate::check_secret_values::{hide_in_check, secret_values_to_hide};
+use crate::criteria::recovery::{may_wait_for_series, SeriesOfCheck};
 use crate::criteria::{
     changes_monitor_status, check_on, filter_type, judge_step_async, judge_step_async_read_only,
     stored_id, AsyncJudgeContext, JudgedMonitor, MetCriteria, NotJudged, PerSeriesMatch,
@@ -52,6 +53,7 @@ use crate::maintenance_suppression::{
     is_every_breach_under_maintenance, record_monitor_suppressed, record_series_suppressed,
     MaintenanceSuppressionCache, MonitorMaintenanceSuppressionResult,
 };
+use crate::metric_list::MetricList;
 use crate::monitor_keys::{KeySecrets, MonitorKeyColumn, PauseReason, PresentedKey};
 use crate::monitor_log::{
     compute_probe_state_fingerprint, persist_incoming_email_request,
@@ -72,139 +74,38 @@ use crate::probe_secrets::{
 use crate::receiving_coverage::ReceivingCoverage;
 use crate::record_text::MonitorIdentity;
 use crate::records::{
-    criteria_of_steps, AutoResolveTemplates, DependencySuppression, MonitorRecordResources,
-    MonitorRecords, Opening, RecordEvidence, RecordKind, RecordsError, Resolution, Resolving,
+    criteria_of_step, criteria_of_steps, AutoResolveTemplates, DependencySuppression,
+    MonitorRecordResources, MonitorRecords, Opening, RecordEvidence, RecordKind, RecordsError,
+    Resolution, Resolving,
 };
 use crate::retry_hints::has_recovery_condition;
 use crate::stored_check::{with_fewer_series, CheckToKeep};
+use crate::telemetry_monitor::telemetry_query;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use fred::prelude::Client as ValkeyClient;
-use ou_cache::{AtomicCacheBackend, CacheBackend, DistributedLock};
+use ou_cache::{
+    AtomicCacheBackend, CacheBackend, DistributedLock, LocalCacheBackend, ValkeyCacheBackend,
+};
 use ou_db_ch::ClickHouseClient;
 use ou_db_pg::milestones::ActivationMilestone;
 use ou_db_pg::monitor_metric_retention::MonitorMetricRetention;
-use ou_db_pg::{RealtimeEvent, RealtimeEventEmitter};
+use ou_db_pg::{PgService, RealtimeEvent, RealtimeEventEmitter};
 use ou_domain_core::monitors_probes::{
     MonitorStatusTimelineEngine, RecordMonitorStatusInput,
     MONITOR_STATUS_SAME_AS_PREVIOUS_ERROR_MESSAGE, MONITOR_STATUS_TIMELINE_LOCK_ERROR_MESSAGE,
 };
 use ou_domain_core::{CoreDomainState, DomainError};
-use parking_lot::Mutex;
+use ou_log_redaction::HiddenSecretValues;
+use ou_markdown::escape::{FeedMarkdown, MarkdownArg};
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-
-/// Cache namespace for stale probe result ordering (`MonitorProbeResultOrder.NAMESPACE`).
-const PROBE_RESULT_ORDER_NAMESPACE: &str = "monitor-probe-result-newest";
-/// TTL in seconds for probe result ordering (`MonitorProbeResultOrder.EXPIRES_IN_SECONDS`).
-const PROBE_RESULT_ORDER_TTL: Duration = Duration::from_secs(60 * 60);
-
-/// Tracks the newest probe check timestamp (`monitoredAt`/`checkedAt` epoch ms)
-/// seen per `(monitor_id, probe_id)` so older backlogged probe results that wait
-/// behind a newer check from the same probe are dropped cleanly instead of
-/// reverting the monitor to an earlier state (`MonitorProbeResultOrder`, `#14433`).
-#[derive(Clone, Default)]
-pub struct ProbeResultOrderTracker {
-    cache: Option<Arc<dyn CacheBackend>>,
-    local: Arc<Mutex<HashMap<(Uuid, Uuid), i64>>>,
-}
-
-impl std::fmt::Debug for ProbeResultOrderTracker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProbeResultOrderTracker")
-            .field("has_cache", &self.cache.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-impl ProbeResultOrderTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_cache(cache: Arc<dyn CacheBackend>) -> Self {
-        Self {
-            cache: Some(cache),
-            local: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    fn cache_key(monitor_id: Uuid, probe_id: Uuid) -> String {
-        format!(
-            "{PROBE_RESULT_ORDER_NAMESPACE}:{}-{}",
-            monitor_id.to_string().to_ascii_lowercase(),
-            probe_id.to_string().to_ascii_lowercase()
-        )
-    }
-
-    /// Records `checked_at_ms` as seen for `(monitor_id, probe_id)` (monotonic max).
-    /// Never fails evaluation if cache is unreachable.
-    pub async fn record(&self, monitor_id: Uuid, probe_id: Uuid, checked_at_ms: i64) {
-        {
-            let mut map = self.local.lock();
-            let entry = map.entry((monitor_id, probe_id)).or_insert(checked_at_ms);
-            if checked_at_ms > *entry {
-                *entry = checked_at_ms;
-            }
-        }
-        let Some(cache) = &self.cache else {
-            return;
-        };
-        let key = Self::cache_key(monitor_id, probe_id);
-        let current = match cache.get(&key).await {
-            Ok(Some(raw)) => raw.trim().parse::<i64>().ok(),
-            Ok(None) => None,
-            Err(err) => {
-                tracing::debug!(error = %err, "could not read probe result order cache");
-                return;
-            }
-        };
-        if current.is_some_and(|existing| existing >= checked_at_ms) {
-            return;
-        }
-        if let Err(err) = cache
-            .set(&key, checked_at_ms.to_string(), PROBE_RESULT_ORDER_TTL)
-            .await
-        {
-            tracing::debug!(error = %err, "could not write probe result order cache");
-        }
-    }
-
-    /// Returns `true` iff a strictly newer check from `probe_id` for `monitor_id`
-    /// has already been recorded. Fails open (`false`) when cache is unreachable.
-    pub async fn is_superseded(
-        &self,
-        monitor_id: Uuid,
-        probe_id: Uuid,
-        checked_at_ms: i64,
-    ) -> bool {
-        let local_newest = self.local.lock().get(&(monitor_id, probe_id)).copied();
-        if local_newest.is_some_and(|newest| newest > checked_at_ms) {
-            return true;
-        }
-        let Some(cache) = &self.cache else {
-            return false;
-        };
-        let key = Self::cache_key(monitor_id, probe_id);
-        match cache.get(&key).await {
-            Ok(Some(raw)) => raw
-                .trim()
-                .parse::<i64>()
-                .ok()
-                .is_some_and(|newest| newest > checked_at_ms),
-            Ok(None) => false,
-            Err(err) => {
-                tracing::debug!(error = %err, "could not read probe result order cache");
-                false
-            }
-        }
-    }
-}
 
 /// Node's refusals of a check (`ExceptionMessages`), answered as bad data.
 pub mod refusals {
@@ -267,6 +168,10 @@ pub mod no_criteria_root_causes {
     pub const BACK_TO_DEFAULT: &str = "No monitoring criteria met. Change to default status.";
     /// The monitor has its default status already (`resolveWhatNoCriteriaHolds`).
     pub const AT_DEFAULT: &str = "No monitoring criteria met.";
+    /// The monitor waits for some of its series (`keepStatusForSeriesBehindIt`).
+    pub const KEPT_FOR_SERIES: &str = "No monitoring criteria met. The monitor keeps its status until the series behind it meet a criteria that brings it back.";
+    /// The monitor waits for a criteria that only brings it back (`keepStatusUntilRecovered`).
+    pub const KEPT_FOR_CRITERIA: &str = "No monitoring criteria met. The monitor keeps its status until a criteria that brings it back is met.";
 }
 
 /// Why a check was not applied.
@@ -291,6 +196,27 @@ pub enum EvaluationError {
     /// ClickHouse, or what it was asked for, did not answer.
     #[error("The telemetry this monitor checks could not be read: {0}")]
     Telemetry(String),
+}
+
+impl EvaluationError {
+    /// Whether the same check may be judged a moment later.
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::Refused(_) | Self::NotJudged(_) => false,
+            Self::Database(error) => ou_jobs::may_pass(error),
+            Self::Domain(error) => matches!(
+                error,
+                DomainError::Internal(_)
+                    | DomainError::ServiceUnavailable(_)
+                    | DomainError::QueryTimeout(_)
+                    | DomainError::Conflict(_)
+                    | DomainError::TooManyRequests(_)
+                    | DomainError::TooManyRequestsWithRetryAfter { .. }
+            ),
+            Self::Records(error) => error.may_pass(),
+            Self::Locked(_) | Self::Telemetry(_) => true,
+        }
+    }
 }
 
 /// Payload and metadata for [`PgMonitorEvaluator::record_not_evaluated`].
@@ -339,6 +265,8 @@ struct ApplyVerdictRequest<'a> {
     response: &'a Value,
     verdict: StepVerdict,
     hold_status: bool,
+    /// Whether the check only sets the status: its probes agree on nothing else.
+    sets_status_only: bool,
     agreement: Option<&'a ProbeAgreementResult>,
     now: DateTime<Utc>,
     evaluation: Evaluation,
@@ -467,7 +395,7 @@ impl MonitorStatusWriter for CoreStatusWriter {
             {
                 Ok(StatusWrite::AlreadySet)
             }
-            Err(DomainError::Internal(message))
+            Err(DomainError::Failed(message))
                 if message == MONITOR_STATUS_TIMELINE_LOCK_ERROR_MESSAGE =>
             {
                 Ok(StatusWrite::Locked)
@@ -494,6 +422,16 @@ pub struct Evaluation {
     pub alerts_resolved: Vec<Uuid>,
 }
 
+impl Evaluation {
+    /// The records of `kind` the check opened.
+    fn opened(&mut self, kind: RecordKind) -> &mut Vec<Uuid> {
+        match kind {
+            RecordKind::Incident => &mut self.incidents_opened,
+            RecordKind::Alert => &mut self.alerts_opened,
+        }
+    }
+}
+
 /// The monitor a check is for, as read from Node's `Monitor` table.
 #[derive(Debug, Clone)]
 struct CheckedMonitor {
@@ -513,6 +451,8 @@ struct CheckedMonitor {
     refusal: Option<&'static str>,
     /// The structured pause reason corresponding to `refusal`, when paused.
     pause_reason: Option<PauseReason>,
+    /// Whether it says that no probe can check it (`noProbeCanCheckReason`).
+    says_nobody_checks: bool,
 }
 
 impl CheckedMonitor {
@@ -739,6 +679,10 @@ pub fn is_unmeasured_network_device_check(monitor_type_str: &str, check: &Value)
     false
 }
 
+/// Of how many steps an evaluator without a shared cache remembers the series behind their
+/// monitor's status.
+const LOCALLY_KEPT_STEPS: u64 = 10_000;
+
 /// What one evaluation works with once its monitor is read.
 struct Judged<'a> {
     monitor: &'a CheckedMonitor,
@@ -757,6 +701,9 @@ struct Judged<'a> {
     /// True when multi-probe agreement agreed on primary criteria but did NOT
     /// reach agreement on status criteria (so current status is preserved).
     hold_status: bool,
+    /// The series that keep the status while no criteria sets one; `None` for a monitor that is
+    /// judged as a whole.
+    keeping_status: Option<&'a [SeriesOfCheck]>,
     /// Whether this is an SNMP trap and no poll: one that meets no criteria changes nothing, and
     /// none resolves what a criteria opened that looks at polls (#14428).
     is_event: bool,
@@ -771,8 +718,11 @@ struct Judged<'a> {
     probe_name: Option<String>,
     /// What the records the evaluation opens are about beyond their series, read once for all.
     resources: MonitorRecordResources<'a>,
-    /// The series that met a criteria: a copy of the check that has no room for all keeps them.
+    /// The series that met a criteria or keep the status: a copy of the check that has no room
+    /// for all keeps them.
     acted_on: HashSet<&'a str>,
+    /// Whether somebody else changed the monitor's status just then, so that the check did not.
+    is_status_left: AtomicBool,
 }
 
 /// Applies checks from probes, webhooks, servers, emails, network devices,
@@ -790,7 +740,7 @@ pub struct PgMonitorEvaluator {
     heartbeat_state: Option<MonitorHeartbeatState>,
     receiving_coverage: Option<ReceivingCoverage>,
     realtime_emitter: Option<Arc<dyn RealtimeEventEmitter>>,
-    probe_result_order: ProbeResultOrderTracker,
+    probe_result_order: ProbeResultOrder,
     /// What reads the monitors' secrets, to hide their values in the checks made with them.
     secret_reader: Option<MonitorSecretReader>,
     /// Optional steady-state write fence throttling redundant `MonitorProbe.lastMonitoringLog`
@@ -798,11 +748,18 @@ pub struct PgMonitorEvaluator {
     last_log_fence: Option<ProbeLastLogWriteFence>,
     /// Optional raw Valkey client attached via [`Self::with_valkey`].
     valkey_client: Option<ValkeyClient>,
+    /// The projects' lists of the metrics that checks and polls store.
+    metric_list: MetricList,
+    /// Which projects have a rule that hashes addresses, as far as it was asked of late.
+    hashing_projects: Arc<HashingProjects>,
     /// Per-project generation-keyed cache of resources inside ongoing scheduled maintenance
     /// windows (`MonitorMaintenanceSuppression`, `#11746`).
     maintenance_suppression: MaintenanceSuppressionCache,
-    /// Remembers which incidents and alerts the replies to emails were added to.
-    email_replies: Option<Arc<dyn CacheBackend>>,
+    /// Remembers which incidents and alerts the replies to emails were added to, and which
+    /// criteria could not be judged.
+    cache: Option<Arc<dyn CacheBackend>>,
+    /// Where the series behind the monitors' statuses are kept between two checks.
+    series_behind_status: Arc<dyn CacheBackend>,
 }
 
 /// What reads the monitors' secrets for [`PgMonitorEvaluator`]: the keys they are encrypted
@@ -833,10 +790,10 @@ impl PgMonitorEvaluator {
     /// through `records`, and takes each monitor's evaluation lock on `lock`
     /// (Valkey, shared with Node's evaluations, in a running app).
     ///
-    /// Defaults to an in-process [`InMemoryProbeVerdictStore`] so multi-probe
-    /// agreement works on single-node deployments even when `keepResponseContent`
-    /// is `false` and no Valkey cache is attached, and a [`ReceivingCoverage`]
-    /// reader backed by `pool` (failing open to no gaps when the ledgers are empty).
+    /// Defaults to an in-process [`InMemoryProbeVerdictStore`], so that without
+    /// Valkey too the other probes' last checks are not judged again for every
+    /// result, and a [`ReceivingCoverage`] reader backed by `pool` (failing open to
+    /// no gaps when the ledgers are empty).
     pub fn new(
         pool: PgPool,
         status: Arc<dyn MonitorStatusWriter>,
@@ -847,6 +804,7 @@ impl PgMonitorEvaluator {
             Arc::new(DistributedLockRenewer::new(Arc::clone(&lock))) as Arc<dyn LockLeaseRenewer>
         });
         let receiving_coverage = Some(ReceivingCoverage::new(pool.clone()));
+        let metric_list = MetricList::new(pool.clone(), Arc::clone(records.service()));
         Self {
             pool,
             status,
@@ -859,12 +817,15 @@ impl PgMonitorEvaluator {
             heartbeat_state: None,
             receiving_coverage,
             realtime_emitter: None,
-            probe_result_order: ProbeResultOrderTracker::new(),
+            probe_result_order: ProbeResultOrder::default(),
             secret_reader: None,
             last_log_fence: None,
             valkey_client: None,
+            metric_list,
+            hashing_projects: Arc::default(),
             maintenance_suppression: MaintenanceSuppressionCache::new(),
-            email_replies: None,
+            cache: None,
+            series_behind_status: Arc::new(LocalCacheBackend::new(LOCALLY_KEPT_STEPS)),
         }
     }
 
@@ -873,9 +834,21 @@ impl PgMonitorEvaluator {
         &self.records
     }
 
+    /// This, for judging the message with this key, which comes once ([`crate::records::MessageKey`]): when it is
+    /// judged again it opens what it did not the first time, and nothing twice. None for a check
+    /// that nothing tells from the same one made again.
+    #[must_use]
+    pub(crate) fn of_message(&self, message: Option<crate::records::MessageKey>) -> Self {
+        Self {
+            records: self.records.of_message(message),
+            ..self.clone()
+        }
+    }
+
     /// Reads the monitors' secrets with `key_secrets`, so that the values of the Text secrets
     /// a monitor's steps name are hidden in each check made with them before anything reads it
-    /// (`MonitorCheckSecretValues`, #10825). Without it, a check is read as it came.
+    /// (`MonitorCheckSecretValues`, #10825). Without it, a check is read as it came. The tokens
+    /// that a scrub rule leaves in the place of addresses are made with them too.
     pub fn with_secret_values_hidden(mut self, key_secrets: KeySecrets) -> Self {
         self.secret_reader = Some(MonitorSecretReader {
             key_secrets,
@@ -923,13 +896,15 @@ impl PgMonitorEvaluator {
 
     /// Attaches a shared [`CacheBackend`] for compact probe verdicts
     /// ([`CacheProbeVerdictStore`]), heartbeat fencing ([`MonitorHeartbeatState`]),
-    /// stale probe result ordering ([`ProbeResultOrderTracker`]), and the replies to emails.
+    /// the order of each probe's results, the replies to emails, and the criteria that could not
+    /// be judged.
     pub fn with_cache(mut self, cache: Arc<dyn CacheBackend>) -> Self {
         self.verdict_store = Some(Arc::new(CacheProbeVerdictStore::new(Arc::clone(&cache))));
         self.heartbeat_state = Some(MonitorHeartbeatState::with_cache(Arc::clone(&cache)));
         self.maintenance_suppression = MaintenanceSuppressionCache::with_cache(Arc::clone(&cache));
-        self.probe_result_order = ProbeResultOrderTracker::with_cache(Arc::clone(&cache));
-        self.email_replies = Some(cache);
+        self.probe_result_order = ProbeResultOrder::with_cache(Arc::clone(&cache));
+        self.series_behind_status = Arc::clone(&cache);
+        self.cache = Some(cache);
         self
     }
 
@@ -960,11 +935,24 @@ impl PgMonitorEvaluator {
         self
     }
 
-    /// Wires Valkey's compact probe verdict caching ([`ValkeyProbeVerdictStore`]).
-    pub fn with_valkey(mut self, client: ValkeyClient) -> Self {
+    /// Wires Valkey's compact probe verdict caching ([`ValkeyProbeVerdictStore`]), and what the
+    /// servers know of each other's entries in the lists of metrics.
+    pub fn with_valkey(mut self, valkey: ValkeyCacheBackend) -> Self {
+        let client = valkey.client().clone();
         self.verdict_store = Some(Arc::new(ValkeyProbeVerdictStore::new(client.clone())));
         self.valkey_client = Some(client);
+        self.metric_list = self.metric_list.with_valkey(valkey);
         self
+    }
+
+    /// What writes records with their hooks, as a person's writes are.
+    pub(crate) fn service(&self) -> &PgService {
+        self.records.service()
+    }
+
+    /// The projects' lists of the metrics that checks and polls store.
+    pub(crate) fn metric_list(&self) -> &MetricList {
+        &self.metric_list
     }
 
     pub(crate) fn is_billing_enabled(&self) -> bool {
@@ -1225,10 +1213,8 @@ impl PgMonitorEvaluator {
     /// Applies one probe's check (Node's `ProbeMonitorResponse`, as the probe
     /// sent it) to its monitor, at `now`.
     ///
-    /// Orders checks per `(monitor_id, probe_id)` by `monitoredAt`/`checkedAt`
-    /// (`MonitorProbeResultOrder`, `#14433`): if a newer result from the same
-    /// probe was seen while waiting for (or failing to acquire) the per-monitor
-    /// lock, the stale check is dropped cleanly instead of reverting the monitor.
+    /// It is dropped when a newer one of the same probe came in before it was its turn
+    /// (see `result_order`).
     pub async fn evaluate_probe_response(
         &self,
         response: &Value,
@@ -1236,60 +1222,23 @@ impl PgMonitorEvaluator {
     ) -> Result<Evaluation, EvaluationError> {
         let monitor_id = id_in(response, "monitorId")
             .ok_or(EvaluationError::Refused(refusals::MONITOR_NOT_FOUND))?;
-        let probe_id = id_in(response, "probeId");
-        let checked_at_ms = parse_payload_timestamp(
-            response
-                .get("monitoredAt")
-                .or_else(|| response.get("checkedAt")),
-        )
-        .map(|dt| dt.timestamp_millis());
-        if let (Some(pid), Some(ts)) = (probe_id, checked_at_ms) {
-            self.probe_result_order.record(monitor_id, pid, ts).await;
+        let result = ProbeResult::of_check(monitor_id, response, now);
+        if let Some(result) = &result {
+            self.probe_result_order.record(result, now).await;
         }
-        let guard = match self.hold_lock(monitor_id).await {
-            Ok(guard) => guard,
-            Err(EvaluationError::Locked(msg)) => {
-                if let (Some(pid), Some(ts)) = (probe_id, checked_at_ms) {
-                    if self
-                        .probe_result_order
-                        .is_superseded(monitor_id, pid, ts)
-                        .await
-                    {
-                        tracing::debug!(
-                            monitor_id = %monitor_id,
-                            probe_id = %pid,
-                            checked_at_ms = ts,
-                            "dropping stale probe response superseded while waiting for lock"
-                        );
-                        return Ok(Evaluation {
-                            monitor_id: monitor_id.to_string(),
-                            ..Evaluation::default()
-                        });
-                    }
-                }
-                return Err(EvaluationError::Locked(msg));
-            }
-            Err(err) => return Err(err),
-        };
-        if let (Some(pid), Some(ts)) = (probe_id, checked_at_ms) {
-            if self
-                .probe_result_order
-                .is_superseded(monitor_id, pid, ts)
-                .await
-            {
+        let guard = self.hold_lock(monitor_id).await;
+        if matches!(guard, Ok(_) | Err(EvaluationError::Locked(_)))
+            && self.is_old_result(result.as_ref(), now).await
+        {
+            if let Ok(guard) = guard {
                 guard.release().await;
-                tracing::debug!(
-                    monitor_id = %monitor_id,
-                    probe_id = %pid,
-                    checked_at_ms = ts,
-                    "dropping stale probe response superseded after acquiring lock"
-                );
-                return Ok(Evaluation {
-                    monitor_id: monitor_id.to_string(),
-                    ..Evaluation::default()
-                });
             }
+            return Ok(Evaluation {
+                monitor_id: monitor_id.to_string(),
+                ..Evaluation::default()
+            });
         }
+        let guard = guard?;
         let evaluated = self.evaluate_held(monitor_id, response, now, &guard).await;
         guard.release().await;
         evaluated
@@ -1313,14 +1262,20 @@ impl PgMonitorEvaluator {
     ) -> Result<Value, EvaluationError> {
         let mut monitor_steps = monitor_steps.clone();
         read_criteria_values(&mut monitor_steps);
-        let Some(step) = find_step_to_judge(&monitor_steps, step_id) else {
-            return Ok(json!({
+        let judges_nothing = |summary: MonitorEvaluationSummary| {
+            json!({
                 "criteriaMetId": Value::Null,
                 "rootCause": Value::Null,
                 "monitorStatusId": Value::Null,
                 "perSeriesMode": false,
-                "evaluationSummary": MonitorEvaluationSummary::new(now).to_json_value(),
-            }));
+                "evaluationSummary": summary.to_json_value(),
+            })
+        };
+        if says_nothing(response) {
+            return Ok(judges_nothing(summary_of(response, now)));
+        }
+        let Some(step) = find_step_to_judge(&monitor_steps, step_id) else {
+            return Ok(judges_nothing(MonitorEvaluationSummary::new(now)));
         };
         let async_ctx = AsyncJudgeContext {
             monitor: JudgedMonitor {
@@ -1510,12 +1465,23 @@ impl PgMonitorEvaluator {
 }
 
 mod every_email;
+pub use every_email::REPLY_MEMORY_NAMESPACE;
+mod given_up;
 mod held;
 mod helpers;
+mod kept_status;
+mod not_judged;
 mod opening;
+mod result_order;
 mod verdict;
+mod without_ping;
 
+mod hashed_addresses;
+use hashed_addresses::HashingProjects;
+pub(crate) use hashed_addresses::{HashedAddresses, LookedFor};
 use helpers::*;
+use result_order::{ProbeResult, ProbeResultOrder};
+use without_ping::{says_nothing, summary_of};
 
 #[cfg(test)]
 mod silent_window_tests {
@@ -1572,30 +1538,6 @@ mod silent_window_tests {
             "Network Device",
             &json!({ "snmpTrapResponse": { "oid": "1.3.6.1.4.1.9" } })
         ));
-    }
-
-    #[tokio::test]
-    async fn probe_result_order_tracker_drops_older_checks_from_same_probe() {
-        let tracker = ProbeResultOrderTracker::new();
-        let monitor_id = Uuid::new_v4();
-        let probe_a = Uuid::new_v4();
-        let probe_b = Uuid::new_v4();
-
-        tracker.record(monitor_id, probe_a, 1_000).await;
-        assert!(!tracker.is_superseded(monitor_id, probe_a, 1_000).await);
-
-        // Newer check arrives from same probe -> older check is superseded!
-        tracker.record(monitor_id, probe_a, 2_000).await;
-        assert!(tracker.is_superseded(monitor_id, probe_a, 1_000).await);
-        assert!(!tracker.is_superseded(monitor_id, probe_a, 2_000).await);
-
-        // Older check recording later must not lower the watermark.
-        tracker.record(monitor_id, probe_a, 1_500).await;
-        assert!(tracker.is_superseded(monitor_id, probe_a, 1_500).await);
-        assert!(!tracker.is_superseded(monitor_id, probe_a, 2_000).await);
-
-        // Independent probe is unaffected.
-        assert!(!tracker.is_superseded(monitor_id, probe_b, 500).await);
     }
 
     #[test]

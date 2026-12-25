@@ -35,12 +35,14 @@ use ou_domain_core::openstack_notice_writer::{
 };
 use ou_domain_core::openstack_reach::openstack_scoped_rules::{self, ScopedRulesMatch};
 use ou_domain_core::openstack_reach::AlertContext;
+use ou_jobs::{JobError, PgJobQueue};
 use ou_markdown::OPENSTACK_REACH_HEADING;
 use ou_workers::monitor_resources::{
     configured_resources, device_id_for_monitor, linked_resources, resolve_many_series,
     series_resources, ResolvedResources, ResourceKind,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
 use std::cmp::Ordering;
@@ -79,7 +81,8 @@ impl Default for RecordEvidence<'_> {
 }
 
 /// An incident or an alert, with the names Node gives its tables and texts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum RecordKind {
     Incident,
     Alert,
@@ -231,6 +234,47 @@ pub enum RecordsError {
     Database(#[from] sqlx::Error),
     #[error("The monitor's incidents and alerts could not be written: {0}")]
     Write(#[from] DbError),
+    /// The incidents and alerts that wait to be written ([`waiting`]).
+    #[error("The monitor's incidents and alerts that wait to be opened could not be read or written: {0}")]
+    Waiting(#[from] JobError),
+}
+
+impl RecordsError {
+    /// Whether the same may go through a moment later.
+    pub(crate) fn may_pass(&self) -> bool {
+        match self {
+            Self::NoResolvedState => false,
+            Self::Database(error) => ou_jobs::may_pass(error),
+            Self::Write(error) => write_may_pass(error),
+            Self::Waiting(error) => error.may_pass(),
+        }
+    }
+
+    /// It, as the people of the monitor read it. What a database says of its failure is for the
+    /// log of the server.
+    pub(crate) fn in_words(&self) -> String {
+        match self {
+            Self::NoResolvedState => self.to_string(),
+            Self::Write(error) if !write_may_pass(error) => error.to_string(),
+            Self::Database(_) | Self::Write(_) | Self::Waiting(_) => {
+                "The database of OneUptime failed. The server's own log says what went wrong."
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// Whether a write that failed may go through a moment later. A [`DbError::Database`] says no
+/// more than that PostgreSQL failed: most of them pass.
+pub(crate) const fn write_may_pass(error: &DbError) -> bool {
+    matches!(
+        error,
+        DbError::Database(_)
+            | DbError::ServiceUnavailable(_)
+            | DbError::QueryTimeout(_)
+            | DbError::Conflict(_)
+            | DbError::TooManyRequests(_)
+    )
 }
 
 /// A project's incident or alert state, as Node reads one for its order.
@@ -302,15 +346,33 @@ pub(crate) fn steps_of_row(row: &sqlx::postgres::PgRow) -> Result<Value, sqlx::E
     Ok(steps)
 }
 
+/// The IDs of the steps.
+pub(crate) fn step_ids(steps: &Value) -> HashSet<String> {
+    items(steps.pointer("/value/monitorStepsInstanceArray"))
+        .iter()
+        .filter_map(|step| stored_id(step.pointer("/value/id")))
+        .collect()
+}
+
 /// Every criteria of every step (`MonitorAutoResolveTemplates.getCriteriaInstances`).
 pub fn criteria_of_steps(steps: &Value) -> Vec<&Map<String, Value>> {
     items(steps.pointer("/value/monitorStepsInstanceArray"))
         .iter()
-        .flat_map(|step| {
-            items(step.pointer("/value/monitorCriteria/value/monitorCriteriaInstanceArray"))
-        })
-        .filter_map(|criteria| criteria.get("value").and_then(Value::as_object))
+        .filter_map(|step| step.get("value").and_then(Value::as_object))
+        .flat_map(criteria_of_step)
         .collect()
+}
+
+/// Every criteria of one step.
+pub(crate) fn criteria_of_step(
+    step: &Map<String, Value>,
+) -> impl Iterator<Item = &Map<String, Value>> {
+    let criteria = step
+        .get("monitorCriteria")
+        .and_then(|criteria| criteria.pointer("/value/monitorCriteriaInstanceArray"));
+    items(criteria)
+        .iter()
+        .filter_map(|criteria| criteria.get("value").and_then(Value::as_object))
 }
 
 /// The templates each criteria resolves its records with when it is no
@@ -574,6 +636,9 @@ pub struct MonitorRecordResources<'a> {
     /// Pre-resolved resources of breaching series in this evaluation, keyed by canonical
     /// series labels (`SeriesResourcesOfEvaluation.resolved`, #15517).
     series_resolved: Mutex<HashMap<String, ResolvedResources>>,
+    /// The exceptions that the texts of the records being opened can place
+    /// ([`NamedExceptions`]). Only an Exceptions monitor has some.
+    exceptions: Mutex<Vec<Json>>,
 }
 
 impl<'a> MonitorRecordResources<'a> {
@@ -583,6 +648,15 @@ impl<'a> MonitorRecordResources<'a> {
             monitor_steps,
             ..Self::default()
         }
+    }
+
+    /// Has the records that are opened next say these exceptions.
+    pub(crate) fn name_exceptions(&self, exceptions: Vec<Json>) {
+        *self.exceptions.lock() = exceptions;
+    }
+
+    fn exceptions(&self) -> Vec<Json> {
+        self.exceptions.lock().clone()
     }
 
     /// The monitor's steps, as the evaluation read them.
@@ -872,20 +946,29 @@ fn open_record(row: &sqlx::postgres::PgRow) -> Result<OpenRecord, sqlx::Error> {
     })
 }
 
+mod named_exceptions;
+pub(crate) use named_exceptions::NamedExceptions;
+
 mod cloud_parents;
 mod data_alerts;
 mod emails;
 mod formatting;
+mod message;
 mod series_pass;
 mod series_rollup;
 mod store;
+mod waiting;
 
 use cloud_parents::SeriesOfParents;
 pub(crate) use emails::{EmailRecord, EmailRecords};
 use formatting::*;
+pub(crate) use message::MessageKey;
 pub(crate) use series_pass::{OwnRecords, RecordToOpen, SeriesToOpen};
+pub(crate) use series_rollup::name_of_series;
 pub(crate) use store::read_project_states;
 pub use store::MonitorRecords;
+use waiting::{is_written, NewRecord};
+pub(crate) use waiting::{WaitingRecord, WAITING_RECORDS_QUEUE};
 
 #[cfg(test)]
 mod tests {

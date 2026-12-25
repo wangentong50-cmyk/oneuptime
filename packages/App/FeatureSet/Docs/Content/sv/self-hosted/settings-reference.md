@@ -297,7 +297,6 @@ På Kubernetes visas en inställning som är satt olika för olika delar av OneU
 | `CLICKHOUSE_BACKGROUND_MAX_RESULT_ROWS` |  | text |  |  | npm start / helm upgrade |
 | `CLICKHOUSE_BACKGROUND_MAX_ROWS_TO_READ` |  | text |  |  | npm start / helm upgrade |
 | `CLICKHOUSE_CLUSTER_NAME` |  | text | `oneuptime` |  | npm start / helm upgrade |
-| `CLICKHOUSE_CONNECT_NON_FATAL` |  | text |  |  | npm start / helm upgrade |
 | `CLICKHOUSE_DISTRIBUTED_DDL_TASK_TIMEOUT_SECONDS` | How long an ON CLUSTER statement of the migrations waits for every ClickHouse host, in seconds (distributed_ddl_task_timeout): 0 queues it and answers at once, a negative number sets no limit on the server. Unset, ClickHouse's own 180. | a whole number |  |  | npm start / helm upgrade |
 | `CLICKHOUSE_EXPORT_MAX_BYTES_TO_READ` |  | text |  |  | npm start / helm upgrade |
 | `CLICKHOUSE_EXPORT_MAX_RESULT_ROWS` |  | text |  |  | npm start / helm upgrade |
@@ -325,6 +324,8 @@ På Kubernetes visas en inställning som är satt olika för olika delar av OneU
 | `CLICKHOUSE_TLS_KEY` |  | a secret |  | `externalClickhouse.tls.key` | npm start / helm upgrade |
 | `DATABASE_CONNECTION_MAX_LIFETIME_MS` | How old a PostgreSQL connection the server uses may be before it is replaced; 0 keeps it. | a whole number of milliseconds, 0 or more | `600000` |  | npm start / helm upgrade |
 | `DATABASE_CONNECTION_TIMEOUT_MS` |  | a whole number of milliseconds, 1 or more | `5000` |  | npm start / helm upgrade |
+| `DATABASE_DIRECT_HOST` | PostgreSQL's own address, when DATABASE_HOST is a connection pooler that hands out its connections by transaction: queue workers hear of new jobs there, on one connection a process, and migrations hold their locks there. Unset behind such a pooler, each job starts up to 10 seconds late, and the log says so. The PgBouncer that OneUptime brings needs none. | text |  | `externalPostgres.direct.host` | npm start / helm upgrade |
+| `DATABASE_DIRECT_PORT` | The port of DATABASE_DIRECT_HOST; unset, 5432. Set alone, another port of DATABASE_HOST, such as the one a pooler hands out whole sessions on. | a whole number |  | `externalPostgres.direct.port` | npm start / helm upgrade |
 | `DATABASE_DISABLE_JIT` | The server asks PostgreSQL for jit = off, so a short query does not pay to be compiled. false leaves PostgreSQL its own setting. | true or false | `true` |  | npm start / helm upgrade |
 | `DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS` | How long a transaction of the server may sit idle before PostgreSQL ends its session (idle_in_transaction_session_timeout); 0, no limit. | a whole number of milliseconds, 0 or more | `60000` |  | npm start / helm upgrade |
 | `DATABASE_IDLE_SESSION_TIMEOUT_MS` | How long a connection of the server may sit idle before PostgreSQL closes it (idle_session_timeout, PostgreSQL 14 or later); keep it above DATABASE_IDLE_TIMEOUT_MS. The queue's listeners and the sessions that hold a job's lock keep theirs open. 0, no limit. | a whole number of milliseconds, 0 or more | `300000` |  | npm start / helm upgrade |
@@ -840,7 +841,7 @@ På Kubernetes visas en inställning som är satt olika för olika delar av OneU
 | `SUBSCRIBER_NOTIFICATION_SEND_CONCURRENCY` |  | text |  |  | npm start / helm upgrade |
 | `TELEMETRY_ASYNC_INSERT_BUSY_TIMEOUT_MS` |  | a whole number of milliseconds, 1 or more | `1000` |  | npm start / helm upgrade |
 | `TELEMETRY_ASYNC_INSERT_MAX_DATA_SIZE_BYTES` |  | a whole number, 1 or more | `104857600` |  | npm start / helm upgrade |
-| `TELEMETRY_DECODE_MAX_INFLIGHT_BYTES` | Per-pod ceiling in bytes on concurrently decoded in-flight OTLP payloads. | a whole number, 1 or more | `268435456` |  | npm start / helm upgrade |
+| `TELEMETRY_DECODE_MAX_INFLIGHT_BYTES` | How many bytes the telemetry requests that one pod reads at the same time may take in memory, with the records in them. A request that does not fit waits its turn. | a whole number, 1 or more | `268435456` |  | npm start / helm upgrade |
 | `TELEMETRY_FANIN_MAX_BATCH_BYTES` | Estimated byte ceiling per ClickHouse fan-in batch, paired with TELEMETRY_FANIN_MAX_BATCH_ROWS. | a whole number, 1 or more | `33554432` | `app.telemetryFanInMaxBatchBytes`, `worker.telemetryFanInMaxBatchBytes`, `telemetryWriter.telemetryFanInMaxBatchBytes` | npm start / helm upgrade |
 | `TELEMETRY_FANIN_MAX_PENDING_BYTES` | Estimated byte cap for buffered and in-flight fan-in rows per container: ingestion waits once it is reached. | a whole number, 1 or more | `134217728` | `app.telemetryFanInMaxPendingBytes`, `worker.telemetryFanInMaxPendingBytes`, `telemetryWriter.telemetryFanInMaxPendingBytes` | npm start / helm upgrade |
 | `TELEMETRY_LOG_EXCEPTION_EXTRACTION_ENABLED` |  | true or false | `true` |  | npm start / helm upgrade |
@@ -887,7 +888,7 @@ På Kubernetes visas en inställning som är satt olika för olika delar av OneU
 | `ENABLE_PROFILING_FOR_RUNNER` |  | true or false |  | `globalRunner.enableProfiling` | npm start / helm upgrade |
 | `ENABLE_QUEUE_DASHBOARD` | Queue Dashboard When enabled, exposes the queue inspector UI at `/worker/inspect/queue/<QUEUE_DASHBOARD_SECRET>`. | true or false | `false` | `queueDashboard.enabled` | npm start / helm upgrade |
 | `QUEUE_DASHBOARD_SECRET` |  | a secret |  | `queueDashboard.secret` | npm start / helm upgrade |
-| `DATASTORE_BOOT_WAIT_TIMEOUT_MS` | How long the server waits for PostgreSQL, Valkey and ClickHouse as it starts before it exits. Unset, as long as they take. | a whole number of milliseconds, more than 0 |  |  | npm start / helm upgrade |
+| `DATASTORE_BOOT_WAIT_TIMEOUT_MS` | How long the server waits for PostgreSQL as it starts before it exits. Unset, as long as it takes. It gives Valkey 5 seconds of that time and ClickHouse 15 at most, then starts without the one that does not answer. | a whole number of milliseconds, more than 0 |  |  | npm start / helm upgrade |
 | `GRACEFUL_SHUTDOWN_HANDLER_TIMEOUT_MS` | How long one part of the shutdown (the open HTTP connections, the OTLP/gRPC and MQTT listeners) may take, from 1 to 120 seconds and never past GRACEFUL_SHUTDOWN_OVERALL_TIMEOUT_MS. | a whole number of milliseconds, 1000 to 120000 | `5000` |  | npm start / helm upgrade |
 | `OPENTELEMETRY_TRACE_PROPAGATION_HOSTS` | Extra comma-separated internal hostnames that outgoing requests may carry W3C traceparent headers to when trace export is active. | text |  |  | npm start / helm upgrade |
 
@@ -1099,7 +1100,7 @@ På Kubernetes visas en inställning som är satt olika för olika delar av OneU
 | `PORT` | The port a service listens on inside its container. OneUptime sets it for each service: ONEUPTIME_HTTP_PORT is the port OneUptime is published on. | text |  |  | npm start / helm upgrade |
 | `PROBE_INGEST_URL` |  | text |  |  | npm start / helm upgrade |
 | `RUN_DATABASE_MIGRATIONS_ON_BOOT` |  | true or false | `true` |  | npm start / helm upgrade |
-| `TELEMETRY_WAL_HANDOFF_URL` | Where a pod hands the telemetry its write-ahead log still holds as it stops, when ClickHouse did not take it (#14872): the Kubernetes Service of its own Deployment, whose other pods keep it in their logs and write it to ClickHouse. The Helm chart sets it on the app's and the ingest's pods; Docker Compose keeps the log on a volume instead (TELEMETRY_WAL_DIR). | an address |  |  | npm start / helm upgrade |
+| `TELEMETRY_WAL_HANDOFF_URL` | Where a pod hands the telemetry its write-ahead log still holds as it stops, when ClickHouse did not take it (#14872): the Kubernetes Service of pods that take telemetry, which keep it in their logs and write it to ClickHouse. The Helm chart sets it on the app's, the ingest's and the workers' pods; Docker Compose keeps the log on a volume instead (TELEMETRY_WAL_DIR). | an address |  |  | npm start / helm upgrade |
 | `UPDATE_CHANNEL` | The release channel the update check offers releases of (#12895): Docker Compose sets it to APP_TAG, the chart to updateCheck.channel. | text |  | `updateCheck.channel` | npm start / helm upgrade |
 
 ## Families of names
@@ -1135,6 +1136,7 @@ Nothing reads these any more, so they do nothing: delete them where you set them
 | `AVERAGE_SPAN_ROW_SIZE_IN_BYTES` | OneUptime meters span usage from ClickHouse's own size of each span, so there is no average to set. | `billing.telemetry.averageSpanRowSizeInBytes` | 18.7.0 |
 | `CALL_PROVIDER` | OneUptime takes the call provider from GLOBAL_CALL_PROVIDER, or else from the Call and SMS settings in the Admin Dashboard. |  | 18.7.0 |
 | `CLICKHOUSE_COMPRESSION_RESPONSE` | OneUptime does not ask ClickHouse to compress its answers, so there is nothing to turn off. |  | 18.7.0 |
+| `CLICKHOUSE_CONNECT_NON_FATAL` | OneUptime always starts without ClickHouse when it does not answer, and uses it as soon as it does, so there is nothing to switch. |  | 18.7.0 |
 | `CLICKHOUSE_INSERT_JSON_COMPACT` | OneUptime sends rows to ClickHouse as JSONEachRow, the format this setting switched back to, so there is nothing to switch. |  | 18.7.0 |
 | `CRITICAL_WORKER_NODE_MAX_HEAP_MB` | OneUptime's services run no Node.js any more, so there is no heap to size. | `criticalWorker.nodeMaxHeapMb` | 18.7.0 |
 | `DATABASE_QUEUE_JOB_CONNECTION_TIMEOUT_MS` | A job waits for a PostgreSQL connection as long as a request does: DATABASE_CONNECTION_TIMEOUT_MS sets both. |  | 18.7.0 |

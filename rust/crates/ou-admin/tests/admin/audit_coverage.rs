@@ -60,6 +60,8 @@ use ou_db_pg::enterprise_features::{
 use ou_db_pg::ReplicaReads;
 use ou_http_kit::cluster_key::{encode_cluster_key_header_value, CLUSTER_KEY_HEADER};
 use ou_jobs::{EnqueueJob, PgJobQueue};
+use ou_runtime::testing::PrintedLog;
+use ou_runtime::{build_runtime_router, RuntimeState};
 use ou_security::{
     ClientIpResolver, ClusterKeyAuthorization, InMemoryRateLimitStore, WrongClusterKeyLimit,
 };
@@ -71,6 +73,7 @@ use tower::ServiceExt as _;
 use url::Url;
 use uuid::Uuid;
 
+use crate::record_service::record_service;
 use crate::support::{
     cluster_key, cluster_key_gate, manual_clock, seed_master_admin, NoRows, StandInDomains,
 };
@@ -253,12 +256,12 @@ struct StubTestEmail {
 
 #[async_trait]
 impl ServerTestEmail for StubTestEmail {
-    async fn send_test_email(&self, to: &str) -> Value {
+    async fn send_test_email(&self, to: &str) -> Result<Value, String> {
         let mut ans = self.answer.clone();
         if let Some(obj) = ans.as_object_mut() {
             obj.entry("to".to_string()).or_insert_with(|| json!(to));
         }
-        ans
+        Ok(ans)
     }
 }
 
@@ -790,6 +793,36 @@ async fn backup_run_host_checks_and_disconnected_routes_cover_validation_and_err
     .await?;
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
 
+    Ok(())
+}
+
+/// The page gives the administrator a reference: the log has its line, which says what failed.
+#[tokio::test]
+async fn self_monitoring_without_a_database_says_so_in_the_log_under_its_reference() -> TestResult {
+    let (auth, auth_hdr) = master_auth(Uuid::new_v4(), None)?;
+    let server = RuntimeState::new("api", "OneUptime", "18.8.0", "sha");
+    server.gate().open();
+    let pages = build_admin_router(state_without_pg().with_auth_resolver(auth));
+    let router = build_runtime_router(server, pages);
+    let headers = [
+        ("authorization", auth_hdr.as_str()),
+        ("x-request-id", "1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d"),
+    ];
+    let turned_on = json!({ "enabled": true });
+    for (method, sent) in [(Method::GET, None), (Method::POST, Some(turned_on))] {
+        let log = PrintedLog::default();
+        let listening = log.listen(None);
+        let path = "/api/admin/self-monitoring";
+        let (status, body) = req_json(&router, method.clone(), path, &headers, sent).await?;
+        drop(listening);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["reference"], "1a2b3c4d");
+        let line = format!(
+            " ERROR [ref 1a2b3c4d] {method} {path} was answered 500: this server has no database"
+        );
+        let lines = log.lines();
+        assert!(lines.iter().any(|said| said.ends_with(&line)), "{lines:?}");
+    }
     Ok(())
 }
 
@@ -1561,6 +1594,7 @@ async fn self_monitoring_and_support_bundle_probes_cover_live_records() -> TestR
     let (auth, auth_hdr) = master_auth(master_id, Some("sess-sm"))?;
     let sm_router = build_admin_router(
         state_with_pg(pool.clone(), EncryptionSecrets::new("enc-secret", None))
+            .with_record_service(record_service(&pool, "enc-secret")?)
             .with_auth_resolver(auth),
     );
     let hdr = [("authorization", auth_hdr.as_str())];

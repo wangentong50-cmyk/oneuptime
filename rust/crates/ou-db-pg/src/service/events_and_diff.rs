@@ -10,10 +10,12 @@ use crate::metadata::{
 };
 use crate::props::{DatabaseRequestType, DbError, InteractionProps};
 use crate::query::{is_virtual_column, unwrap_typed_wire_scalar, ScopedQueryBranch};
+use crate::record_actor::is_decided_by_server;
 use crate::relation_id;
 use crate::rule_emptied_limits;
 use crate::stored_boolean::to_stored_boolean;
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
+use ou_config::each_once;
 use ou_schema_ir::{PgColumnDescriptor, PgRelationDescriptor, PgTableDescriptor};
 use ou_wire::with_signed_year;
 use serde_json::{json, Map, Value};
@@ -641,25 +643,6 @@ impl PgService {
             .await;
     }
 
-    /// Tells open pages that the row `id` of `table` changed (Node's `onTriggerRealtime`), for a
-    /// write OneUptime made with a statement of its own: what shows the row reads it again. For
-    /// once the write is committed, and only when it changed the row; an update through this
-    /// service tells them itself.
-    pub async fn tell_open_pages_of_update(
-        &self,
-        table: &PgTableDescriptor,
-        id: Uuid,
-        project_id: Uuid,
-    ) {
-        self.emit_realtime(
-            table,
-            DatabaseRequestType::Update,
-            &id.to_string(),
-            Some(project_id.to_string()),
-        )
-        .await;
-    }
-
     /// `emit_realtime`, with what the realtime emitter decided before the write about who could
     /// read its rows then (`decide_before_update`, `decide_before_delete`), if it decided
     /// anything.
@@ -739,7 +722,8 @@ impl PgService {
 /// itself (root) or a master admin, names its project only by the tenant column, which the
 /// request's project stamps. TypeORM stores a relation over a column it joins on in place of the
 /// column, so the tenant relation (`project: {"_id": ...}`) is refused when it names another
-/// project, and otherwise taken out of the write, on a create and on an update alike.
+/// project, and otherwise taken out of the write, on a create and on an update alike. Words that
+/// are no id name no project: the API reference's examples send `project: "Example project"`.
 pub(super) fn enforce_tenant_relation_matches_scalar(
     table: &PgTableDescriptor,
     data: &mut Map<String, Value>,
@@ -759,7 +743,9 @@ pub(super) fn enforce_tenant_relation_matches_scalar(
     let Some((relation, sent, tenant_id)) = held else {
         return Ok(());
     };
-    if relation_id::read(sent).is_some_and(|id| id != tenant_id) {
+    if relation_id::read(sent)
+        .is_some_and(|id| id != tenant_id && Uuid::try_parse(id.trim()).is_ok())
+    {
         return Err(DbError::BadData(format!(
             "The {} relation does not belong to this project.",
             relation.property_name
@@ -784,7 +770,8 @@ fn is_single_relation(relation: &PgRelationDescriptor) -> bool {
 /// the reference the row will hold.
 ///
 /// A relation over a column only OneUptime writes (`createdByUser`) fills nothing, but on a write
-/// OneUptime makes itself or a master admin's, which write such columns: a create takes it out
+/// OneUptime makes itself, or a master admin's of a column that does not say who did something,
+/// which write such columns: a create takes it out
 /// and returns its name, for the fields the create leaves out, as Node takes out both names of
 /// such a column (`ColumnsOnlyOneUptimeWrites`, `UserAttribution`); an update leaves it unwritten.
 /// The names taken out join `fields_left_out`, each once.
@@ -795,7 +782,8 @@ pub(super) fn fill_id_columns_from_relations(
     request: DatabaseRequestType,
     fields_left_out: &mut Vec<String>,
 ) {
-    let writes_server_owned = props.is_root || props.is_master_admin;
+    let writes_server_owned =
+        |column: &str| props.is_root || (props.is_master_admin && !is_decided_by_server(column));
     // Each single relation the write names: its name, the column it joins on, what was sent.
     let named: Vec<_> = table
         .relations()
@@ -819,7 +807,7 @@ pub(super) fn fill_id_columns_from_relations(
             DatabaseRequestType::Create => is_server_owned_on_create(column),
             _ => is_server_owned_on_update(table, column),
         };
-        if server_owned && !writes_server_owned {
+        if server_owned && !writes_server_owned(id_column) {
             if request == DatabaseRequestType::Create {
                 data.remove(relation);
                 if !fields_left_out.iter().any(|left_out| left_out == relation) {
@@ -1213,13 +1201,6 @@ fn to_finite_f64(value: &Value) -> Option<f64> {
 pub(super) fn extract_m2m_writes(
     table: &PgTableDescriptor,
     data: &mut PgRow,
-) -> Result<Vec<M2mWrite>, DbError> {
-    extract_m2m_writes_with_names(table, data).map(|(writes, _)| writes)
-}
-
-pub(super) fn extract_m2m_writes_with_names(
-    table: &PgTableDescriptor,
-    data: &mut PgRow,
 ) -> Result<(Vec<M2mWrite>, Vec<String>), DbError> {
     let mut writes = Vec::new();
     let mut names = Vec::new();
@@ -1232,24 +1213,27 @@ pub(super) fn extract_m2m_writes_with_names(
         let Some(val) = data.remove(rname) else {
             continue;
         };
+        // A list of nothing is an empty one.
+        let val = if val.is_null() {
+            Value::Array(Vec::new())
+        } else {
+            val
+        };
         let arr = val.as_array().ok_or_else(|| {
             DbError::BadData(format!(
                 "Relation '{rname}' on {} must be an array of IDs.",
                 table.singular_name
             ))
         })?;
-        let mut target_ids = Vec::with_capacity(arr.len());
-        for item in arr {
-            let uid = extract_list_entry_id(item).ok_or_else(|| {
+        let ids = arr.iter().map(|item| {
+            extract_list_entry_id(item).ok_or_else(|| {
                 DbError::BadData(format!(
                     "Invalid ID inside relation '{rname}' on {}.",
                     table.singular_name
                 ))
-            })?;
-            if !target_ids.contains(&uid) {
-                target_ids.push(uid);
-            }
-        }
+            })
+        });
+        let target_ids = each_once(ids.collect::<Result<Vec<Uuid>, DbError>>()?);
         if let Some(jt) = rel.join_table {
             let (src_col, dst_col) = join_table_columns(table, rel);
             writes.push(M2mWrite {
@@ -1736,6 +1720,18 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         assert!(announced.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn many_ids_of_a_relation_are_read_in_a_time_in_line_with_their_number(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let monitor = find_table("Monitor").ok_or("Monitor")?;
+        let ids = ou_testkit::very_many_ids();
+        let twice = [ids.as_slice(), &[ids[0].clone()]].concat();
+        let mut patch = obj(json!({ "labels": twice }));
+        let (writes, _) = extract_m2m_writes(monitor, &mut patch)?;
+        assert_eq!(writes[0].target_ids.len(), ids.len());
         Ok(())
     }
 }

@@ -10,9 +10,12 @@ pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod regexp;
+mod regexp_automaton;
 pub mod regexp_backtrack;
-pub mod regexp_case;
+mod regexp_case;
+mod regexp_class;
 mod regexp_linear;
+pub mod source;
 pub mod utf16;
 pub mod value;
 
@@ -20,10 +23,13 @@ use crate::error::SandboxError;
 use crate::host::HostRuntime;
 use crate::js::eval::Evaluator;
 use crate::js::parser::parse_program;
-use serde_json::Value;
+use ou_config::js_json;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::error::Elapsed;
+use tokio::time::Instant;
 
 /// Native stack of the thread each script runs on (`128 MiB`). The
 /// interpreter recurses on the native stack (statements, expressions, calls,
@@ -39,6 +45,10 @@ pub const INTERPRETER_STACK_BYTES: usize = 128 * 1024 * 1024;
 /// caller waits no longer for the script's thread, whatever it is doing.
 pub const DEADLINE_GRACE_MS: u64 = 5_000;
 
+/// How soon at most a caller looks again whether a script still waits for
+/// memory (`250 ms`).
+const LOOK_AGAIN: Duration = Duration::from_millis(250);
+
 /// Parses and executes `code` inside `host`, enforcing wall-clock timeout,
 /// instruction fuel, memory budget, and timer cancellation.
 ///
@@ -49,19 +59,19 @@ pub const DEADLINE_GRACE_MS: u64 = 5_000;
 /// plus `DEADLINE_GRACE_MS`, whatever the script's thread is doing.
 pub async fn execute_js(
     code: &str,
-    args: &Value,
+    args: &js_json::JsValue,
     host: Arc<HostRuntime>,
-) -> Result<Option<Value>, SandboxError> {
+) -> Result<Option<js_json::JsValue>, SandboxError> {
     execute_js_on_stack(code, args, host, INTERPRETER_STACK_BYTES).await
 }
 
 async fn execute_js_on_stack(
     code: &str,
-    args: &Value,
+    args: &js_json::JsValue,
     host: Arc<HostRuntime>,
     stack_bytes: usize,
-) -> Result<Option<Value>, SandboxError> {
-    let (done, outcome) = oneshot::channel();
+) -> Result<Option<js_json::JsValue>, SandboxError> {
+    let (done, mut outcome) = oneshot::channel();
     let code = code.to_string();
     let args = args.clone();
     let thread_host = Arc::clone(&host);
@@ -84,25 +94,59 @@ async fn execute_js_on_stack(
             let _ = done.send(result);
         })
         .map_err(interpreter_unavailable)?;
+    let _caller = Caller(Arc::clone(&host));
+    let started = Instant::now();
     let grace = Duration::from_millis(host.timeout_ms.saturating_add(DEADLINE_GRACE_MS));
-    match tokio::time::timeout(grace, outcome).await {
-        Ok(result) => result.unwrap_or_else(interpreter_lost),
-        Err(_) => Err(host.overall_timeout()),
+    loop {
+        let waited = host.memory.waited();
+        let until = (started + grace + waited).max(Instant::now() + LOOK_AGAIN);
+        match tokio::time::timeout_at(until, &mut outcome).await {
+            Ok(result) => return result.unwrap_or_else(interpreter_lost),
+            // Meanwhile it waited for memory, or still does.
+            Err(_) if host.memory.waited() > waited => {}
+            Err(_) => return Err(host.overall_timeout()),
+        }
+    }
+}
+
+/// Does `work` until its `deadline`, which moves on while the script waits for
+/// memory: that is not its time.
+pub(crate) async fn by_deadline<T>(
+    deadline: impl Fn() -> std::time::Instant,
+    work: impl Future<Output = T>,
+) -> Result<T, Elapsed> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        let until = deadline();
+        match tokio::time::timeout_at(until.into(), &mut work).await {
+            Err(_) if deadline() > until => {}
+            done => return done,
+        }
+    }
+}
+
+/// Whoever waits for a script's result. Once gone, the script waits for no
+/// memory any more.
+struct Caller(Arc<HostRuntime>);
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        self.0.memory.give_up();
     }
 }
 
 async fn run_script(
     code: &str,
-    args: &Value,
+    args: &js_json::JsValue,
     host: Arc<HostRuntime>,
-) -> Result<Option<Value>, SandboxError> {
+) -> Result<Option<js_json::JsValue>, SandboxError> {
     let _tracking = heap::track_on_this_thread(Arc::clone(&host.memory));
-    let stmts = parse_program(code)?;
+    let code = parse_program(code)?;
     let evaluator = Evaluator::new(Arc::clone(&host));
     let root_env = evaluator.create_root_env(args)?;
-    let deadline = tokio::time::Instant::from_std(host.deadline);
 
-    let res = tokio::time::timeout_at(deadline, evaluator.run_program(&stmts, root_env)).await;
+    let program = evaluator.run_program(&code.body, root_env);
+    let res = by_deadline(|| host.deadline(), program).await;
     evaluator.cancel_all_timers();
 
     let outcome = match res {
@@ -136,7 +180,9 @@ fn interpreter_unavailable(err: std::io::Error) -> SandboxError {
 }
 
 /// The script's thread ended without an answer (it can only have panicked).
-fn interpreter_lost(_: oneshot::error::RecvError) -> Result<Option<Value>, SandboxError> {
+fn interpreter_lost(
+    _: oneshot::error::RecvError,
+) -> Result<Option<js_json::JsValue>, SandboxError> {
     Err(SandboxError::EngineStopped)
 }
 
@@ -159,18 +205,20 @@ mod tests {
     #[tokio::test]
     async fn a_thread_that_cannot_start_fails_the_run() {
         // No system gives a thread a stack of a pebibyte.
-        let refused = execute_js_on_stack("return 1;", &Value::Null, host(1_000), 1 << 50).await;
+        let refused =
+            execute_js_on_stack("return 1;", &js_json::JsValue::Null, host(1_000), 1 << 50).await;
         assert!(matches!(
             refused,
             Err(SandboxError::RuntimeError(ref message)) if message.starts_with("The script could not be started: ")
         ));
-        let started = execute_js_on_stack("return 1;", &Value::Null, host(1_000), 1 << 20).await;
-        assert_eq!(started, Ok(Some(Value::from(1))));
+        let started =
+            execute_js_on_stack("return 1;", &js_json::JsValue::Null, host(1_000), 1 << 20).await;
+        assert_eq!(started, Ok(Some(js_json::JsValue::Number(1.0))));
     }
 
     #[test]
     fn a_thread_that_ends_without_an_answer_fails_the_run() {
-        let (done, outcome) = oneshot::channel::<Result<Option<Value>, SandboxError>>();
+        let (done, outcome) = oneshot::channel::<Result<Option<js_json::JsValue>, SandboxError>>();
         drop(done);
         let lost = outcome.blocking_recv().unwrap_or_else(interpreter_lost);
         assert_eq!(lost, Err(SandboxError::EngineStopped));

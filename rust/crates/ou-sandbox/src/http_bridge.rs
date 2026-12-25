@@ -10,8 +10,8 @@ use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use ou_http_kit::{
-    BodyBudget, CertificateCheck, OutboundTarget, PinnedRequest, PinnedRequestError, RetryConfig,
-    SsrfPolicy, TlsOptions, TrustRoots,
+    given_up_after, BodyBudget, BodyMemory, CertificateCheck, OutboundTarget, PinnedRequest,
+    PinnedRequestError, RetryConfig, SsrfPolicy, TlsOptions, TrustRoots,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ use std::fmt::Debug;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// Maximum cumulative HTTP request bytes per sandbox execution (`10 MiB`).
@@ -146,13 +146,17 @@ pub struct HttpBridgeRequest {
     pub timeout_ms: u64,
     /// Maximum remaining response bytes allowed for this call.
     pub max_response_bytes: usize,
-    /// Optional TLS verification flag from `httpsAgent` (`true` by default).
-    pub reject_unauthorized: bool,
+    /// Whether the server's certificate is checked (`rejectUnauthorized`), if the `httpsAgent`
+    /// says so.
+    pub reject_unauthorized: Option<bool>,
     /// Optional TLS configuration extracted from `httpsAgent` (`ca`, `cert`,
     /// `key`, `pfx`, `passphrase`, `ciphers`, `minVersion`, `maxVersion`,
     /// `secureProtocol`, `honorCipherOrder`, `ALPNProtocols`, `servername`).
     #[serde(default)]
     pub tls_options: AgentTlsOptions,
+    /// How long the server's addresses may take in all, in milliseconds: as long as the script
+    /// waits for the request.
+    pub connect_within_ms: u64,
 }
 
 /// Bounded HTTP response returned to sandboxed code, as it came: the script's
@@ -393,6 +397,7 @@ impl HttpBridge for PinnedHttpBridge {
         request: HttpBridgeRequest,
         budget: &BodyBudget,
     ) -> Result<HttpBridgeAnswer, SandboxError> {
+        let began = Instant::now();
         // The URL in VMRunner's words, then its target, as VMHttpBridge
         // checks them before axios sends anything; then the method, as
         // Node's http module checks it.
@@ -443,10 +448,11 @@ impl HttpBridge for PinnedHttpBridge {
             max_response_bytes: request.max_response_bytes,
         };
         // `rejectUnauthorized: false` turns the certificate check off for this
-        // request only.
+        // request only. An agent that says nothing leaves it to the installation.
         let certificate_check = match request.reject_unauthorized {
-            true => CertificateCheck::Required,
-            false => CertificateCheck::Skipped,
+            None => CertificateCheck::of_process(),
+            Some(true) => CertificateCheck::Required,
+            Some(false) => CertificateCheck::Skipped,
         };
         let pinned = PinnedRequest {
             method,
@@ -460,9 +466,10 @@ impl HttpBridge for PinnedHttpBridge {
 
         // Never through a proxy, as VMHttpBridge's own agents never are: a proxy
         // would look the name up again, past the addresses checked above (#13957).
-        let sent = pinned
-            .send_direct_trusting(&self.policy, &retry, &self.trust_roots, Some(budget))
-            .await;
+        let sending =
+            pinned.send_direct_trusting(&self.policy, &retry, &self.trust_roots, Some(budget));
+        let left = Duration::from_millis(request.connect_within_ms).saturating_sub(began.elapsed());
+        let sent = given_up_after(left, sending).await;
         let (status, headers, body, failure) = match sent {
             Ok(response) => {
                 let body = Vec::from(response.body);
@@ -701,7 +708,7 @@ fn is_axios_absolute_url(url: &str) -> bool {
 
 /// Validates and sanitizes an `axios` config JSON object, as `VMHttpBridge`
 /// takes one: it strips the keys that would hook or steer the request,
-/// extracts headers, params, timeout and TLS agent options, and reads
+/// extracts headers, timeout and TLS agent options, and reads
 /// `validateStatus` and the byte limits.
 ///
 /// A script cannot hand a function across (the caller refuses one before
@@ -715,10 +722,9 @@ pub fn validate_and_strip_config(
 ) -> Result<SanitizedAxiosConfig, SandboxError> {
     let mut sanitized = SanitizedAxiosConfig {
         headers: BTreeMap::new(),
-        query_params: Vec::new(),
         timeout_ms: None,
         timeout_text: String::new(),
-        reject_unauthorized: true,
+        reject_unauthorized: None,
         tls_options: AgentTlsOptions::default(),
         accepts_every_status: false,
         max_content_length: MAX_HTTP_RESPONSE_BYTES,
@@ -808,17 +814,11 @@ pub fn validate_and_strip_config(
         .entry("user-agent".to_owned())
         .or_insert_with(|| "axios/1.20.0".to_owned());
 
-    if let Some(params) = map.get("params").and_then(Value::as_object) {
-        for (k, v) in params {
-            flatten_query_param(k, v, &mut sanitized.query_params);
-        }
-    }
-
     // axios reads a truthy `timeout` as `parseInt` of its text: one that is
     // no number fails there, a negative one fails Node's `setTimeout`, and 0
     // sets none.
     if let Some(given) = map.get("timeout").filter(|given| json_is_truthy(given)) {
-        let text = JsValue::from_json(given).to_js_string();
+        let text = JsValue::from_json(&given.into()).to_js_string();
         let ms = parse_int(&text, Some(&JsValue::Number(10.0)));
         if ms.is_nan() {
             return Err(SandboxError::HttpError(
@@ -844,8 +844,10 @@ pub fn validate_and_strip_config(
         .get("httpsAgent")
         .filter(|agent| agent.get("__agentType") == Some(&json!("__https_agent__")))
         .and_then(|agent| agent.get("options"));
-    sanitized.reject_unauthorized =
-        agent_options.and_then(|options| options.get("rejectUnauthorized")) != Some(&json!(false));
+    // Any value but `false` asks for the check, as in Node's `tls.connect`.
+    sanitized.reject_unauthorized = agent_options
+        .and_then(|options| options.get("rejectUnauthorized"))
+        .map(|asked| asked != &json!(false));
     if let Some(opts) = agent_options.and_then(Value::as_object) {
         sanitized.tls_options = extract_agent_tls_options(opts);
     }
@@ -994,34 +996,51 @@ fn value_to_header_string(val: &Value) -> Option<String> {
     }
 }
 
-/// Recursively serializes axios `params` objects and arrays in axios 1.x bracket notation
-/// (`ids[]=1&ids[]=2`, `filter[status]=open`, `#14459` Finding 3).
-fn flatten_query_param(prefix: &str, val: &Value, out: &mut Vec<(String, String)>) {
-    match val {
+/// What the `params` of an axios config add to its address, in the bracket notation of axios 1.x
+/// (`ids[]=1&ids[]=2`, `filter[status]=open`, `#14459` Finding 3). Counted in `budget`.
+pub(crate) fn query_of_config(
+    config: Option<&Map<String, Value>>,
+    budget: &HttpBudgetTracker,
+) -> Result<Vec<(String, String)>, SandboxError> {
+    let mut query = Vec::new();
+    let params = config.and_then(|config| config.get("params")?.as_object());
+    for (name, value) in params.into_iter().flatten() {
+        flatten_query_param(&mut name.clone(), value, budget, &mut query)?;
+    }
+    Ok(query)
+}
+
+/// Adds the values of `value` to `query`, each under `name` and its own way in `value`.
+fn flatten_query_param(
+    name: &mut String,
+    value: &Value,
+    budget: &HttpBudgetTracker,
+    query: &mut Vec<(String, String)>,
+) -> Result<(), SandboxError> {
+    let outer = name.len();
+    match value {
         Value::Null => {}
-        Value::String(s) => out.push((prefix.to_owned(), s.clone())),
-        Value::Number(n) => out.push((prefix.to_owned(), n.to_string())),
-        Value::Bool(b) => out.push((prefix.to_owned(), b.to_string())),
         Value::Array(items) => {
-            let arr_key = format!("{prefix}[]");
+            name.push_str("[]");
             for item in items {
-                match item {
-                    Value::Object(_) | Value::Array(_) => flatten_query_param(&arr_key, item, out),
-                    other => {
-                        if let Some(s) = value_to_header_string(other) {
-                            out.push((arr_key.clone(), s));
-                        }
-                    }
-                }
+                flatten_query_param(name, item, budget, query)?;
             }
         }
         Value::Object(map) => {
-            for (k, v) in map {
-                let nested_key = format!("{prefix}[{k}]");
-                flatten_query_param(&nested_key, v, out);
+            for (key, item) in map {
+                name.extend(["[", key, "]"]);
+                flatten_query_param(name, item, budget, query)?;
+                name.truncate(outer);
             }
         }
+        Value::String(_) | Value::Number(_) | Value::Bool(_) => {
+            let text = value_to_header_string(value).unwrap_or_default();
+            budget.send_field(name, &text)?;
+            query.push((name.clone(), text));
+        }
     }
+    name.truncate(outer);
+    Ok(())
 }
 
 /// A number as Node's range errors print it: an integer past 2^32 with its
@@ -1066,14 +1085,12 @@ fn effective_byte_limit(configured: Option<&Value>, security_limit: usize) -> us
 pub struct SanitizedAxiosConfig {
     /// Request headers.
     pub headers: BTreeMap<String, String>,
-    /// Query parameters appended to the effective URL.
-    pub query_params: Vec<(String, String)>,
     /// Optional request timeout in milliseconds.
     pub timeout_ms: Option<u64>,
     /// The timeout as the script gave it, as axios names it in its error.
     pub timeout_text: String,
-    /// Whether TLS certificate verification is enforced.
-    pub reject_unauthorized: bool,
+    /// Whether the server's certificate is checked, if the script's agent says so.
+    pub reject_unauthorized: Option<bool>,
     /// Per-request TLS options extracted from `httpsAgent.options`.
     pub tls_options: AgentTlsOptions,
     /// Whether every status resolves: `validateStatus` given as a falsy value
@@ -1147,6 +1164,7 @@ pub struct HttpBudgetTracker {
     max_url_bytes: usize,
     max_pending_requests: usize,
     used_request_bytes: Mutex<usize>,
+    fields: BodyBudget,
     answers: BodyBudget,
     in_flight: AtomicUsize,
 }
@@ -1178,9 +1196,16 @@ impl HttpBudgetTracker {
             max_url_bytes,
             max_pending_requests,
             used_request_bytes: Mutex::new(0),
+            fields: BodyBudget::new(max_request_bytes),
             answers: BodyBudget::new(max_response_bytes),
             in_flight: AtomicUsize::new(0),
         }
+    }
+
+    /// Has `memory` count the answers while they are read.
+    pub(crate) fn held_in(mut self, memory: Arc<dyn BodyMemory>) -> Self {
+        self.answers = self.answers.held_in(memory);
+        self
     }
 
     /// Counts `call` against the run's limits as VMRunner does, and takes a
@@ -1251,6 +1276,19 @@ impl HttpBudgetTracker {
             }
             _ => Ok(guard),
         }
+    }
+
+    /// Counts a field of a request's address or form as it is sent: the name of a list or an
+    /// object goes with each value in it. The fields of the run's requests may hold as much
+    /// together as what the script gives for them.
+    pub(crate) fn send_field(&self, name: &str, value: &str) -> Result<(), SandboxError> {
+        if self.fields.take(name.len().saturating_add(value.len())) {
+            return Ok(());
+        }
+        Err(SandboxError::HttpError(format!(
+            "The params and forms of a script's requests may hold {} MB together. The name of a list or an object is sent again with each value in it.",
+            self.max_request_bytes / (1024 * 1024)
+        )))
     }
 
     /// What the run's answers may still bring together.
@@ -1333,7 +1371,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn pem_byte_alpn_and_nested_query_param_helpers_handle_all_shapes() {
+    fn pem_byte_alpn_and_nested_query_param_helpers_handle_all_shapes() -> Result<(), SandboxError>
+    {
         assert_eq!(extract_pem_list(&Value::Null), None);
         assert_eq!(extract_pem_list(&json!([])), None);
         assert_eq!(extract_pem_list(&json!(42)), None);
@@ -1391,14 +1430,12 @@ mod tests {
         assert!(try_as_byte_vec(&[]).is_none());
         assert!(try_as_byte_vec(&[json!(256)]).is_none());
 
-        let mut pairs = Vec::new();
-        flatten_query_param(
-            "filter",
-            &json!([{ "k": "v" }, [1, 2], "s", null, true]),
-            &mut pairs,
-        );
+        let config = json!({ "params": {
+            "filter": [{ "k": "v" }, [1, 2], "s", null, true],
+        }});
+        let query = query_of_config(config.as_object(), &HttpBudgetTracker::default())?;
         assert_eq!(
-            pairs,
+            query,
             vec![
                 ("filter[][k]".to_string(), "v".to_string()),
                 ("filter[][]".to_string(), "1".to_string()),
@@ -1407,5 +1444,6 @@ mod tests {
                 ("filter[]".to_string(), "true".to_string()),
             ]
         );
+        Ok(())
     }
 }

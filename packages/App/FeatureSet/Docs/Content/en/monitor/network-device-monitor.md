@@ -780,7 +780,7 @@ Reach for one when:
 
 Two things to know before running one:
 
-- The probe needs a runtime that permits ICMP. The sweep pings with `fping`, one process for thousands of addresses, and gives each address the two echoes a second apart that `ping` would. When `fping` is missing or fails, it runs the operating system's `ping` once per address instead, which costs the probe more CPU. Either way the probe container needs the `NET_RAW` capability. OneUptime's own deployments have it: `docker-compose.base.yml` and the Helm chart's `probeContainerSecurityContext` add `NET_RAW`, and the probe image installs `fping` and `iputils-ping`. A failure here usually means a hardened Kubernetes `securityContext` dropped `NET_RAW`, or a custom probe image left out both `fping` and `ping`. An ICMP scan then has nothing left to try, so it fails with a message that says so, rather than reporting an empty range. If ping stops working partway through, the scan keeps the hosts it already confirmed and says the range was not fully checked.
+- The probe needs a runtime that permits ICMP. The sweep pings with `fping`, one process for thousands of addresses, and gives each address the two echoes a second apart that `ping` would. When `fping` is missing or fails, it runs the operating system's `ping` once per address instead, which costs the probe more CPU. `fping` needs the `NET_RAW` capability; `ping` needs it or a `net.ipv4.ping_group_range` that includes the probe's user. OneUptime's own deployments have it: `docker-compose.base.yml` and the Helm chart's `probeContainerSecurityContext` add `NET_RAW`, and the probe image installs `fping` and `iputils-ping`. A failure here usually means a hardened Kubernetes `securityContext` dropped `NET_RAW`, or a custom probe image left out both `fping` and `ping`. An ICMP scan then has nothing left to try, so it fails with a message that says so, rather than reporting an empty range. If ping stops working partway through, the scan keeps the hosts it already confirmed and says the range was not fully checked.
 - Everything it finds imports as a probe-polled device with no credentials, pinged by the scan's probe from its first poll. Add credentials, on the device or as a profile on it or its site, whenever you have them, and the probe starts walking the device too.
 
 An ICMP scan finds only hosts that answer ICMP echo. Hosts that drop ping (Windows hosts by default, and often management VLANs) stay invisible to it even when they answer SNMP. An SNMP scan covers that case: when its ping pass finds no SNMP responder at all, it goes back and asks the silent addresses over SNMP as well. So if you expect managed devices in a range and an ICMP scan comes back empty, change its **Scan method** to **SNMP**.
@@ -952,7 +952,7 @@ After adding the pack, pick severities and on-call policies for each criteria as
 
 ## SNMP Traps
 
-Polling catches a problem on the next poll; traps catch it in seconds. Every probe runs an SNMP trap receiver that takes v1, v2c and v3 traps and informs and forwards them to OneUptime. It acknowledges every inform, so the device stops sending it again.
+Polling catches a problem on the next poll; traps catch it in seconds. Every probe runs an SNMP trap receiver that takes v1, v2c and v3 traps and informs and forwards them to OneUptime. It acknowledges each inform it takes, so the device stops sending it again.
 
 ```mermaid title="From a trap to an incident"
 flowchart TB
@@ -978,6 +978,8 @@ The receiver is on by default and listens on UDP 162. Configure it on the probe 
 | `PROBE_SNMP_TRAP_RATE_LIMIT_PER_MINUTE` | How many traps it forwards per minute before dropping the rest. | `300` |
 | `PROBE_SNMP_ENGINE_ID` | The probe's SNMPv3 engine ID, in hex (5 to 32 octets). Set it only to keep the engine ID of a receiver this probe replaces. | Derived from the probe's ID |
 
+The limit is for all devices together. Once it is spent, a device that sent less than a tenth of it still gets its traps through, up to as many again for all such devices, so one noisy device does not silence the others. The probe drops the rest and logs how many, and which address sent the most. It does not acknowledge an inform that it drops, so the device sends it again.
+
 With host networking, which every setup on the [Custom Probes](/docs/probe/custom-probe) page uses, the probe takes traps at the host's own address. Without it, publish the UDP port so traps can reach it:
 
 ```bash
@@ -986,7 +988,7 @@ docker run ... -p 162:162/udp oneuptime/probe
 
 Outside Docker, a port below 1024 needs elevated privileges: run the probe with them, or set `PROBE_SNMP_TRAP_RECEIVER_PORT` to a port above 1024 and send your devices' traps there. A failed bind is logged and never affects polling. The probe's page names a port it cannot open, and the probe tries again every 30 seconds.
 
-`probe-1`, the probe a self-hosted OneUptime runs with Docker Compose, uses the server's own network and has no privilege for port 162. Set `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` in `config.env`, run `npm start`, and send your devices' traps to port 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` turns its trap receiver off.
+`probe-1`, the probe a self-hosted OneUptime runs with Docker Compose, uses the server's own network and takes traps on its port 162. When another program on the server holds that port, set `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` in `config.env`, run `npm start`, and send your devices' traps to port 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` turns its trap receiver off.
 
 Then point your devices' trap destination at the probe; on Cisco IOS, for example:
 

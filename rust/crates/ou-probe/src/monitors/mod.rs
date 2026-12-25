@@ -43,7 +43,7 @@ use crate::monitors::dns_monitor::{
 use crate::monitors::icmp_capability::{IcmpCapability, IcmpStatus};
 use crate::monitors::network::{
     check_port_with_resolver, query_ntp, sanitize_trace_route_hops, strip_ipv6_brackets,
-    HostResolver, NetworkPathMonitor, PinnedHostResolver, SystemResolver,
+    AlsoAnswers, HostResolver, NetworkPathMonitor, PinnedHostResolver, SystemResolver,
 };
 use crate::monitors::online_check::OnlineCheck;
 use crate::monitors::ping::{ping, PingCheck, PingProgram, PingTarget};
@@ -110,6 +110,11 @@ const DEFAULT_LOOKUP_RETRIES: u32 = 2;
 /// attempt says more ([`unreadable`]).
 const CHECK_NOT_READ: &str = "The probe could not read the answer to this check.";
 
+/// What a monitor's test says when this probe is itself offline, of which a scheduled check says
+/// nothing.
+const PROBE_OFFLINE: &str = "This probe cannot reach the internet at the moment, so it could not \
+                             check this. Pick another probe, then test again.";
+
 /// What a path trace says that the probe's own code failed in.
 const PATH_NOT_READ: &str = "The probe could not read the network path to this host.";
 
@@ -169,11 +174,7 @@ impl MonitorExecutor {
     /// Constructs a `MonitorExecutor` configured from `ProbeConfig`.
     pub fn from_config(config: &ProbeConfig) -> Self {
         revocation::cache::caches().set_max_mb(config.crl_cache_max_mb);
-        let ssrf_policy = SsrfPolicy {
-            allow_private_networks: config.allow_private_network_monitors,
-            opaque_errors: !config.allow_private_network_monitors,
-            ..SsrfPolicy::default()
-        };
+        let ssrf_policy = SsrfPolicy::egress(!config.allow_private_network_monitors);
         let registry_policy = SsrfPolicy {
             opaque_errors: ssrf_policy.opaque_errors && config.is_shared_probe(),
             ..ssrf_policy.clone()
@@ -242,6 +243,11 @@ impl MonitorExecutor {
     /// concurrency to `min(PROBE_SYNTHETIC_MONITOR_MAX_CONCURRENCY, runner_concurrency)`.
     pub async fn sync_browser_runner_concurrency(&self) -> Option<usize> {
         self.browser_runner.sync_runner_concurrency().await
+    }
+
+    /// How many synthetic checks the probe starts at once.
+    pub(crate) fn synthetic_checks_at_once(&self) -> usize {
+        self.browser_runner.checks_at_once()
     }
 
     /// Asks the browser runner how many runs it makes at once, and one that does not answer again
@@ -326,7 +332,7 @@ impl MonitorExecutor {
                 port,
                 timeout,
                 0,
-                None,
+                AlsoAnswers::Refusal,
             )
             .await;
             return crate::wire::PingMonitorResponse {
@@ -482,7 +488,7 @@ impl MonitorExecutor {
                 self.icmp.fallback_port(),
                 timeout,
                 0,
-                None,
+                AlsoAnswers::Refusal,
             )
             .await;
             let resolved_address = pinned_ip.map(|ip| ip.to_string());
@@ -530,24 +536,9 @@ impl MonitorExecutor {
         };
         match ping(&target, check).await {
             Some(out) => {
-                let avg = out
-                    .ping_response
-                    .as_ref()
-                    .and_then(|p| p.avg_round_trip_time_in_ms)
-                    .or(out.response_time_in_ms);
-                let loss = out.ping_response.as_ref().map(|p| p.packet_loss_percent);
+                let packets = out.statistics.as_ref();
                 let failure =
                     (!out.is_online && !out.failure_cause.is_empty()).then_some(out.failure_cause);
-                let packets_sent = out
-                    .ping_response
-                    .as_ref()
-                    .map(|p| p.packets_sent)
-                    .or(out.packets_sent);
-                let packets_received = out
-                    .ping_response
-                    .as_ref()
-                    .map(|p| p.packets_received)
-                    .or(out.packets_received);
                 let resolved_address = pinned_ip.map(|ip| ip.to_string());
                 let resolved_host = resolved_address
                     .as_ref()
@@ -555,15 +546,15 @@ impl MonitorExecutor {
                 (
                     DeviceReachabilityCheck {
                         is_online: out.is_online,
-                        avg_rtt_ms: avg,
-                        packet_loss_percent: loss,
+                        avg_rtt_ms: packets.and_then(|p| p.avg_round_trip_time_in_ms),
+                        packet_loss_percent: packets.map(|p| p.packet_loss_percent),
                         failure_cause: failure,
                         resolved_host,
                         resolved_address,
-                        packets_sent,
-                        packets_received,
+                        packets_sent: packets.map(|p| p.packets_sent),
+                        packets_received: packets.map(|p| p.packets_received),
                     },
-                    out.ping_response,
+                    out.statistics,
                 )
             }
             None => (
@@ -751,90 +742,70 @@ impl MonitorExecutor {
     }
 
     /// [`Self::execute_monitor_json`] for a check that must end within `limit`: the step that is
-    /// still running then has failed, and the steps after it wait for the next check.
+    /// still running then has failed, and the steps after it wait for the next check. Those of a
+    /// test, which is made once, have failed too.
     pub(crate) async fn execute_monitor_within(
         &self,
         limit: Option<CheckLimit>,
         monitor: &Value,
         probe_id: &str,
     ) -> Vec<ProbeMonitorResponse> {
-        let monitor_id = extract_id(monitor.get("_id").or_else(|| monitor.get("id")))
-            .unwrap_or_else(|| "unknown-monitor".to_string());
-        let project_id =
-            extract_id(monitor.get("projectId")).unwrap_or_else(|| "unknown-project".to_string());
-        // A monitor without a type is one the probe does not check.
-        let monitor_type = monitor
-            .get("monitorType")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-
-        let steps = monitor
-            .pointer("/monitorSteps/value/monitorStepsInstanceArray")
-            .or_else(|| monitor.pointer("/monitorSteps/monitorStepsInstanceArray"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let default_monitor_status_id = monitor
-            .pointer("/monitorSteps/value/defaultMonitorStatusId")
-            .or_else(|| monitor.pointer("/monitorSteps/defaultMonitorStatusId"))
-            .and_then(|v| extract_id(Some(v)));
-
+        let monitor = MonitorToCheck::of(monitor);
+        let monitor_type = monitor.monitor_type;
         let type_attribute = if monitor_type.is_empty() {
             "unknown"
         } else {
             monitor_type
         };
-        if steps.is_empty() {
+        if monitor.steps.is_empty() {
             metrics::MONITOR_CHECK_COUNT.add(
                 1.0,
                 &[("monitor.type", type_attribute), ("outcome", "no_step")],
             );
         }
 
-        let mut results = Vec::with_capacity(steps.len());
-        for step in &steps {
+        let is_test = limit.is_some_and(|limit| limit.is_of_a_test());
+        let mut results = Vec::with_capacity(monitor.steps.len());
+        for step in monitor.steps {
             // The step's time in its check's budget: what is left of it, and at least the
             // step's share, some kept for the traceroute a failed network check may take.
             check_budget::start_step(
-                steps.len(),
+                monitor.steps.len(),
                 PATH_TRACED_MONITOR_TYPES.contains(&monitor_type),
             );
-            let step_val = step.get("value").unwrap_or(step);
+            let (step, step_id) = step_and_id(step);
             // In a scheduled check, what the step checks: a failure of a public address may
             // be held while a self-hosted probe has lost the internet access it had.
-            probe_egress::start_step(|| CheckTarget::of(&monitor_id, monitor_type, step_val));
-            let step_id = extract_id(step_val.get("id")).unwrap_or_else(|| "step-0".to_string());
+            probe_egress::start_step(|| CheckTarget::of(&monitor.id, monitor_type, step));
             let started = Instant::now();
-            let meta = StepMeta {
-                monitor_type,
-                project_id: &project_id,
-                monitor_id: &monitor_id,
-                step_id: &step_id,
-                probe_id,
-                default_monitor_status_id: default_monitor_status_id.as_deref(),
-                limit,
-            };
+            let meta = monitor.step(&step_id, probe_id, limit);
             // An error in the code of one check fails that check, and ends no other.
-            let checked = unreadable::part(self.execute_step_with_meta(meta, step_val));
-            let what = format!("Monitor {monitor_id} ({monitor_type}), step {step_id}");
+            let checked = unreadable::part(self.execute_step_with_meta(meta, step));
+            let what = format!("Monitor {} ({monitor_type}), step {step_id}", monitor.id);
             let checked = unreadable::checking(what, checked);
             let checked = match limit {
                 Some(limit) => limit.wait_for_step(checked).await.ok_or(limit),
                 None => Ok(checked.await),
             };
-            let checked = match checked {
-                Ok(checked) => checked,
+            let has_ended = checked.is_ok();
+            let result = match checked {
+                Ok(checked) => {
+                    let outcome = checked.as_ref().map_or("error", outcome_of);
+                    record_check(type_attribute, outcome, started.elapsed());
+                    checked.unwrap_or_else(|| Some(failed_step(meta, step, CHECK_NOT_READ)))
+                }
                 Err(limit) => {
                     record_check(type_attribute, "timeout", started.elapsed());
-                    results.extend(self.step_not_ended(meta, step_val, limit).await);
-                    break;
+                    self.step_not_ended(meta, step, limit).await
                 }
             };
-            let outcome = checked.as_ref().map_or("error", outcome_of);
-            record_check(type_attribute, outcome, started.elapsed());
-            results.extend(
-                checked.unwrap_or_else(|| Some(failed_step(meta, step_val, CHECK_NOT_READ))),
-            );
+            // A scheduled check says nothing while this probe is itself offline. Whoever waits for
+            // a test is told.
+            results
+                .extend(result.or_else(|| is_test.then(|| failed_step(meta, step, PROBE_OFFLINE))));
+            if !has_ended && !is_test {
+                break;
+            }
         }
         results
     }
@@ -848,12 +819,15 @@ impl MonitorExecutor {
         limit: CheckLimit,
     ) -> Option<ProbeMonitorResponse> {
         let cause = limit.exceeded();
-        tracing::error!(
-            "Monitor {} ({}): {cause} Raise PROBE_MONITOR_CHECK_TIMEOUT_IN_MS if this monitor \
-             legitimately needs longer.",
-            meta.monitor_id,
-            meta.monitor_type,
-        );
+        // Whoever waits for a test reads it at the page.
+        if !limit.is_of_a_test() {
+            tracing::error!(
+                "Monitor {} ({}): {cause} Raise PROBE_MONITOR_CHECK_TIMEOUT_IN_MS if this monitor \
+                 legitimately needs longer.",
+                meta.monitor_id,
+                meta.monitor_type,
+            );
+        }
         if !self.online_check.can_probe_website_monitors().await {
             return None;
         }
@@ -904,6 +878,7 @@ impl MonitorExecutor {
         // failed one, else 60 seconds and the probe's PROBE_MONITOR_RETRY_LIMIT.
         let ctx = dispatch::StepExecCtx {
             monitor_type: meta.monitor_type,
+            project_id: meta.project_id,
             monitor_id: meta.monitor_id,
             step,
             default_monitor_status_id: meta.default_monitor_status_id,
@@ -938,6 +913,75 @@ impl MonitorExecutor {
         }
         Some(resp)
     }
+}
+
+/// A monitor to check, or to test, as the server hands it out.
+struct MonitorToCheck<'a> {
+    id: String,
+    project_id: String,
+    /// Empty for a monitor without a type, which the probe does not check.
+    monitor_type: &'a str,
+    default_monitor_status_id: Option<String>,
+    steps: &'a [Value],
+}
+
+impl<'a> MonitorToCheck<'a> {
+    fn of(monitor: &'a Value) -> Self {
+        let id = monitor.get("_id").or_else(|| monitor.get("id"));
+        let default_monitor_status_id = monitor
+            .pointer("/monitorSteps/value/defaultMonitorStatusId")
+            .or_else(|| monitor.pointer("/monitorSteps/defaultMonitorStatusId"));
+        Self {
+            id: extract_id(id).unwrap_or_else(|| "unknown-monitor".to_string()),
+            project_id: extract_id(monitor.get("projectId"))
+                .unwrap_or_else(|| "unknown-project".to_string()),
+            monitor_type: monitor
+                .get("monitorType")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            default_monitor_status_id: extract_id(default_monitor_status_id),
+            steps: steps_of(monitor),
+        }
+    }
+
+    /// What identifies its step `step_id`.
+    fn step<'b>(
+        &'b self,
+        step_id: &'b str,
+        probe_id: &'b str,
+        limit: Option<CheckLimit>,
+    ) -> StepMeta<'b> {
+        StepMeta {
+            monitor_type: self.monitor_type,
+            project_id: &self.project_id,
+            monitor_id: &self.id,
+            step_id,
+            probe_id,
+            default_monitor_status_id: self.default_monitor_status_id.as_deref(),
+            limit,
+        }
+    }
+}
+
+/// A step of a monitor without its wrapper, and its id.
+fn step_and_id(step: &Value) -> (&Value, String) {
+    let step = step.get("value").unwrap_or(step);
+    let id = extract_id(step.get("id")).unwrap_or_else(|| "step-0".to_string());
+    (step, id)
+}
+
+/// What the steps of `monitor` say when none of them could be checked, because of `cause`.
+pub(crate) fn not_checked(
+    monitor: &Value,
+    probe_id: &str,
+    cause: &str,
+) -> Vec<ProbeMonitorResponse> {
+    let monitor = MonitorToCheck::of(monitor);
+    let failed = |step| {
+        let (step, step_id) = step_and_id(step);
+        failed_step(monitor.step(&step_id, probe_id, None), step, cause)
+    };
+    monitor.steps.iter().map(failed).collect()
 }
 
 /// Metadata identifying the monitor step being executed.
@@ -1358,6 +1402,28 @@ fn parse_healthy_error_status_codes(value: Option<&Value>) -> Option<Vec<StatusC
     Some(ranges)
 }
 
+/// The steps of a monitor as OneUptime hands it out.
+fn steps_of(monitor: &Value) -> &[Value] {
+    monitor
+        .pointer("/monitorSteps/value/monitorStepsInstanceArray")
+        .or_else(|| monitor.pointer("/monitorSteps/monitorStepsInstanceArray"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The values of the secrets that OneUptime filled into the steps of `monitor`: it names them
+/// beside each step, for the probe to keep them out of its logs.
+pub(crate) fn secret_values_in(monitor: &Value) -> Vec<String> {
+    steps_of(monitor)
+        .iter()
+        .filter_map(|step| step.get("value").unwrap_or(step).get("secretValuesToHide"))
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
 fn extract_id(val: Option<&Value>) -> Option<String> {
     let v = val?;
     match v {
@@ -1691,8 +1757,8 @@ mod tests {
     };
     use crate::proxy_tunnel::tests::{FakeProxy, ProxyAnswer};
     use crate::test_support::{
-        dns_reply, fake_ping, joined, loopback_ssrf_policy, serve, write_script, FakeDns,
-        FakeResolver, TestCa, DNS_FLAG_AD, PING_ANSWERED, PING_UNANSWERED,
+        dns_reply, fake_ping, joined, loopback_ssrf_policy, saturated_listener, serve,
+        write_script, FakeDns, FakeResolver, TestCa, DNS_FLAG_AD, PING_ANSWERED, PING_UNANSWERED,
     };
     use crate::wire::PingFallbackCause;
     use async_trait::async_trait;
@@ -1714,6 +1780,7 @@ mod tests {
     use tokio::net::{TcpListener, UdpSocket};
     use tokio_rustls::TlsAcceptor;
 
+    mod older_servers;
     mod private_networks;
     mod unreadable_answers;
     mod words_of_failures;
@@ -2344,14 +2411,18 @@ mod tests {
     #[tokio::test]
     async fn a_ping_fallback_of_a_probe_that_cannot_connect_anywhere_reports_nothing() -> TestResult
     {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        let icmp = IcmpCapability::looking_at(Vec::new()).with_fallback_port(closed.port());
+        let (silent, _queued) = saturated_listener().await?;
+        let port = silent.local_addr()?.port();
+        let icmp = IcmpCapability::looking_at(Vec::new()).with_fallback_port(port);
         icmp.decide_at_start(&OnlineCheck::new(false, true, SsrfPolicy::default()))
             .await;
         let exec = executor()?
             .with_icmp_capability(icmp)
             .with_online_check(offline_check()?);
-        let step = json!({ "monitorDestination": { "_type": "IP", "value": "127.0.0.1" } });
+        let step = json!({
+            "monitorDestination": { "_type": "IP", "value": "127.0.0.1" },
+            "requestTimeoutInMs": 200, "retryCount": 0,
+        });
         let reported =
             Box::pin(exec.execute_step("Ping", "proj-1", "mon-1", "step-1", "probe-1", &step))
                 .await;
@@ -2540,14 +2611,29 @@ mod tests {
             .reason
             .starts_with("ICMP ping binary (/bin/ping) was not found."));
 
-        // A port that refuses: offline, with its attempts and why.
+        // A host that refuses the connection is up (#17751).
         drop(listener);
         let step = json!({
             "monitorDestination": { "_type": "IP", "value": "127.0.0.1" },
-            "retryCount": 1,
+            "requestTimeoutInMs": 200, "retryCount": 1,
         });
+        let res = run_step(&exec, "IP", step.clone()).await?;
+        assert_eq!(res.is_online, Some(true), "{}", res.failure_cause);
+        assert_eq!(res.total_attempts, Some(1));
+        assert!(res.response_time_in_ms.is_some());
+        assert!(res.request_failed_details.is_none() && res.network_path_trace.is_none());
+        assert!(res.ping_fallback.is_some());
+
+        // Of one that is silent the server hears that it was not pinged, and why it is silent.
+        let (silent, _queued) = saturated_listener().await?;
+        let port = silent.local_addr()?.port();
+        let icmp = IcmpCapability::looking_at(Vec::new()).with_fallback_port(port);
+        icmp.decide_at_start(&OnlineCheck::new(false, true, SsrfPolicy::default()))
+            .await;
+        let exec = executor()?.with_icmp_capability(icmp);
         let res = run_step(&exec, "IP", step).await?;
         assert_eq!(res.is_online, Some(false));
+        assert_eq!(res.is_timeout, Some(true));
         assert_eq!(res.total_attempts, Some(2));
         assert!(res.request_failed_details.is_some());
         assert!(res.ping_fallback.is_some());
@@ -2600,7 +2686,8 @@ mod tests {
         ca: &crate::test_support::TestCa,
         trusted_ca_file: Option<&str>,
     ) -> Result<Vec<(&'static str, Option<bool>)>, crate::test_support::BoxError> {
-        let (addr, server) = crate::test_support::serve_https(ca, "{}").await?;
+        let answer = r#"{"ldhName":"example.com"}"#;
+        let (addr, server) = crate::test_support::serve_https(ca, answer).await?;
         let env: Vec<(&str, &str)> = trusted_ca_file
             .map(|file| ("NODE_EXTRA_CA_CERTS", file))
             .into_iter()
@@ -2702,7 +2789,8 @@ mod tests {
         let file = dir.path().join("trusted.pem");
         std::fs::write(&file, ca.pem())?;
         let file = file.display().to_string();
-        let (server, task) = crate::test_support::serve_https(&ca, "{}").await?;
+        let answer = r#"{"ldhName":"example.com"}"#;
+        let (server, task) = crate::test_support::serve_https(&ca, answer).await?;
         let proxy = FakeProxy::start(server, ProxyAnswer::Opens, None).await?;
         let port = server.port();
         let exec = executor_with(&[
@@ -3317,14 +3405,17 @@ mod tests {
             json!({ "domainName": "missing.org", "lookupMethod": "RDAP" }),
         )
         .await?;
+        let not_registered = format!(
+            "The registry's RDAP service reports that this domain is not registered (HTTP 404 from http://{addr}/domain/missing.org)."
+        );
         assert_eq!(missing.is_online, Some(false));
-        assert_eq!(missing.failure_cause, "RDAP returned HTTP 404 Not Found");
+        assert_eq!(missing.failure_cause, not_registered);
         assert_eq!(missing.is_timeout, Some(false));
         assert_eq!(missing.total_attempts, Some(1));
         let domain = missing.domain_response.ok_or("missing domain response")?;
         assert!(!domain.is_online);
         assert_eq!(domain.domain_name, "missing.org");
-        assert_eq!(domain.failure_cause, "RDAP returned HTTP 404 Not Found");
+        assert_eq!(domain.failure_cause, not_registered);
         assert_eq!(domain.lookup_method, Some(DomainLookupMethod::Rdap));
         Ok(())
     }
@@ -3355,7 +3446,7 @@ mod tests {
         let (registry, visits) =
             counted_registry(http::StatusCode::SERVICE_UNAVAILABLE, Duration::ZERO).await?;
         let exec = executor()?
-            .with_rdap_base_url(registry)
+            .with_rdap_base_url(&registry)
             .with_whois_server(None);
         let started = std::time::Instant::now();
         let res = run_step(
@@ -3369,7 +3460,7 @@ mod tests {
         assert_eq!(res.is_online, Some(false));
         assert_eq!(
             res.failure_cause,
-            "RDAP returned HTTP 503 Service Unavailable"
+            format!("RDAP server returned HTTP 503 for {registry}example.com.")
         );
         assert_eq!(res.total_attempts, Some(2));
         let attempts = res.probe_attempts.ok_or("missing attempts")?;

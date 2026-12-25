@@ -10,14 +10,16 @@ use axum::Json;
 use chrono::{SecondsFormat, Utc};
 use ou_config::EnvSource;
 use ou_db_pg::PgService;
+use ou_markdown::FeedMarkdown;
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::chat_ai::teams_answer_project_cache_key;
+use crate::chat_answers::{pressed_button, ChatAnswer};
 use crate::chat_members::{
-    assert_may_create, connected_projects, create_as_member, member_for_record, read_as_member,
-    ChatRecordKind, ChatRefusal, ChatWorkspace,
+    assert_may_create, connected_projects, create_as_member, member_for_record, project_of_record,
+    read_as_member, ChatRecordKind, ChatRefusal, ChatWorkspace,
 };
 use crate::operator_slack::{
     ai_answer_feedback_text, is_teams_ai_feedback, post_operator_slack, read_teams_ai_feedback,
@@ -32,16 +34,26 @@ use crate::public_note_approval::{
 };
 use crate::remediation_approval::{build_remediation_approval_card, is_remediation_action};
 use crate::router::{answers, header_str, json_error, NotificationRouterState};
-use crate::teams::{build_adaptive_card_v15, MicrosoftTeamsClient, MicrosoftTeamsCloud};
+use crate::teams::{MicrosoftTeamsClient, MicrosoftTeamsCloud};
 use crate::workspace_app_health::MicrosoftTeamsIncomingOutcome;
 use crate::workspace_app_outcomes::{self};
 use crate::workspace_bot_posts::app_api_url;
 
 use super::workspace_common::*;
 
+mod card_project;
+mod commands;
+mod create;
+mod home;
 mod messages;
+mod page;
+mod place;
+mod questions;
+mod search;
+mod which_project;
 
 use messages::{take_teams_message, TeamsMessage};
+use place::TeamsPlace;
 
 /// What a press of a Microsoft Teams card's button sent: its action, its value, and what the
 /// card's inputs held (Node's `extractActionFromValue`). An `invoke` carries it in
@@ -157,8 +169,6 @@ fn teams_note_card(kind: ChatRecordKind, record_id: Uuid) -> Value {
 /// who could save what they type; or the note saved on the record as the member who pressed
 /// Submit, and what came of it.
 struct TeamsNoteAction<'a> {
-    workspace: ChatWorkspace<'a>,
-    teams_user_id: &'a str,
     target: (TeamsNoteStep, ChatRecordKind, &'static str),
     action_val: &'a str,
     press: &'a Map<String, Value>,
@@ -168,11 +178,10 @@ async fn answer_teams_note(
     state: &NotificationRouterState,
     pool: &PgPool,
     service: &PgService,
+    message: &TeamsMessage,
     action: TeamsNoteAction<'_>,
 ) -> Result<Value, ChatRefusal> {
     let TeamsNoteAction {
-        workspace,
-        teams_user_id,
         target: (step, kind, note_table),
         action_val,
         press,
@@ -195,8 +204,8 @@ async fn answer_teams_note(
     let member = member_for_record(
         pool,
         state.auth_resolver.as_deref(),
-        workspace,
-        teams_user_id,
+        message.workspace(),
+        message.sender_id(),
         kind,
         record_id,
         &action,
@@ -213,55 +222,94 @@ async fn answer_teams_note(
         }
         TeamsNoteStep::Submit => {
             create_as_member(service, &member, note_table, data, Map::new(), &action).await?;
-            Ok(teams_text_card("✅ Note added successfully."))
+            let saved = FeedMarkdown::as_markdown("✅ Note added successfully.");
+            Ok(message.answer_card(&ChatAnswer::of(saved)))
         }
     }
 }
 
-/// A card that says `text`, as Teams shows an answer to a press.
-fn teams_text_card(text: &str) -> Value {
-    build_adaptive_card_v15("OneUptime", text, &[], 28_000, true)
-}
-
-/// The card a press of a Microsoft Teams card's button is answered with, done as the member
-/// `teams_user_id` is in the record's project.
+/// Does what a press of a Microsoft Teams card's button asks, as the member who pressed it, and
+/// says which card answers it. None where the conversation itself was answered.
 async fn answer_teams_press(
-    state: &NotificationRouterState,
+    state: &Arc<NotificationRouterState>,
     pool: &PgPool,
     service: &PgService,
-    workspace: ChatWorkspace<'_>,
-    teams_user_id: &str,
+    message: &TeamsMessage,
     press: &Map<String, Value>,
-) -> Value {
+) -> Option<Value> {
     let action_id = teams_action_of(press).unwrap_or("");
-    let action_val = press
+    if action_id == which_project::CHOOSE_PROJECT {
+        which_project::chosen(state, message, press).await;
+        return None;
+    }
+    if let Some(asked) = commands::Asked::pressed(action_id, press) {
+        commands::answer(state, message, asked).await;
+        return None;
+    }
+    let pressed = card_of_press(state, pool, service, message, press).await;
+    let NotConnected { project_id } = match pressed {
+        Ok(card) => return Some(card),
+        Err(not_connected) => not_connected,
+    };
+    let refusal = ChatRefusal::NotConnected;
+    if let Some(place) = TeamsPlace::of(state, message).await {
+        let key = state.token_signing_key.as_deref();
+        let product_name = product_name_of(state);
+        let pressed = pressed_button(action_id, value_of_press(press), key, product_name);
+        if place.refuse(&refusal, &pressed, project_id).await {
+            return None;
+        }
+    }
+    let why = refusal.text(message.workspace());
+    Some(message.answer_card(&ChatAnswer::plain(&why)))
+}
+
+/// What OneUptime wrote on the button that was pressed.
+fn value_of_press(press: &Map<String, Value>) -> &str {
+    press
         .get("actionValue")
         .or_else(|| press.get("value"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+/// The card a press on a record, on a playbook's step or on a fix is answered with.
+async fn card_of_press(
+    state: &NotificationRouterState,
+    pool: &PgPool,
+    service: &PgService,
+    message: &TeamsMessage,
+    press: &Map<String, Value>,
+) -> Result<Value, NotConnected> {
+    let (workspace, teams_user_id) = (message.workspace(), message.sender_id());
+    let channel_id = Some(message.conversation_id());
+    let action_id = teams_action_of(press).unwrap_or("");
+    let action_val = value_of_press(press);
     if is_public_note_approval_action(action_id) {
         let reason = press
             .get(PUBLIC_NOTE_REJECT_REASON_FIELD)
             .and_then(Value::as_str);
-        return match press_public_note_approval(
+        let pressed = press_public_note_approval(
             state,
             pool,
-            service,
             PublicNoteApprovalPress {
                 workspace,
                 chat_user_id: teams_user_id,
+                channel_id,
                 action_id,
                 signed_value: action_val,
                 reject_reason: reason,
             },
         )
-        .await
-        {
-            PublicNoteApprovalPressed::Answer(answer) => teams_text_card(&answer),
+        .await?;
+        return Ok(match pressed {
+            PublicNoteApprovalPressed::Answer(answer) => {
+                message.answer_card(&ChatAnswer::of(answer))
+            }
             PublicNoteApprovalPressed::OpenRejectForm { signed_value, .. } => {
                 build_teams_reject_public_note_card(&signed_value)
             }
-        };
+        });
     }
     if is_remediation_action(action_id) {
         let pressed = press_remediation_approval(
@@ -269,14 +317,17 @@ async fn answer_teams_press(
             pool,
             workspace,
             teams_user_id,
+            channel_id,
             action_id,
             action_val,
         )
-        .await;
-        return match pressed {
-            RemediationPressed::Answer { markdown, .. } => teams_text_card(&markdown),
+        .await?;
+        return Ok(match pressed {
+            RemediationPressed::Answer { markdown, .. } => {
+                message.answer_card(&ChatAnswer::of(FeedMarkdown::as_markdown(&markdown)))
+            }
             RemediationPressed::Dialog { dialog, .. } => build_remediation_approval_card(&dialog),
-        };
+        });
     }
     if is_approval_action(action_id) {
         let ticked = teams_ticked_fields(&Value::Object(press.clone()));
@@ -286,54 +337,56 @@ async fn answer_teams_press(
             PlaybookApprovalPress {
                 workspace,
                 chat_user_id: teams_user_id,
+                channel_id,
                 action_id,
                 value: action_val,
                 ticked: &ticked,
                 pressed_in: PressedIn::MicrosoftTeams,
             },
         )
-        .await;
-        return match pressed {
+        .await?;
+        return Ok(match pressed {
             PlaybookPressed::Decided(answer) | PlaybookPressed::Refused(answer) => {
-                teams_text_card(&answer)
+                message.answer_card(&ChatAnswer::plain(&answer))
             }
             // Approve Some's card, in place of the one pressed, for whoever pressed.
             PlaybookPressed::Form(form) => approve_some_card(
                 &form,
                 state.token_signing_key.as_deref().unwrap_or_default(),
             ),
-        };
+        });
     }
-    if let Some(answer) = press_record_move(
-        state,
-        pool,
-        service,
+    let on_a_record = RecordPress {
         workspace,
-        teams_user_id,
+        chat_user_id: teams_user_id,
+        channel_id,
         action_id,
+        value: action_val,
+    };
+    if let Some(moved) = press_record_move(state, pool, service, on_a_record).await {
+        return moved.map(|answer| message.answer_card(&answer));
+    }
+    let Some(target) = teams_note_step(action_id) else {
+        let why = unknown_button(product_name_of(state));
+        return Ok(message.answer_card(&ChatAnswer::plain(&why)));
+    };
+    let note = TeamsNoteAction {
+        target,
         action_val,
-    )
-    .await
-    {
-        return teams_text_card(&answer);
+        press,
+    };
+    match answer_teams_note(state, pool, service, message, note).await {
+        Ok(card) => Ok(card),
+        Err(ChatRefusal::NotConnected) => {
+            let (_, kind, _) = target;
+            let project_id = match Uuid::try_parse(action_val.trim()) {
+                Ok(id) => project_of_record(pool, kind, id).await.unwrap_or_default(),
+                Err(_) => None,
+            };
+            Err(NotConnected { project_id })
+        }
+        Err(refusal) => Ok(message.answer_card(&ChatAnswer::plain(&refusal.text(workspace)))),
     }
-    if let Some(note) = teams_note_step(action_id) {
-        return answer_teams_note(
-            state,
-            pool,
-            service,
-            TeamsNoteAction {
-                workspace,
-                teams_user_id,
-                target: note,
-                action_val,
-                press,
-            },
-        )
-        .await
-        .unwrap_or_else(|refusal| teams_text_card(&refusal.text(workspace)));
-    }
-    teams_text_card(&format!("Unsupported action `{action_id}`."))
 }
 
 /// The token the bot posts with: the one the Bot Framework gives the server's Teams app, signed
@@ -359,40 +412,6 @@ async fn teams_reply_token(
         .teams_bot_token
         .clone()
         .filter(|token| !token.trim().is_empty())
-}
-
-/// Posts `card` in the conversation a Teams card's button was pressed in, as the bot: a press
-/// sent as a message is answered only by the bot's reply there (Node's `sendActivity`).
-async fn reply_in_teams(
-    state: &NotificationRouterState,
-    service_url: Option<&str>,
-    conversation_id: &str,
-    card: &Value,
-) {
-    let Some(teams) = state.teams_client.as_deref() else {
-        return;
-    };
-    if conversation_id.is_empty() {
-        return;
-    }
-    let Some(token) = teams_reply_token(state, teams).await else {
-        tracing::warn!("No Microsoft Teams bot token to answer a press of a card's button with.");
-        return;
-    };
-    let sent = match teams.service_url_of(service_url) {
-        Ok(service_url) => {
-            teams
-                .send_card(&service_url, conversation_id, &token, card, None)
-                .await
-        }
-        Err(error) => Err(error),
-    };
-    if let Err(error) = sent {
-        tracing::warn!(
-            error = %error,
-            "The answer to a press of a Microsoft Teams card's button was not posted."
-        );
-    }
 }
 
 /// The tenant an activity names: Teams writes it in its channel data, and on
@@ -754,7 +773,7 @@ fn tell_refused_token(
     let auth = auth.to_owned();
     let channel_id = channel_id.to_owned();
     let tenant_id = activity_tenant_id(activity);
-    tokio::spawn(async move {
+    ou_runtime::requests::spawn(async move {
         if let Some(outcome) = verifier.read_refusal(&auth, &channel_id, now).await {
             let _ = workspace_app_outcomes::microsoft_teams_incoming(outcome, tenant_id);
         }
@@ -984,10 +1003,10 @@ async fn remove_chat_from_bot_activity(pool: &PgPool, tenant_id: &str, activity:
 async fn handle_teams_conversation_update(
     state: &NotificationRouterState,
     pool: &PgPool,
-    tenant_id: &str,
-    activity: &Value,
-    service_url: Option<&str>,
+    message: &TeamsMessage,
 ) {
+    let (tenant_id, activity) = (message.tenant_id(), message.activity.as_ref());
+    let service_url = message.service_url();
     let event_type = activity
         .pointer("/channelData/eventType")
         .and_then(Value::as_str)
@@ -1038,6 +1057,9 @@ async fn handle_teams_conversation_update(
                     false,
                 )
                 .await;
+                if message.is_first_delivery(state).await {
+                    home::welcome(state, message).await;
+                }
             }
             if bot_removed {
                 remove_team_from_bot_activity(pool, tenant_id, activity).await;
@@ -1262,39 +1284,17 @@ pub(crate) async fn handle_microsoft_bot_messages(
             .into_response();
     };
 
-    let activity_type = activity.get("type").and_then(Value::as_str).unwrap_or("");
-    let service_url = activity
-        .get("serviceUrl")
-        .and_then(Value::as_str)
-        .or(claims.service_url.as_deref());
-    let tenant_id = activity
-        .pointer("/conversation/tenantId")
-        .or_else(|| activity.pointer("/channelData/tenant/id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let workspace = ChatWorkspace::MicrosoftTeams(tenant_id);
-    let conversation_id = activity
-        .pointer("/conversation/id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let teams_user_id = activity
-        .pointer("/from/aadObjectId")
-        .or_else(|| activity.pointer("/from/id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-
-    // The project the tenant is connected to, last first.
-    let project_id: Option<Uuid> = connected_projects(pool, workspace)
-        .await
-        .ok()
-        .and_then(|projects| projects.first().copied());
+    let message = TeamsMessage::read(pool, activity, claims.service_url.as_deref()).await;
+    let activity = message.activity.as_ref();
+    let service_url = message.service_url();
+    let (tenant_id, conversation_id) = (message.tenant_id(), message.conversation_id());
+    let teams_user_id = message.sender_id();
 
     // Capture personal 1:1 conversation ID for future Microsoft Teams DMs (`#14450` F8).
-    let conv_type = activity
-        .pointer("/conversation/conversationType")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if conv_type == "personal" && !conversation_id.is_empty() && !teams_user_id.is_empty() {
+    if message.conversation_type() == "personal"
+        && !conversation_id.is_empty()
+        && !teams_user_id.is_empty()
+    {
         let patch = json!({
             "personalConversationId": conversation_id,
             "serviceUrl": service_url
@@ -1315,9 +1315,9 @@ pub(crate) async fn handle_microsoft_bot_messages(
         .await;
     }
 
-    match activity_type {
+    match message.text_at("/type").unwrap_or_default() {
         "installationUpdate" => {
-            let action = activity.get("action").and_then(Value::as_str).unwrap_or("");
+            let action = message.text_at("/action").unwrap_or_default();
             if matches!(action, "add" | "add-upgrade") {
                 if let Some(surl) = service_url.map(str::trim).filter(|s| !s.is_empty()) {
                     update_tenant_service_url(pool, tenant_id, surl).await;
@@ -1326,7 +1326,7 @@ pub(crate) async fn handle_microsoft_bot_messages(
                     &state,
                     pool,
                     tenant_id,
-                    &activity,
+                    activity,
                     service_url,
                     false,
                 )
@@ -1335,46 +1335,45 @@ pub(crate) async fn handle_microsoft_bot_messages(
                     &state,
                     pool,
                     tenant_id,
-                    &activity,
+                    activity,
                     service_url,
                     false,
                 )
                 .await;
             } else if matches!(action, "remove" | "remove-upgrade") {
-                remove_team_from_bot_activity(pool, tenant_id, &activity).await;
-                remove_chat_from_bot_activity(pool, tenant_id, &activity).await;
+                remove_team_from_bot_activity(pool, tenant_id, activity).await;
+                remove_chat_from_bot_activity(pool, tenant_id, activity).await;
             }
         }
         "conversationUpdate" => {
-            handle_teams_conversation_update(&state, pool, tenant_id, &activity, service_url).await;
+            handle_teams_conversation_update(&state, pool, &message).await;
+        }
+        "invoke" if message.text_at("/name") == Some(search::SEARCH) => {
+            let found = search::search_answer(&state, pool, service, &message).await;
+            return (StatusCode::OK, Json(found)).into_response();
         }
         "invoke" => {
             let no_press = Map::new();
-            let press = teams_press_of(&activity).unwrap_or(&no_press);
-            let card =
-                answer_teams_press(&state, pool, service, workspace, teams_user_id, press).await;
+            let press = teams_press_of(activity).unwrap_or(&no_press);
+            // An answer that went to the conversation leaves the pressed card as it is.
+            let (kind, value) =
+                match answer_teams_press(&state, pool, service, &message, press).await {
+                    Some(card) => ("application/vnd.microsoft.card.adaptive", card),
+                    None => ("application/vnd.microsoft.activity.message", json!("")),
+                };
             return (
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
                     "service_url": claims.service_url,
                     "statusCode": 200,
-                    "type": "application/vnd.microsoft.card.adaptive",
-                    "value": card
+                    "type": kind,
+                    "value": value
                 })),
             )
                 .into_response();
         }
         "message" => {
-            let message = TeamsMessage {
-                workspace,
-                activity: &activity,
-                service_url,
-                conversation_id,
-                conv_type,
-                teams_user_id,
-                project_id,
-            };
             take_teams_message(&state, pool, service, &message).await;
         }
         "messageReaction" => {
@@ -1440,10 +1439,12 @@ async fn handle_teams_ai_feedback(state: &NotificationRouterState, activity: &Va
                 Some(pid) => Some(pid),
                 None => {
                     let workspace = ChatWorkspace::MicrosoftTeams(&feedback.tenant_id);
-                    connected_projects(pool, workspace)
-                        .await
-                        .ok()
-                        .and_then(|projects| projects.first().copied())
+                    let projects = connected_projects(pool, workspace).await;
+                    // Of several, nothing tells which.
+                    match projects.unwrap_or_default().as_slice() {
+                        [only] => Some(*only),
+                        _ => None,
+                    }
                 }
             };
             if let Some(pid) = resolved_pid {

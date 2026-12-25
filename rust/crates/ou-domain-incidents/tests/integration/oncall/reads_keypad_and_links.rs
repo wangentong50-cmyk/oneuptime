@@ -133,16 +133,50 @@ async fn readiness_reads_list_whom_they_find_in_order() -> TestResult {
     Ok(())
 }
 
-async fn a_setup_reminder_goes_to_a_person_with_a_profile_once_its_wait_is_over() -> TestResult {
+async fn a_setup_reminder_goes_once_a_day_to_a_person_with_something_missing() -> TestResult {
     let w = world().await?;
     let uri = "/on-call-readiness/send-setup-reminder";
-    let (status, body) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(message_of(&body), "User readiness profile not found.");
+    let to_member = || json!({ "userIds": [MEMBER, MEMBER.to_uppercase()] });
+    let answered = |outcome: &str, message: &str| {
+        let is = |one: &str| u8::from(outcome.starts_with(one));
+        json!({
+            "projectId": PROJ,
+            "requestedCount": 1,
+            "sentCount": is("Sent"),
+            "skippedCount": is("Skipped"),
+            "failedCount": is("Failed"),
+            "results": [{ "userId": MEMBER, "outcome": outcome, "message": message }],
+        })
+    };
+    let throttled = answered(
+        "SkippedThrottled",
+        "Already reminded in the last 24 hours - skipped so repeated clicks cannot turn into a mail storm.",
+    );
+    let sent = answered("Sent", "Reminder sent to their account email address.");
 
-    w.readiness(MEMBER).await?;
-    let (status, body) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
+    let (status, body) = w.post(uri, Who::Admin, to_member()).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        answered(
+            "SkippedNotAMember",
+            "Not a member of this project - no reminder was sent. Refresh the page; this list may be out of date.",
+        )
+    );
+    // Nothing to say to somebody who is ready, and their day's reminder is left to them.
+    w.ready(MEMBER).await?;
+    let (_, body) = w.post(uri, Who::Admin, to_member()).await?;
+    assert_eq!(
+        body,
+        answered(
+            "SkippedNothingMissing",
+            "Already ready - nothing is missing, so there was nothing to remind them about.",
+        )
+    );
+
+    w.unreachable(MEMBER).await?;
+    let (_, body) = w.post(uri, Who::Admin, to_member()).await?;
+    assert_eq!(body, sent);
     // The claim is kept in the cache every replica shares, under Node's key.
     let cache = w
         .state
@@ -150,23 +184,42 @@ async fn a_setup_reminder_goes_to_a_person_with_a_profile_once_its_wait_is_over(
         .ok_or("the state has the shared cache")?;
     let claim = format!("oncall-setup-reminder-{PROJ}:{MEMBER}");
     assert!(cache.get(&claim).await?.is_some(), "{claim} is claimed");
-    let (status, _) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (_, body) = w.post(uri, Who::Admin, to_member()).await?;
+    assert_eq!(body, throttled);
     // Still throttled after 1h (Node uses a 24-hour quiet window).
     w.clock.advance(Duration::hours(1));
-    let (status, _) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (_, body) = w.post(uri, Who::Admin, to_member()).await?;
+    assert_eq!(body, throttled);
     // Allowed again once 24 hours have passed, when the shared cache has let the claim
     // expire. Its expiry runs on real time, not on this test's clock, so the test lets
     // it go.
     w.clock.advance(Duration::hours(23));
     cache.delete(&claim).await?;
-    let (status, body) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body,
-        json!({ "sent": true, "userId": MEMBER, "sentAt": t0() + Duration::hours(24) })
-    );
+    let (_, body) = w.post(uri, Who::Admin, to_member()).await?;
+    assert_eq!(body, sent);
+
+    for (asked, message) in [
+        (
+            json!({ "userId": MEMBER }),
+            "userIds is required and must be an array of user ids.",
+        ),
+        (
+            json!({ "userIds": MEMBER }),
+            "userIds is required and must be an array of user ids.",
+        ),
+        (
+            json!({ "userIds": [7] }),
+            "Every entry in userIds must be a user id string.",
+        ),
+        (
+            json!({ "userIds": [] }),
+            "Select at least one responder to send a setup reminder to.",
+        ),
+    ] {
+        let (status, body) = w.post(uri, Who::Admin, asked).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(message_of(&body), message);
+    }
     Ok(())
 }
 
@@ -180,7 +233,7 @@ async fn a_page_handed_over_before_it_is_written_is_refused() -> TestResult {
         .dispatch_page(PROJ, "run", MEMBER, "On-Call Page")
         .await
     {
-        Err(DomainError::Internal(message)) => assert_eq!(message, PAGE_NOT_WRITTEN_MESSAGE),
+        Err(DomainError::Failed(message)) => assert_eq!(message, PAGE_NOT_WRITTEN_MESSAGE),
         other => return Err(format!("{other:?}").into()),
     }
     Ok(())
@@ -188,17 +241,24 @@ async fn a_page_handed_over_before_it_is_written_is_refused() -> TestResult {
 
 async fn a_setup_reminder_that_cannot_be_sent_says_so_in_nodes_words() -> TestResult {
     let w = world_that_cannot_page().await?;
-    w.readiness(MEMBER).await?;
+    w.unreachable(MEMBER).await?;
     let uri = "/on-call-readiness/send-setup-reminder";
-    let (status, body) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(
-        message_of(&body),
-        "We could not send this reminder. Nothing was delivered - try again, and check the notification settings for this install if it keeps failing."
-    );
-    // Nothing was sent, so nothing holds the next one back (`releaseReminderWindow`).
-    let (status, _) = w.post(uri, Who::Admin, json!({ "userId": MEMBER })).await?;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // The second is not held back by the first, which reached nobody (`releaseReminderWindow`).
+    for _ in 0..2 {
+        let (status, body) = w
+            .post(uri, Who::Admin, json!({ "userIds": [MEMBER] }))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["failedCount"], 1);
+        assert_eq!(
+            body["results"],
+            json!([{
+                "userId": MEMBER,
+                "outcome": "Failed",
+                "message": "We could not send this reminder. Nothing was delivered - try again, and check the notification settings for this install if it keeps failing.",
+            }])
+        );
+    }
     Ok(())
 }
 
@@ -210,9 +270,9 @@ async fn previews_read_who_a_page_or_drill_would_reach() -> TestResult {
         .post("/on-call-test-page/preview", Who::Member, json!({}))
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["mode"], "person");
-    assert_eq!(body["userId"], MEMBER);
-    assert_eq!(body["methods"][0]["methodType"], "Push");
+    assert_eq!(body["kind"], "Self");
+    assert_eq!(body["people"][0]["userId"], MEMBER);
+    assert_eq!(body["people"][0]["methods"][0]["channel"], "Push");
 
     // A drill's preview names each policy of the project it can read, and its first level.
     w.policy(0).await?;
@@ -246,27 +306,26 @@ async fn previews_read_who_a_page_or_drill_would_reach() -> TestResult {
     assert_eq!(body["eventKey"], DRILL_KEY);
     assert!(body["cost"]["isPaid"].is_boolean());
     let policies = body["policies"].as_array().ok_or("policies array")?;
-    assert_eq!(policies.len(), 4);
+    // The policy of another project and the one that is gone page nobody, so are not listed.
+    assert_eq!(policies.len(), 2);
     assert_eq!(policies[0]["policyId"], POLICY);
     assert_eq!(policies[0]["policyName"], "Primary");
     assert_eq!(policies[0]["mayTest"], true);
-    assert_eq!(policies[0]["firstLevelUserIds"], json!([MEMBER]));
-    assert_eq!(policies[0]["walkLevels"], json!([]));
     assert_eq!(policies[0]["preview"]["kind"], "Policy");
     assert_eq!(policies[0]["preview"]["people"][0]["userId"], MEMBER);
+    assert_eq!(policies[0]["preview"]["walkLevels"], json!([]));
+    assert_eq!(policies[1]["policyId"], empty);
+    assert_eq!(policies[1]["policyName"], "Empty");
+    assert_eq!(policies[1]["mayTest"], true);
+    assert_eq!(policies[1]["preview"]["people"], json!([]));
+    assert_eq!(policies[1]["preview"]["walkLevels"], json!([]));
+    assert_eq!(policies[1]["preview"]["levelCount"], 0);
     assert_eq!(
-        policies[1],
-        json!({ "policyId": FOREIGN_POLICY, "policyName": "", "mayTest": false })
-    );
-    assert_eq!(policies[2]["policyId"], empty);
-    assert_eq!(policies[2]["policyName"], "Empty");
-    assert_eq!(policies[2]["mayTest"], true);
-    assert_eq!(policies[2]["firstLevelUserIds"], json!([]));
-    assert_eq!(policies[2]["walkLevels"], json!([]));
-    assert_eq!(policies[2]["preview"]["levelCount"], 0);
-    assert_eq!(
-        policies[3],
-        json!({ "policyId": MISSING, "policyName": "", "mayTest": false })
+        policies[1]["preview"]["notPagedCodes"],
+        json!([{
+            "code": "PolicyHasNoLevels",
+            "message": "This policy has no escalation rules yet, so a test pages nobody.",
+        }])
     );
     Ok(())
 }
@@ -845,7 +904,7 @@ async fn page_links_answer_an_unknown_item_and_pass_on_by_keypad_or_button() -> 
         .post(
             &pass_on,
             Who::Anonymous,
-            json!({ "targetEscalationRuleId": RULE_3 }),
+            json!({ "escalationRuleId": RULE_3 }),
         )
         .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -866,7 +925,7 @@ async fn page_links_answer_an_unknown_item_and_pass_on_by_keypad_or_button() -> 
     let (status, body) = w.post_form(&pass_on, format!("pageToken={token}")).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     let body_html = body.as_str().ok_or("expected HTML confirmation")?;
-    assert!(body_html.contains("Escalated"), "{body_html}");
+    assert!(body_html.contains("Incident escalated"), "{body_html}");
     assert_eq!(
         w.run(&run.id)
             .await?
@@ -881,7 +940,7 @@ async fn page_links_answer_an_unknown_item_and_pass_on_by_keypad_or_button() -> 
         .post(
             &format!("/user-notification-log-timeline/pass-on/{}", third.id),
             Who::Anonymous,
-            json!({ "pageToken": w.page_token(&third.id)?, "targetEscalationRuleId": RULE_3 }),
+            json!({ "pageToken": w.page_token(&third.id)?, "escalationRuleId": RULE_3 }),
         )
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1510,7 +1569,9 @@ async fn readiness_wire_shape_caching_refresh_pagination_and_batch_throttle() ->
     assert_eq!(status, StatusCode::OK, "{refreshed}");
     assert_eq!(refreshed["status"], "Ready");
 
-    // Batch setup reminders (`{ userIds: [...] }`) throttle in cache without mutating readiness profiles.
+    // Batch setup reminders (`{ userIds: [...] }`) throttle in cache without mutating readiness
+    // profiles. MEMBER's method is verified no more; VIEWER is unknown to the project.
+    w.unreachable(MEMBER).await?;
     let (status, batch1) = w
         .post(
             "/on-call-readiness/send-setup-reminder",
@@ -1539,7 +1600,7 @@ async fn readiness_wire_shape_caching_refresh_pagination_and_batch_throttle() ->
     assert_eq!(status, StatusCode::OK, "{batch2}");
     assert_eq!(batch2["sentCount"], 0);
     assert_eq!(batch2["skippedCount"], 1);
-    assert_eq!(batch2["results"][0]["outcome"], "SkippedAlreadyReminded");
+    assert_eq!(batch2["results"][0]["outcome"], "SkippedThrottled");
     Ok(())
 }
 
@@ -1560,7 +1621,7 @@ ou_domain_incidents::twin_tests!(
     a_fire_drill_takes_the_permission_to_read_its_monitor,
     a_fire_drill_starts_for_a_failure_named_as_node_reads_it,
     readiness_reads_list_whom_they_find_in_order,
-    a_setup_reminder_goes_to_a_person_with_a_profile_once_its_wait_is_over,
+    a_setup_reminder_goes_once_a_day_to_a_person_with_something_missing,
     a_setup_reminder_that_cannot_be_sent_says_so_in_nodes_words,
     previews_read_who_a_page_or_drill_would_reach,
     readiness_wire_shape_caching_refresh_pagination_and_batch_throttle,

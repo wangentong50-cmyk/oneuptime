@@ -20,12 +20,13 @@ use ou_domain_core::message_limits::{MessageKind, MessageLimitConfig, MessageLim
 use ou_domain_platform::pg_store::PgPlatformStore;
 use ou_domain_platform::state::*;
 use ou_domain_platform::status_page_subscribers::{
-    unsubscribe_token_matches, SubscriberMessageLimits, ALREADY_SUBSCRIBED_MESSAGE,
-    CONFIRMATION_LINK_EXPIRED_MESSAGE, EMAIL_ONLY_PRIVATE_USERS_MESSAGE, NOT_OWN_EMAIL_MESSAGE,
+    unsubscribe_token_matches, NewSubscriberMessages, SubscriberMessageLimits,
+    ALREADY_SUBSCRIBED_MESSAGE, CONFIRMATION_LINK_EXPIRED_MESSAGE,
+    EMAIL_ONLY_PRIVATE_USERS_MESSAGE, FREE_PLAN_SUBSCRIBER_LIMIT_MESSAGE, NOT_OWN_EMAIL_MESSAGE,
     NOT_SIGNED_IN_READER_MESSAGE, ONE_CONTACT_PER_SIGN_UP_MESSAGE,
     UNSUPPORTED_SUBSCRIBER_LANGUAGE_MESSAGE,
 };
-use ou_model_hooks::{register_model_hooks, ModelHookDeps};
+use ou_model_hooks::{register_model_hooks, ModelHookDeps, StatusPageSubscriberMessagesRelay};
 use ou_security::{
     ClientIpResolver, DistinctRefusal, InMemoryRateLimitStore, ManualClock, RateLimitStore,
     RateLimitStoreError,
@@ -35,6 +36,7 @@ use serde_json::json;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 #[derive(Debug, Default)]
@@ -212,7 +214,8 @@ async fn subscriber_validation_duplicates_confirmation_manage_and_hooks_in_memor
     assert_eq!(realtime.events().len(), 1);
     assert_eq!(realtime.events()[0].event_type, "create");
 
-    // 6. Duplicate active email refused!
+    // 6. The address again while it waits for its confirmation: a link was sent, and when to
+    // come back for another.
     let dup = send_json(
         &router,
         Method::POST,
@@ -221,8 +224,12 @@ async fn subscriber_validation_duplicates_confirmation_manage_and_hooks_in_memor
         &json!({ "subscriberEmail": "ALICE@acme.test" }),
     )
     .await?;
-    assert_eq!(dup.status, StatusCode::BAD_REQUEST);
-    assert_eq!(dup.json()?["message"], ALREADY_SUBSCRIBED_MESSAGE);
+    assert_eq!(dup.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(dup.header("retry-after").is_some());
+    assert_eq!(
+        dup.json()?["message"],
+        "We already sent a link to confirm this subscription to this email address. Open it to subscribe, and check your spam folder if you cannot find it. The link works for 24 hours; after that, you can sign up again for a new one."
+    );
 
     // 7. Confirmation with bad token refused (404); valid uppercase token confirms + sends welcome ONCE!
     let bad_confirm = send(
@@ -775,6 +782,140 @@ async fn the_team_hears_when_a_subscriber_an_api_key_added_unsubscribes() -> Tes
     Ok(())
 }
 
+/// The links of a new subscriber's emails confirm it and take it off the list: what they prove
+/// it with is made by its create, whose answer does not hold it (#17081).
+#[tokio::test]
+async fn the_links_in_a_new_subscribers_emails_work() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (project_id, _, page_id) = seed_owned_page(&pool).await?;
+    let notifier = Arc::new(RecordingSubscriberNotifier::default());
+    let config = PlatformConfig::default();
+    let relay = StatusPageSubscriberMessagesRelay::new();
+    let mut hooks = PgHookRegistry::new();
+    register_model_hooks(
+        &mut hooks,
+        &ModelHookDeps::new().with_status_page_subscriber_messages(relay.clone()),
+    )?;
+    let service = PgService::new(
+        Arc::new(SqlxPgExecutor::new(pool.clone(), None)),
+        PgServiceConfig {
+            encryption_secret: config.encryption_secret.clone(),
+            hooks,
+            ..PgServiceConfig::default()
+        },
+    );
+    let store = Arc::new(PgPlatformStore::new(pool.clone(), &config));
+    let state = PlatformDomainState::with_components(
+        config,
+        store as Arc<dyn PlatformStore>,
+        Arc::new(InMemoryDataSourceExecutor::default()),
+        Arc::new(InMemoryOAuthProvider),
+        Arc::new(InMemoryHealthProbe::default()),
+    )
+    .with_subscriber_notifier(Arc::clone(&notifier) as Arc<dyn SubscriberNotifier>);
+    let state = Arc::new(state);
+    assert!(relay.fill(Arc::new(NewSubscriberMessages::new(Arc::clone(&state)))));
+    let router = common::router(state);
+
+    let table = find_table("StatusPageSubscriber").ok_or("no subscribers")?;
+    let subscriber = json!({
+        "projectId": project_id,
+        "statusPageId": page_id,
+        "subscriberEmail": "reader@client.test",
+    });
+    let subscriber = subscriber.as_object().cloned().unwrap_or_default();
+    let root = InteractionProps::root();
+    service.create(table, subscriber, &root, Vec::new()).await?;
+    // The message is sent beside the create, which does not wait for it.
+    let sent = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(message) = notifier.messages().into_iter().next() {
+                return message;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert_eq!(sent.kind, SubscriberNotificationKind::Confirmation);
+
+    let (_, confirm) = sent
+        .action_url
+        .split_once("/confirm-subscription/")
+        .ok_or("no link that confirms")?;
+    let confirm = format!("/api/status-page/confirm-subscription/{confirm}");
+    let confirmed = send(&router, Method::GET, &confirm, &[], None).await?;
+    assert_eq!(confirmed.json()?["confirmed"], true);
+
+    let (_, leave) = sent
+        .unsubscribe_url
+        .split_once("/unsubscribe/")
+        .ok_or("no link to leave by")?;
+    // The page posts the subscriber and the code the link holds, "<id>-<code>".
+    let (subscriber, code) = leave.rsplit_once('-').ok_or("no code")?;
+    let leave = format!("/api/status-page/unsubscribe/{page_id}/{subscriber}/{code}");
+    let left = send(&router, Method::POST, &leave, &[], None).await?;
+    assert_eq!(left.json()?["state"], "Unsubscribed");
+    Ok(())
+}
+
+/// Visitors who sign up at the same moment do not pass the hundred subscribers of the Free plan
+/// (#17243).
+#[tokio::test]
+async fn visitors_who_sign_up_together_do_not_pass_the_free_plans_limit() -> TestResult {
+    let (_db, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
+    let (project_id, _, page_id) = seed_owned_page(&pool).await?;
+    sqlx::query(r#"UPDATE "Project" SET "planName" = 'Free' WHERE "_id" = $1"#)
+        .bind(project_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        r#"INSERT INTO "StatusPageSubscriber" ("projectId", "statusPageId", "subscriberEmail", "version")
+           SELECT $1, $2, 'reader' || number || '@client.test', 1 FROM generate_series(1, 95) AS number"#,
+    )
+    .bind(project_id)
+    .bind(page_id)
+    .execute(&pool)
+    .await?;
+    let config = PlatformConfig {
+        is_billing_enabled: true,
+        ..PlatformConfig::default()
+    };
+    let store = Arc::new(PgPlatformStore::new(pool.clone(), &config));
+    let state = PlatformDomainState::with_components(
+        config,
+        store as Arc<dyn PlatformStore>,
+        Arc::new(InMemoryDataSourceExecutor::default()),
+        Arc::new(InMemoryOAuthProvider),
+        Arc::new(InMemoryHealthProbe::default()),
+    );
+    let router = common::router(Arc::new(state));
+
+    let mut sent = JoinSet::new();
+    for visitor in 0..20 {
+        let (router, page) = (
+            router.clone(),
+            format!("/api/status-page/subscribe/{page_id}"),
+        );
+        let visitor = json!({ "subscriberEmail": format!("visitor{visitor}@client.test") });
+        sent.spawn(async move { send_json(&router, Method::POST, &page, &[], &visitor).await });
+    }
+    let mut taken = 0;
+    while let Some(answer) = sent.join_next().await {
+        let answer = answer??;
+        if answer.status == StatusCode::OK {
+            taken += 1;
+        } else {
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                answer.json()?["message"],
+                FREE_PLAN_SUBSCRIBER_LIMIT_MESSAGE
+            );
+        }
+    }
+    assert_eq!(taken, 5);
+    Ok(())
+}
+
 #[tokio::test]
 async fn subscriber_envelopes_languages_urls_and_empty_update_refusal() -> TestResult {
     let notifier = Arc::new(RecordingSubscriberNotifier::default());
@@ -1107,6 +1248,93 @@ async fn a_status_page_sends_a_contact_only_so_many_messages() -> TestResult {
             "{address}"
         );
     }
+    Ok(())
+}
+
+/// Every sign-up from a network counts, also one that is refused: a refusal tells whether an
+/// address is subscribed, and is given only so often. The contact of a refused sign-up gets its
+/// own count back.
+#[tokio::test]
+async fn a_refused_sign_up_counts_for_its_network_and_not_for_its_contact() -> TestResult {
+    let (mut platform, store) = common::platform_parts();
+    // A hundred seconds before the end of a quarter of an hour.
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    platform.rate_limit_store = Arc::new(InMemoryRateLimitStore::with_clock(clock));
+    let router = common::router(Arc::new(platform));
+    let pages = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+    for page in &pages {
+        store.seed_status_page(StatusPageRecord {
+            id: page.clone(),
+            project_id: page.clone(),
+            name: "Acme Cloud".to_string(),
+            is_public: true,
+            ..StatusPageRecord::default()
+        });
+        store.seed_subscriber_policy(StatusPageSubscriberPolicy {
+            status_page_id: page.clone(),
+            project_id: page.clone(),
+            page_title: "Acme Cloud".to_string(),
+            enable_email_subscribers: true,
+            enable_webhook_subscribers: true,
+            show_subscriber_page_on_status_page: true,
+            ..StatusPageSubscriberPolicy::default()
+        });
+    }
+    store
+        .upsert_subscriber_full(StatusPageSubscriberFull::from_record(
+            StatusPageSubscriberRecord {
+                id: Uuid::new_v4().to_string(),
+                status_page_id: pages[0].clone(),
+                project_id: pages[0].clone(),
+                subscriber_email: Some("ada@example.com".to_string()),
+                unsubscribe_token: "0".repeat(64),
+                is_confirmed: true,
+                is_unsubscribed: false,
+                subscribed_resource_ids: Vec::new(),
+            },
+        ))
+        .await?;
+    let sign_up = |page: &str, network: &str, contact: &serde_json::Value| {
+        let path = format!("/api/status-page/subscribe/{page}");
+        let (router, network, contact) = (router.clone(), network.to_string(), contact.clone());
+        async move {
+            let headers = [("x-forwarded-for", network.as_str())];
+            let answer = send_json(&router, Method::POST, &path, &headers, &contact).await?;
+            let retry_after = answer.header("retry-after").map(str::to_string);
+            let message = answer.json()?["message"].as_str().map(str::to_string);
+            TestResult::Ok((answer.status, message, retry_after))
+        }
+    };
+
+    let ada = json!({ "subscriberEmail": "ada@example.com" });
+    let webhook = json!({ "subscriberWebhook": "https://10.0.0.5/hook" });
+    for (network, contact, refusal) in [
+        (
+            "203.0.113.7",
+            &webhook,
+            "Webhook URL points to a private network address and is not allowed. Use a webhook URL on the public internet.",
+        ),
+        ("203.0.113.8", &ada, ALREADY_SUBSCRIBED_MESSAGE),
+    ] {
+        for nth in 1..=60 {
+            let answer = sign_up(&pages[0], network, contact).await?;
+            let refused = (StatusCode::BAD_REQUEST, Some(refusal.to_string()), None);
+            assert_eq!(answer, refused, "sign-up {nth}");
+        }
+        let too_many =
+            "Too many sign-ups from your network. Please wait a few minutes and try again.";
+        assert_eq!(
+            sign_up(&pages[0], network, contact).await?,
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(too_many.to_string()),
+                Some("100".to_string())
+            )
+        );
+    }
+    // An address may sign up ten times an hour: Ada's sixty refused ones do not count.
+    let (status, message, _) = sign_up(&pages[1], "198.51.100.9", &ada).await?;
+    assert_eq!(status, StatusCode::OK, "{message:?}");
     Ok(())
 }
 

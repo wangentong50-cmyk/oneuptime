@@ -376,7 +376,7 @@ impl ProjectMilestones {
             return;
         }
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        ou_runtime::requests::spawn(async move {
             let _ = this.reach(&project_id, milestone, reached_at).await;
         });
     }
@@ -430,15 +430,15 @@ impl ProjectMilestones {
             return;
         }
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        ou_runtime::requests::spawn(async move {
             let _ = this.note_second_member_joined(&project_id).await;
         });
     }
 
-    /// Scans an accepted ClickHouse `JSONEachRow` batch for telemetry milestones
-    /// (`TelemetryMilestones.ts`), including `FirstLlmCallsReceived` on `SpanItemV3` rows with
-    /// `isLlmSpan: true` / `1`, and records every not-yet-known `(projectId, milestone)` in the
-    /// background.
+    /// Records, in the background, the first telemetry of each project in a batch somebody sent
+    /// and ClickHouse took (`TelemetryMilestones.ts`): of the kind its table holds, and of LLM
+    /// calls too for a `SpanItemV3` row with `isLlmSpan`. What OneUptime measures itself is not
+    /// given to it.
     pub fn note_clickhouse_insert(self: &Arc<Self>, table: &str, ndjson_bytes: &[u8]) {
         let Some(milestone) = ActivationMilestone::of_clickhouse_table(table) else {
             return;

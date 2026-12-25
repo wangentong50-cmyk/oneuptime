@@ -21,6 +21,10 @@ const WRITE_ATTEMPTS: usize = 3;
 /// one still sent, or on its way - and a call still ringing.
 pub const PROVIDER_REPORT_MOVES_ON_FROM: [&str; 3] = ["Sent", "Sending", "Calling"];
 
+/// How the line of a page begins whose provider reports that it arrived, and that it was read.
+const ARRIVED: &str = "Delivery status: Delivered.";
+const READ: &str = "Delivery status: Read.";
+
 /// Writes how an on-call page's notification was sent (`OnCallNotificationStatus.recordSendResult`):
 /// `"Sent"` or `"Error"`, with `status_message`, while it still says `"Sending"` (or holds the
 /// stuck-notification verdict) and is not acknowledged, at the version read, through `service`
@@ -127,62 +131,10 @@ pub const KEYPAD_ACKNOWLEDGEMENT_MOVES_ON_FROM: [&str; 8] = [
     "Scheduled",
 ];
 
-/// What a key pressed on an on-call page's call does to its notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeypadAnswer {
-    /// The page is acknowledged, at `at`.
-    Acknowledged {
-        /// When the key was pressed.
-        at: chrono::DateTime<chrono::Utc>,
-    },
-    /// The page is passed on to the next level.
-    PassedOn,
-}
-
-/// Writes a key pressed on the call of an on-call page that another provider than Twilio placed
-/// (Sinch, Azure Communication Services, a SIP voice gateway) with `status_message`: an
-/// acknowledgement while the notification has one of [`KEYPAD_ACKNOWLEDGEMENT_MOVES_ON_FROM`],
-/// a pass-on while it has any status but Acknowledged, and neither once it is acknowledged; at
-/// the version read, through `service` as OneUptime, so the table's hooks draw the run's chat
-/// message and the step's channel list again, as for a key pressed on Twilio's call. Whether it
-/// was written.
-pub async fn record_keypad_answer(
-    service: &PgService,
-    timeline_id: Uuid,
-    answer: KeypadAnswer,
-    status_message: &str,
-) -> Result<bool, DbError> {
-    let mut data = Map::new();
-    data.insert(
-        "statusMessage".to_string(),
-        Value::String(clip_text(status_message, 500)),
-    );
-    match answer {
-        KeypadAnswer::Acknowledged { at } => {
-            data.insert("status".to_string(), Value::String("Acknowledged".into()));
-            data.insert("isAcknowledged".to_string(), Value::Bool(true));
-            data.insert(
-                "acknowledgedAt".to_string(),
-                Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-            );
-            write_while_unacknowledged(service, timeline_id, &data, &|current| {
-                KEYPAD_ACKNOWLEDGEMENT_MOVES_ON_FROM.contains(&current)
-            })
-            .await
-        }
-        KeypadAnswer::PassedOn => {
-            data.insert("status".to_string(), Value::String("Passed On".into()));
-            write_while_unacknowledged(service, timeline_id, &data, &|current| {
-                current != "Acknowledged"
-            })
-            .await
-        }
-    }
-}
-
 /// Writes `data` to the notification `timeline_id` while it is not acknowledged and its status
 /// is one `moves_on_from` accepts, at the version read, through `service` as OneUptime, reading
-/// it again when it changed under the write. Whether it was written.
+/// it again when it changed under the write. That a page arrived is not written over that it was
+/// read: a provider may say both at once. Whether it was written.
 async fn write_while_unacknowledged(
     service: &PgService,
     timeline_id: Uuid,
@@ -192,10 +144,20 @@ async fn write_while_unacknowledged(
     let table = find_table("UserOnCallLogTimeline")
         .ok_or_else(|| DbError::Database("No table is named UserOnCallLogTimeline.".into()))?;
     let root = InteractionProps::root();
-    let select: Map<String, Value> = ["_id", "status", "version", "isAcknowledged"]
-        .iter()
-        .map(|column| ((*column).to_string(), Value::Bool(true)))
-        .collect();
+    let select: Map<String, Value> = [
+        "_id",
+        "status",
+        "statusMessage",
+        "version",
+        "isAcknowledged",
+    ]
+    .iter()
+    .map(|column| ((*column).to_string(), Value::Bool(true)))
+    .collect();
+    let begins = |row: &Map<String, Value>, line: &str| {
+        let says = row.get("statusMessage").and_then(Value::as_str);
+        says.is_some_and(|says| says.starts_with(line))
+    };
     for _ in 0..WRITE_ATTEMPTS {
         let Some(notification) = service
             .find_one_by_id(table, timeline_id, Some(&select), &root)
@@ -208,7 +170,8 @@ async fn write_while_unacknowledged(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let is_acknowledged = notification.get("isAcknowledged") == Some(&Value::Bool(true));
-        if is_acknowledged || !moves_on_from(current) {
+        let was_read = begins(&notification, READ) && begins(data, ARRIVED);
+        if is_acknowledged || was_read || !moves_on_from(current) {
             return Ok(false);
         }
         let mut query = Map::new();

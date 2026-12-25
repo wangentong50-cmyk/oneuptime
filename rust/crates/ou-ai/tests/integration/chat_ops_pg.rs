@@ -131,7 +131,7 @@ impl MockHttpServer {
     }
 
     async fn wait_for_calls(&self, expected: usize) -> Result<(), Box<dyn std::error::Error>> {
-        for _ in 0..100 {
+        for _ in 0..800 {
             if self.calls.lock().len() >= expected {
                 return Ok(());
             }
@@ -639,6 +639,7 @@ async fn slack_slash_command_ask_runs_tools_passes_context_and_posts_in_channel(
     let service = pg_service_on(&pool);
     let seeded =
         seed_chat_project(&pool, &service, "C_INCIDENT", "19:teams-inc@thread.tacv2").await?;
+    crate::shared_reads::install();
 
     let llm = Arc::new(ScriptedLlm::new(vec![
         tool_call_response("call-1", "query_incidents", json!({ "limit": 5 })),
@@ -710,7 +711,10 @@ async fn slack_slash_command_ask_runs_tools_passes_context_and_posts_in_channel(
         !text.contains("<script>"),
         "HTML tag must be neutralized: {text}"
     );
-    assert!(text.contains("*Sources*\n• Incidents (1 row)"), "{text}");
+    assert!(
+        text.contains("*Sources*\n• Incidents, last 168h (1 total) (1 row)"),
+        "{text}"
+    );
 
     // Verify system prompt sent to LLM had project AI context, channel incident context,
     // Slack action guidance (never "switch modes"), and read-only tools only.
@@ -797,6 +801,143 @@ async fn slack_slash_command_ask_runs_tools_passes_context_and_posts_in_channel(
         .unwrap_or("")
         .contains("INC-42"));
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_question_in_the_channel_of_a_record_is_about_that_record() -> TestResult {
+    let Some((_db, pool)) = ou_db_pg::testing::fresh_pool().await? else {
+        return Ok(());
+    };
+    let service = pg_service_on(&pool);
+    let seeded = seed_chat_project(&pool, &service, "C_INCIDENT", "19:teams@thread.tacv2").await?;
+    let (state, severity) = (Uuid::new_v4(), Uuid::new_v4());
+    for (table, columns, values) in [
+        ("AlertState", "", ""),
+        ("AlertSeverity", r#", "slug""#, ", 'open'"),
+        ("ScheduledMaintenanceState", r#", "slug""#, ", 'open'"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"INSERT INTO "{table}" ("_id", "version", "projectId", "name", "color", "order"{columns})
+               VALUES ($1, 1, $2, 'Open', '#ff0000', 1{values})"#
+        )))
+        .bind(if table == "AlertSeverity" { severity } else { state })
+        .bind(seeded.project_id)
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::query(
+        r#"INSERT INTO "Alert" ("_id", "version", "projectId", "title", "currentAlertStateId",
+               "alertSeverityId", "alertNumber", "postUpdatesToWorkspaceChannels")
+           VALUES ($1, 1, $2, 'CPU high', $3, $4, 7, $5)"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(seeded.project_id)
+    .bind(state)
+    .bind(severity)
+    .bind(json!([{ "id": "C_ALERT" }]))
+    .execute(&pool)
+    .await?;
+    // Of two in one channel, the newest is meant.
+    for (number, title, hours_ago) in [(7, "Database upgrade", 1), (6, "Rack move", 2)] {
+        sqlx::query(
+            r#"INSERT INTO "ScheduledMaintenance" ("_id", "version", "projectId", "title", "slug",
+                   "currentScheduledMaintenanceStateId", "startsAt", "endsAt", "createdAt",
+                   "scheduledMaintenanceNumber", "scheduledMaintenanceNumberWithPrefix",
+                   "postUpdatesToWorkspaceChannels")
+               VALUES ($1, 1, $2, $3, $4, $5, NOW(), NOW() + INTERVAL '2 hours',
+                   NOW() - make_interval(hours => $6), $7, $8, $9)"#,
+        )
+        .bind(Uuid::new_v4())
+        .bind(seeded.project_id)
+        .bind(title)
+        .bind(format!("maintenance-{number}"))
+        .bind(state)
+        .bind(hours_ago)
+        .bind(number)
+        .bind(format!("MW-{number}"))
+        .bind(json!([{ "id": "C_MAINTENANCE" }]))
+        .execute(&pool)
+        .await?;
+    }
+    sqlx::query(
+        r#"INSERT INTO "OnCallDutyPolicy" ("_id", "version", "projectId", "name", "slug",
+               "postUpdatesToWorkspaceChannels")
+           VALUES ($1, 1, $2, 'Payments', 'payments', $3)"#,
+    )
+    .bind(Uuid::new_v4())
+    .bind(seeded.project_id)
+    .bind(json!([{ "id": "C_ON_CALL" }]))
+    .execute(&pool)
+    .await?;
+
+    let llm = Arc::new(ScriptedLlm::new(vec![text_response("All is well.")]));
+    let project_llm = ai_service_on(
+        &pool,
+        &service,
+        Arc::clone(&llm) as Arc<dyn LlmCompletionBackend>,
+        false,
+    );
+    let app = build_chat_ai_router(pool, service, project_llm, None, None, None, None);
+    let mut told = Vec::new();
+    for channel in [
+        "C_INCIDENT",
+        "C_ALERT",
+        "C_MAINTENANCE",
+        "C_ON_CALL",
+        "C_GENERAL",
+    ] {
+        let asked = encode_form(&[
+            ("command", "/oneuptime"),
+            ("text", "ask what is the latest on this?"),
+            ("team_id", &seeded.slack_team_id),
+            ("user_id", &seeded.owner_slack_id),
+            ("channel_id", channel),
+        ]);
+        let content_type = "application/x-www-form-urlencoded";
+        let asked = signed_slack_request("/api/slack/command", content_type, &asked)?;
+        let (status, _) = send_req(&app, asked).await?;
+        assert_eq!(status, StatusCode::OK, "{channel}");
+        let asked = llm.captured().pop().ok_or("the model was not asked")?;
+        let prompt = &asked.messages[0].content;
+        let named = prompt
+            .split_once("The user is asking in the Slack channel of ")
+            .and_then(|(_, rest)| rest.split_once('.'))
+            .map(|(named, _)| named.to_owned());
+        let meant = prompt
+            .split_once("assume they mean this channel's ")
+            .and_then(|(_, rest)| rest.split_once('.'))
+            .map(|(meant, _)| meant.to_owned());
+        assert!(!prompt.contains("Current page context"), "{channel}");
+        told.push((channel, named, meant));
+    }
+    let text = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        told,
+        [
+            (
+                "C_INCIDENT",
+                text(r#"an incident titled "INC-42 Checkout API 500s""#),
+                text("incident")
+            ),
+            (
+                "C_ALERT",
+                text(r##"an alert titled "#7 CPU high""##),
+                text("alert")
+            ),
+            (
+                "C_MAINTENANCE",
+                text(r#"a maintenance event titled "MW-7 Database upgrade""#),
+                text("maintenance event")
+            ),
+            (
+                "C_ON_CALL",
+                text(r#"an on-call policy titled "Payments""#),
+                text("on-call policy")
+            ),
+            ("C_GENERAL", None, None),
+        ]
+    );
     Ok(())
 }
 
@@ -890,12 +1031,12 @@ async fn slack_mention_and_dm_gather_history_post_and_delete_placeholder() -> Te
     .await?;
     assert_eq!(status, StatusCode::OK);
 
-    // Expect: conversations.replies + placeholder post + answer post + chat.delete = 4 calls.
+    // Expect: placeholder post + conversations.replies + answer post + chat.delete = 4 calls.
     slack_mock.wait_for_calls(4).await?;
     let mention_calls = slack_mock.calls();
-    assert_eq!(mention_calls[0].path, "/conversations.replies");
-    assert_eq!(mention_calls[1].path, "/chat.postMessage");
-    let ph_body: Value = serde_json::from_str(&mention_calls[1].body)?;
+    assert_eq!(mention_calls[0].path, "/chat.postMessage");
+    assert_eq!(mention_calls[1].path, "/conversations.replies");
+    let ph_body: Value = serde_json::from_str(&mention_calls[0].body)?;
     assert_eq!(ph_body["text"], "Looking into it… :hourglass_flowing_sand:");
     assert_eq!(ph_body["thread_ts"], "100.000");
     assert_eq!(mention_calls[2].path, "/chat.postMessage");
@@ -941,12 +1082,14 @@ async fn slack_mention_and_dm_gather_history_post_and_delete_placeholder() -> Te
 
     slack_mock.wait_for_calls(8).await?;
     let all_calls = slack_mock.calls();
-    assert_eq!(all_calls[4].path, "/conversations.history");
+    assert_eq!(all_calls[5].path, "/conversations.history");
     assert_eq!(all_calls[7].path, "/chat.delete");
 
     let dm_llm = &llm.captured()[1];
     assert!(
-        !dm_llm.messages[0].content.contains("Current page context"),
+        !dm_llm.messages[0]
+            .content
+            .contains("Current channel context"),
         "DM has no channel record context"
     );
     assert_eq!(dm_llm.messages[1].content, "Earlier DM question");
@@ -964,6 +1107,7 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
     let service = pg_service_on(&pool);
     let teams_channel = "19:teams-inc-chan@thread.tacv2";
     let seeded = seed_chat_project(&pool, &service, "C_SLACK_X", teams_channel).await?;
+    crate::shared_reads::install();
 
     let llm = Arc::new(ScriptedLlm::new(vec![
         // Personal chat: 1 tool call + final answer containing fenced <script>
@@ -1100,6 +1244,8 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
     .await?;
     assert_eq!(status, StatusCode::OK);
 
+    // A question is answered behind the request that brought it.
+    bot_framework.wait_for_calls(2).await?;
     let bf_calls = bot_framework.calls();
     assert_eq!(bf_calls.len(), 2, "expected typing + AI answer activity");
     let typing_payload: Value = serde_json::from_str(&bf_calls[0].body)?;
@@ -1130,7 +1276,7 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
         "fenced HTML must be neutralized in Teams: {answer_text}"
     );
     assert!(
-        answer_text.contains("**Sources**\n• Incidents (1 row)"),
+        answer_text.contains("**Sources**\n• Incidents, last 168h (1 total) (1 row)"),
         "{answer_text}"
     );
     assert!(
@@ -1146,6 +1292,9 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
     assert!(personal_llm.messages[0]
         .content
         .contains("Microsoft Teams has no modes: never tell them to switch modes."));
+    assert!(personal_llm.messages[0]
+        .content
+        .contains("typed to the OneUptime bot;"));
     assert_eq!(
         personal_llm.messages[1].content,
         "How are monitors looking?"
@@ -1159,7 +1308,12 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
         "which incidents are open?"
     );
 
-    // 2. Channel mention -> "Looking into it…" placeholder replaced in place via PUT!
+    // 2. Channel mention -> "Looking into it…" placeholder replaced in place via PUT! From here
+    // on the installation goes by a name of its own.
+    ou_notifications::set_installation_brand(Arc::new(|| ou_notifications::InstallationBrand {
+        product_name: Some("Acme Ops".to_owned()),
+        ..Default::default()
+    }));
     let channel_activity = json!({
         "type": "message",
         "id": "c-msg-live",
@@ -1196,6 +1350,7 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
     .await?;
     assert_eq!(ch_status, StatusCode::OK);
 
+    bot_framework.wait_for_calls(5).await?;
     let bf_calls_after = bot_framework.calls();
     assert_eq!(
         bf_calls_after.len(),
@@ -1218,19 +1373,27 @@ async fn microsoft_teams_personal_channel_ai_store_compliance_and_feedback() -> 
         updated_payload["entities"][0]["additionalType"],
         json!(["AIGeneratedContent"])
     );
-    assert!(updated_payload["text"]
-        .as_str()
-        .unwrap_or("")
-        .contains("Channel finding about INC-42."));
+    let updated_text = updated_payload["text"].as_str().unwrap_or("");
+    assert!(updated_text.contains("Channel finding about INC-42."));
+    assert!(
+        updated_text.contains("_Written by Acme Ops AI, which can make mistakes"),
+        "{updated_text}"
+    );
 
     // Verify channel thread history + incident record context reached LLM.
     let ch_llm = &llm.captured()[2];
     assert!(ch_llm.messages[0]
         .content
         .contains("INC-42 Checkout API 500s"));
+    assert!(ch_llm.messages[0]
+        .content
+        .contains("typed to the Acme Ops bot;"));
     assert_eq!(ch_llm.messages[1].content, "Checkout alert fired");
     assert_eq!(ch_llm.messages[2].content, "Looking into Checkout now.");
     assert_eq!(ch_llm.messages[3].content, "why is checkout failing?");
+    let told = &ch_llm.messages[0].content;
+    let place = "in the Microsoft Teams channel of an incident titled \"INC-42 Checkout API 500s\"";
+    assert!(told.contains(place), "{told}");
 
     let graph_calls = graph_mock.calls();
     assert!(
@@ -1334,6 +1497,7 @@ async fn refusals_before_placeholder_private_isolation_and_stop_note() -> TestRe
     let service = pg_service_on(&pool);
     let seeded =
         seed_chat_project(&pool, &service, "C_PUBLIC", "19:teams-pub@thread.tacv2").await?;
+    crate::shared_reads::install();
 
     // Seed a PRIVATE incident linked to channel C_PRIVATE (Bob Member is NOT on this incident).
     let private_inc_id = Uuid::new_v4();
@@ -1676,8 +1840,10 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
     }
 
     let (_pg, pool) = ou_testkit::or_skip!(ou_db_pg::testing::fresh_pool().await?);
-    let (ch_db, clickhouse) =
-        ou_testkit::or_skip!(ou_db_ch::testing::fresh_clickhouse_tables(&["LogItemV3"]).await?);
+    let (ch_db, clickhouse) = ou_testkit::or_skip!(
+        ou_db_ch::testing::fresh_clickhouse_tables(&["LogItemV3", "SecurityEventItemV1"]).await?
+    );
+    crate::shared_reads::install();
 
     let project_id: Uuid = sqlx::query_scalar(
         r#"INSERT INTO "Project" (version, name, slug) VALUES (1, 'ChatOps Scope', $1) RETURNING "_id""#,
@@ -1713,6 +1879,11 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
     .bind(format!("payroll-svc-{}", Uuid::new_v4().simple()))
     .fetch_one(&pool)
     .await?;
+    sqlx::query(r#"INSERT INTO "ServiceLabel" ("serviceId", "labelId") VALUES ($1, $2)"#)
+        .bind(allowed_svc)
+        .bind(allowed_label)
+        .execute(&pool)
+        .await?;
 
     let at = Utc::now() - chrono::Duration::minutes(2);
     let ch_ts = at.format("%Y-%m-%d %H:%M:%S%.6f").to_string();
@@ -1758,6 +1929,22 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
     clickhouse
         .insert_json_each_row_bytes("LogItemV3", log_rows.as_bytes())
         .await?;
+    for (service, user) in [(allowed_svc, "alice"), (hidden_svc, "bob")] {
+        let sign_in = json!({
+            "_id": Uuid::new_v4().to_string(),
+            "projectId": project_id.to_string(),
+            "primaryEntityId": service.to_string(),
+            "time": ch_ts,
+            "className": "Authentication",
+            "principalUser": user,
+            "attributes": {},
+            "retentionDate": "2099-01-01 00:00:00",
+            "createdAt": ch_created,
+        });
+        clickhouse
+            .insert_json_each_row_bytes("SecurityEventItemV1", sign_in.to_string().as_bytes())
+            .await?;
+    }
 
     let server = ch_db.server();
     let ch_client: Arc<dyn ClickHouseQueryClient> = Arc::new(HttpClickHouseQueryClient::new(
@@ -1771,7 +1958,8 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
         PgServiceConfig::default(),
     ));
 
-    // Label-scoped viewer: holds ReadTelemetryServiceLog + ReadService ONLY for `allowed_label`.
+    // Label-scoped viewer: holds ReadTelemetryServiceLog + ReadSecurityEvent + ReadService ONLY for
+    // `allowed_label`.
     let mut viewer_props = InteractionProps {
         is_root: false,
         is_master_admin: false,
@@ -1783,17 +1971,21 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
     viewer_props.user_tenant_access_permission.insert(
         project_id.to_string(),
         UserTenantAccessPermission {
-            permissions: ["ReadTelemetryServiceLog", "ReadService"]
-                .into_iter()
-                .map(|perm| UserPermission {
-                    permission: perm.to_string(),
-                    label_ids: vec![allowed_label.to_string()],
-                    is_block_permission: false,
-                    scope: None,
-                    team_id: None,
-                    team_name: None,
-                })
-                .collect(),
+            permissions: [
+                "ReadTelemetryServiceLog",
+                "ReadSecurityEvent",
+                "ReadService",
+            ]
+            .into_iter()
+            .map(|perm| UserPermission {
+                permission: perm.to_string(),
+                label_ids: vec![allowed_label.to_string()],
+                is_block_permission: false,
+                scope: None,
+                team_id: None,
+                team_name: None,
+            })
+            .collect(),
             is_sso_sign_in_awaited: false,
         },
     );
@@ -1803,8 +1995,10 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
     let unwired_viewer = unwired
         .for_viewer(Arc::clone(&pg_service), viewer_props.clone(), project_id)
         .ok_or("expected viewer executor")?;
+    let people = Map::from_iter([("values".to_string(), json!(["alice", "bob"]))]);
+    let project = project_id.to_string();
     let unwired_res = unwired_viewer
-        .execute_observability_tool(&project_id.to_string(), "search_logs", &Map::new())
+        .execute_observability_tool(&project, "security_entity_activity", &people)
         .await;
     let unwired_failed = match &unwired_res {
         Err(err) => err.contains(TELEMETRY_NOT_HELD_MESSAGE),
@@ -1825,18 +2019,34 @@ async fn chat_ops_label_scoped_viewer_queries_permitted_telemetry_through_for_vi
         .for_viewer(Arc::clone(&pg_service), viewer_props, project_id)
         .ok_or("expected viewer executor")?;
     let outcome = wired_viewer
-        .execute_observability_tool(&project_id.to_string(), "search_logs", &Map::new())
+        .execute_observability_tool(&project, "security_entity_activity", &people)
         .await
-        .map_err(|err| format!("wired label-scoped viewer search_logs failed: {err}"))?;
+        .map_err(|err| format!("wired label-scoped viewer failed: {err}"))?;
     assert!(outcome.success, "expected success: {outcome:?}");
     let body: Value = serde_json::from_str(&outcome.text)?;
     assert_eq!(body["count"], json!(1), "{body}");
-    assert_eq!(body["logs"][0]["body"], json!("checkout payment timeout"));
-    assert!(
-        !outcome.text.contains("payroll confidential leak"),
-        "hidden service log must never leak: {}",
-        outcome.text
+    assert_eq!(body["activity"][0]["events"], json!(1), "{body}");
+    assert_eq!(
+        body["activity"][1]["note"],
+        json!("not seen in window"),
+        "hidden service must never leak: {body}"
     );
+
+    // What is shared with the MCP server is read where the viewer's labels are looked up already:
+    // it needs no TelemetryReadScopes to leave the hidden service out.
+    for viewer in [&unwired_viewer, &wired_viewer] {
+        let outcome = viewer
+            .execute_observability_tool(&project, "search_logs", &Map::new())
+            .await
+            .map_err(|err| format!("label-scoped viewer search_logs failed: {err}"))?;
+        assert!(outcome.success, "expected success: {outcome:?}");
+        assert_eq!(
+            crate::shared_reads::fields(&outcome.text, "body"),
+            ["checkout payment timeout"],
+            "hidden service log must never leak: {}",
+            outcome.text
+        );
+    }
 
     Ok(())
 }

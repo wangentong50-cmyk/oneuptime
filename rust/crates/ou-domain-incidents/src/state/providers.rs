@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::draft_prompts::template_of;
+use crate::readiness::PersonReadiness;
 use crate::schedule_math::HolidayDates;
 use async_trait::async_trait;
 use ou_cache::CacheBackend;
@@ -380,28 +381,16 @@ pub enum DispatchPageOutcome {
     /// A read or a write failed before anything went out. The page stays open, and the job
     /// that runs every minute starts it again: until then the level is paging this person.
     StartsLater,
-    /// Nothing goes out to this person, and trying again would not change that.
-    NotSent(WhyNotSent),
-}
-
-/// Why a page sends its person nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WhyNotSent {
-    /// They chose not to be paged for records of this kind and severity.
-    OptedOut,
-    /// None of their rules is for the page, and the project wants no other way to them.
-    NoRule,
-    /// None of their rules is for the page, and they have no verified method.
-    NoMethod,
-    /// It was not delivered.
-    NotDelivered,
+    /// Nothing goes out to this person, and trying again would not change that. The dispatcher
+    /// wrote why in the log when it knows.
+    NotSent,
 }
 
 impl DispatchPageOutcome {
     /// Whether the responder counts as reached at this escalation level
     /// (`OnCallEmptyLevel.isOnCallPageLineReached`).
     pub fn is_reached(self) -> bool {
-        !matches!(self, Self::NotSent(_))
+        self != Self::NotSent
     }
 }
 
@@ -435,15 +424,15 @@ pub trait NotificationDispatcher: Send + Sync + fmt::Debug {
         Ok(if delivered {
             DispatchPageOutcome::Sent
         } else {
-            DispatchPageOutcome::NotSent(WhyNotSent::NotDelivered)
+            DispatchPageOutcome::NotSent
         })
     }
 
-    /// Dispatches an on-call setup reminder email to `user_id`.
+    /// Emails `person` what is missing from their notification setup in the project.
     async fn dispatch_setup_reminder(
         &self,
         project_id: &str,
-        user_id: &str,
+        person: &PersonReadiness,
     ) -> Result<(), DomainError>;
 
     /// Notifies `target_user_id` by email that an administrator (`actor_user_id`) changed
@@ -629,7 +618,7 @@ impl NotificationDispatcher for RecordingNotificationDispatcher {
                 .min_by_key(|page| {
                     page.status != crate::escalation::UserNotificationExecutionStatus::Scheduled
                 })
-                .ok_or_else(|| DomainError::Internal(PAGE_NOT_WRITTEN_MESSAGE.to_string()))?;
+                .ok_or_else(|| DomainError::Failed(PAGE_NOT_WRITTEN_MESSAGE.to_string()))?;
             store
                 .upsert_user_on_call_log_timeline(crate::escalation::UserOnCallLogTimelineRecord {
                     id: Uuid::new_v4().to_string(),
@@ -647,7 +636,7 @@ impl NotificationDispatcher for RecordingNotificationDispatcher {
                 .await?;
         }
         if !delivered {
-            return Ok(DispatchPageOutcome::NotSent(WhyNotSent::NotDelivered));
+            return Ok(DispatchPageOutcome::NotSent);
         }
         self.sent.write().push(DispatchedNotification {
             kind: "page".to_string(),
@@ -661,9 +650,9 @@ impl NotificationDispatcher for RecordingNotificationDispatcher {
     async fn dispatch_setup_reminder(
         &self,
         project_id: &str,
-        user_id: &str,
+        person: &PersonReadiness,
     ) -> Result<(), DomainError> {
-        let lower = user_id.to_lowercase();
+        let lower = person.user_id.to_lowercase();
         if self.failed_reminder_users.read().contains(&lower) {
             return Err(DomainError::ServiceUnavailable(
                 "SMTP delivery failed".to_string(),
@@ -673,7 +662,7 @@ impl NotificationDispatcher for RecordingNotificationDispatcher {
             kind: "setupReminder".to_string(),
             project_id: project_id.to_lowercase(),
             target_id: lower,
-            message: "Please complete your on-call notification setup.".to_string(),
+            message: person.reasons.join("; "),
         });
         Ok(())
     }
@@ -745,7 +734,7 @@ impl NotificationDispatcher for UndeliveredNotificationDispatcher {
     async fn dispatch_setup_reminder(
         &self,
         _project_id: &str,
-        _user_id: &str,
+        _person: &PersonReadiness,
     ) -> Result<(), DomainError> {
         Err(DomainError::ServiceUnavailable(
             SETUP_REMINDER_NOT_SENT_MESSAGE.to_string(),

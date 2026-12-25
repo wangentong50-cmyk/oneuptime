@@ -11,7 +11,9 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::common::{eventually, port_of, recv_from, reply, udp, HttpRecorder, Shared, TestResult};
+use crate::common::{
+    ack, eventually, port_of, recv_from, reply, udp, HttpRecorder, Shared, TestResult,
+};
 use ou_sip_gateway::g711::{encode_alaw, encode_mulaw, generate_sine_tone_pcm16};
 use ou_sip_gateway::inbound::{
     extract_sip_user, SipInboundServer, SipInboundServerConfig, SipInboundTransportMode,
@@ -24,6 +26,7 @@ use ou_sip_gateway::sip_message::{
 use ou_sip_gateway::transport::{SipEndpointConfig, SipTransportKind};
 use ou_sip_gateway::tts::{TtsBackendKind, TtsEngine, TtsEngineConfig, TtsPreference};
 use ou_sip_gateway::verify_gateway_signature;
+use ou_sip_gateway::webhook::Patience;
 
 const SECRET: &str = "inbound-sip-hmac-secret";
 
@@ -590,6 +593,7 @@ async fn a_caller_who_hangs_up_over_tcp_while_it_rings_cancels_the_responders_le
         let (messages, remainder) = extract_sip_stream_messages(&buf);
         buf = remainder;
         if let Some(ok) = messages.iter().find(|m| m.is_response && m.code() == 200) {
+            client.write_all(&ack(ok)).await?;
             break ok.header("to").unwrap_or_default().to_string();
         }
     };
@@ -616,7 +620,7 @@ async fn a_caller_who_hangs_up_over_tcp_while_it_rings_cancels_the_responders_le
         .wait_for("/dial-status/cancel-test", Duration::from_secs(3))
         .await
         .ok_or("no dial status")?;
-    assert!(saw_cancel.load(Ordering::SeqCst));
+    assert!(eventually(Duration::from_secs(2), || saw_cancel.load(Ordering::SeqCst)).await);
     // The CANCEL names the INVITE's sequence number.
     assert_eq!(cancel_cseq.get().as_deref(), Some("1 CANCEL"));
     assert_eq!(canceled.json["status"], "canceled");
@@ -649,14 +653,21 @@ async fn a_caller_who_hangs_up_over_tcp_while_it_rings_cancels_the_responders_le
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_webhook_that_fails_or_answers_no_json_hangs_up() -> TestResult {
+async fn a_webhook_that_answers_no_steps_until_the_patience_is_over_hangs_up() -> TestResult {
     let hooks = HttpRecorder::start().await?;
-    // TwiML, which is no action array: the call ends at once.
+    // TwiML, which is no list of steps.
     hooks.respond_with(|_, _| "<Response><Hangup/></Response>".to_string());
-    let server = SipInboundServer::new(config(
-        format!("{}/voice", hooks.base_url),
-        SipInboundTransportMode::Udp,
-    ));
+    let server = SipInboundServer::with_patience(
+        config(
+            format!("{}/voice", hooks.base_url),
+            SipInboundTransportMode::Udp,
+        ),
+        Patience {
+            asks_for: Duration::from_millis(500),
+            pause: Duration::from_millis(100),
+            ..Patience::default()
+        },
+    );
     let (port, _) = server.start().await?;
     let caller = udp().await?;
     let caller_port = port_of(&caller)?;
@@ -684,6 +695,7 @@ async fn a_webhook_that_fails_or_answers_no_json_hangs_up() -> TestResult {
             let sdp = parse_sdp_answer(&msg.body)?;
             answer =
                 Some(json!({"pt": sdp.codec_payload_type, "te": sdp.telephone_event_payload_type}));
+            caller.send_to(&ack(&msg), ("127.0.0.1", port)).await?;
         }
         if msg.method.as_deref() == Some("BYE") {
             // No Contact: the BYE goes to the From's URI.

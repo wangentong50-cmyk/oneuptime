@@ -1,6 +1,7 @@
 //! Incident SLA rules and unresolved reminder rules.
 
 use super::*;
+use ou_db_pg::announce_update;
 
 // ============================================================================
 // 4. Incident SLA Rules & State Transitions
@@ -377,8 +378,8 @@ pub async fn on_incident_state_changed_sla(
             .ok()
             .flatten()
             .unwrap_or_else(|| "On Track".to_string());
-        let status: IncidentSlaStatus =
-            serde_json::from_value(Value::String(status_str)).unwrap_or(IncidentSlaStatus::OnTrack);
+        let status: IncidentSlaStatus = serde_json::from_value(Value::String(status_str.clone()))
+            .unwrap_or(IncidentSlaStatus::OnTrack);
 
         let mut rec = IncidentSlaRecord {
             id: sla_id.to_string(),
@@ -424,12 +425,22 @@ pub async fn on_incident_state_changed_sla(
         .execute(pool)
         .await
         .map_err(|e| pg_failed("IncidentSla.update_state", e))?;
+        let written: Vec<&str> = [
+            ("respondedAt", rec.responded_at != responded_at),
+            ("resolvedAt", rec.resolved_at.is_some()),
+            ("status", next_status != status_str),
+        ]
+        .into_iter()
+        .filter_map(|(column, is_new)| is_new.then_some(column))
+        .collect();
+        announce_update("IncidentSla", &[sla_id], &written).await;
     }
     Ok(())
 }
 
-/// Recalculates open SLA deadlines when an incident's severity, labels, or monitors change
-/// (or creates an SLA if none existed and a rule now matches).
+/// Moves an incident's open SLA to the rule that matches it now that its severity is another, its
+/// deadlines counted from when the SLA started (`IncidentSlaService.recalculateDeadlines`). Only
+/// a new incident, or one that is open again, starts an SLA.
 pub async fn recalculate_sla_for_incident(
     pool: &PgPool,
     service: &PgService,
@@ -452,7 +463,6 @@ pub async fn recalculate_sla_for_incident(
     .map_err(|e| pg_failed("IncidentSla.recalc_load", e))?;
 
     if open_slas.is_empty() {
-        let _ = start_sla_for_incident(pool, service, project_id, incident_id).await?;
         return Ok(());
     }
 
@@ -519,22 +529,14 @@ pub async fn recalculate_sla_for_incident(
             deleted_at: None,
         };
         if IncidentSlaEngine::recalculate_deadlines(&mut sla, &rule_rec) {
-            sqlx::query(
-                r#"UPDATE "IncidentSla"
-                   SET "incidentSlaRuleId" = $2,
-                       "responseDeadline" = $3,
-                       "resolutionDeadline" = $4,
-                       "updatedAt" = NOW(),
-                       "version" = "version" + 1
-                   WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-            )
-            .bind(sla_id)
-            .bind(matched.id)
-            .bind(sla.response_deadline)
-            .bind(sla.resolution_deadline)
-            .execute(pool)
-            .await
-            .map_err(|e| pg_failed("IncidentSla.recalc_update", e))?;
+            let columns = [
+                ("incidentSlaRuleId", json!(matched.id)),
+                ("responseDeadline", json!(sla.response_deadline)),
+                ("resolutionDeadline", json!(sla.resolution_deadline)),
+            ];
+            service
+                .write_columns("IncidentSla", sla_id, columns)
+                .await?;
         }
     }
     Ok(())
@@ -832,7 +834,8 @@ pub async fn refresh_reminder_schedule(
     record_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, DomainError> {
-    write_next_reminder(pool, kind, project_id, record_id, now, "").await
+    let record = (project_id, record_id);
+    write_next_reminder(pool, kind, record, now, ReminderCause::Rule).await
 }
 
 /// Has the reminders of a record follow a change of its state: they stop in a state its rule
@@ -841,22 +844,13 @@ pub async fn refresh_reminder_schedule(
 pub(crate) async fn stop_or_restart_reminders(
     pool: &PgPool,
     kind: ReminderRecordKind,
-    (project_id, record_id): (Uuid, Uuid),
+    record: (Uuid, Uuid),
 ) {
-    let starts_or_stops =
-        r#"AND ("nextReminderNotificationAt" IS NULL) <> ($2::timestamptz IS NULL)"#;
-    let written = write_next_reminder(
-        pool,
-        kind,
-        project_id,
-        record_id,
-        Utc::now(),
-        starts_or_stops,
-    );
+    let written = write_next_reminder(pool, kind, record, Utc::now(), ReminderCause::State);
     if let Err(err) = written.await {
         tracing::error!(
-            project_id = %project_id,
-            record_id = %record_id,
+            project_id = %record.0,
+            record_id = %record.1,
             kind = ?kind,
             error = %err,
             "Failed to stop or restart the reminders of a record whose state changed"
@@ -864,15 +858,42 @@ pub(crate) async fn stop_or_restart_reminders(
     }
 }
 
-/// Writes when `record_id` is next reminded of, counted from `now`, where `condition` holds:
-/// the time it worked out.
+/// Has the next reminder of a maintenance event follow its start, which was `before`: where its
+/// rule waits for the start, and the start was or is still ahead. Any other reminder is not
+/// counted from it, and stays when it is.
+pub(crate) async fn follow_moved_start(
+    pool: &PgPool,
+    project_id: Uuid,
+    event_id: Uuid,
+    before: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let kind = ReminderRecordKind::ScheduledMaintenance;
+    let cause = ReminderCause::StartMovedFrom(before);
+    write_next_reminder(pool, kind, (project_id, event_id), now, cause).await?;
+    Ok(())
+}
+
+/// Why the next reminder of a record is worked out again.
+#[derive(Debug, Clone, Copy)]
+enum ReminderCause {
+    /// Something its rule is matched on changed, the rule itself, or whether it reminds at all.
+    Rule,
+    /// Its state changed: only a reminder that stops or starts again is written.
+    State,
+    /// Only the start of a maintenance event changed, which was then.
+    StartMovedFrom(Option<DateTime<Utc>>),
+}
+
+/// Writes when a record is next reminded of, counted from `now`, where `cause` asks for it: the
+/// time it worked out. A time that is new starts the workflows that wait for a change of the
+/// record, unless it follows from its state, whose change has started them already.
 async fn write_next_reminder(
     pool: &PgPool,
     kind: ReminderRecordKind,
-    project_id: Uuid,
-    record_id: Uuid,
+    (project_id, record_id): (Uuid, Uuid),
     now: DateTime<Utc>,
-    condition: &str,
+    cause: ReminderCause,
 ) -> Result<Option<DateTime<Utc>>, DomainError> {
     let (table_name, state_col, has_starts_at) = match kind {
         ReminderRecordKind::Incident => ("Incident", "currentIncidentStateId", false),
@@ -909,7 +930,9 @@ async fn write_next_reminder(
         .try_get("stateId")
         .map_err(|e| pg_failed("refresh_reminder_schedule.stateId", e))?;
     let starts_at: Option<DateTime<Utc>> = row.try_get("startsAt").ok().flatten();
+    let is_ahead = |start: Option<DateTime<Utc>>| start.is_some_and(|start| start > now);
 
+    let mut waits_for_start = false;
     let next_at = if !enable_reminders {
         None
     } else if let Some(rule) =
@@ -921,33 +944,43 @@ async fn write_next_reminder(
         if stopped {
             None
         } else {
-            let reference = if kind == ReminderRecordKind::ScheduledMaintenance
-                && !rule.remind_while_scheduled
-            {
-                match starts_at {
-                    Some(sa) if sa > now => sa,
-                    _ => now,
-                }
-            } else {
-                now
-            };
-            Some(reference + Duration::minutes(rule.interval_minutes))
+            waits_for_start =
+                kind == ReminderRecordKind::ScheduledMaintenance && !rule.remind_while_scheduled;
+            let reference = starts_at.filter(|_| waits_for_start && is_ahead(starts_at));
+            Some(reference.unwrap_or(now) + Duration::minutes(rule.interval_minutes))
         }
     } else {
         None
     };
+    let condition = match cause {
+        ReminderCause::Rule => "",
+        ReminderCause::State => {
+            r#"AND ("nextReminderNotificationAt" IS NULL) <> ($2::timestamptz IS NULL)"#
+        }
+        ReminderCause::StartMovedFrom(before) => {
+            if !waits_for_start || !(is_ahead(before) || is_ahead(starts_at)) {
+                return Ok(None);
+            }
+            ""
+        }
+    };
 
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let written = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"UPDATE "{table_name}"
            SET "nextReminderNotificationAt" = $2,
                "updatedAt" = NOW()
-           WHERE "_id" = $1 AND "deletedAt" IS NULL {condition}"#
+           WHERE "_id" = $1 AND "deletedAt" IS NULL
+             AND "nextReminderNotificationAt" IS DISTINCT FROM $2 {condition}"#
     )))
     .bind(record_id)
     .bind(next_at)
     .execute(pool)
     .await
     .map_err(|e| pg_failed("refresh_reminder_schedule.update", e))?;
+    if written.rows_affected() > 0 && !matches!(cause, ReminderCause::State) {
+        let columns = ["nextReminderNotificationAt"];
+        announce_update(table_name, &[record_id], &columns).await;
+    }
 
     Ok(next_at)
 }
@@ -960,12 +993,9 @@ pub async fn refresh_open_records_for_reminder_rule(
     project_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<usize, DomainError> {
-    let record_ids: Vec<Uuid> = match kind {
+    let (table_name, state_col, open_state_ids) = match kind {
         ReminderRecordKind::Incident | ReminderRecordKind::Alert => {
             let (table_name, state_col, state_table) = match kind {
-                ReminderRecordKind::Incident => {
-                    ("Incident", "currentIncidentStateId", "IncidentState")
-                }
                 ReminderRecordKind::Alert => ("Alert", "currentAlertStateId", "AlertState"),
                 _ => ("Incident", "currentIncidentStateId", "IncidentState"),
             };
@@ -975,29 +1005,12 @@ pub async fn refresh_open_records_for_reminder_rule(
                 .filter(|s| !is_resolved_among(&states, &s.id))
                 .filter_map(|s| Uuid::parse_str(&s.id).ok())
                 .collect();
-            if open_state_ids.is_empty() {
-                Vec::new()
-            } else {
-                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    r#"SELECT "_id"
-                       FROM "{table_name}"
-                       WHERE "projectId" = $1
-                         AND "deletedAt" IS NULL
-                         AND "{state_col}" = ANY($2)
-                       ORDER BY "createdAt" DESC
-                       LIMIT 1000"#
-                )))
-                .bind(project_id)
-                .bind(&open_state_ids)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| pg_failed("refresh_open_records", e))?
-            }
+            (table_name, state_col, open_state_ids)
         }
         ReminderRecordKind::ScheduledMaintenance => {
             let states = load_maintenance_states(pool, project_id).await?;
             let resolved_ord = states.iter().find(|s| s.is_resolved).map(|s| s.order);
-            let open_state_ids: Vec<Uuid> = states
+            let open_state_ids = states
                 .iter()
                 .filter(|s| match resolved_ord {
                     Some(ord) => s.order < ord,
@@ -1005,26 +1018,24 @@ pub async fn refresh_open_records_for_reminder_rule(
                 })
                 .map(|s| s.id)
                 .collect();
-            if open_state_ids.is_empty() {
-                Vec::new()
-            } else {
-                sqlx::query_scalar(
-                    r#"SELECT "_id"
-                       FROM "ScheduledMaintenance"
-                       WHERE "projectId" = $1
-                         AND "deletedAt" IS NULL
-                         AND "currentScheduledMaintenanceStateId" = ANY($2)
-                       ORDER BY "createdAt" DESC
-                       LIMIT 1000"#,
-                )
-                .bind(project_id)
-                .bind(&open_state_ids)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| pg_failed("refresh_open_maint_records", e))?
-            }
+            (
+                "ScheduledMaintenance",
+                "currentScheduledMaintenanceStateId",
+                open_state_ids,
+            )
         }
     };
+    let record_ids: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        r#"SELECT "_id" FROM "{table_name}"
+           WHERE "projectId" = $1 AND "deletedAt" IS NULL AND "{state_col}" = ANY($2)
+           ORDER BY "createdAt" DESC
+           LIMIT {LIMIT_MAX}"#
+    )))
+    .bind(project_id)
+    .bind(&open_state_ids)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| pg_failed("refresh_open_records", e))?;
 
     let mut refreshed = 0usize;
     for rec_id in record_ids {

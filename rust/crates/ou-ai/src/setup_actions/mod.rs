@@ -36,12 +36,12 @@ pub mod status_page;
 pub mod website;
 pub mod words;
 pub mod workflow;
+pub mod workflow_change;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ou_db_pg::enterprise_features::EnterpriseFeatures;
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
 use ou_db_pg::server_products::{product_off_message, ServerProducts};
 use ou_db_pg::table_permission::ModelPermissions;
 use ou_db_pg::{
@@ -52,7 +52,10 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::ask_ai::page_context::PageContext;
+use crate::ask_ai::records_seen::RecordSeen;
 use crate::llm::LLMToolDefinition;
+use crate::service::ProjectLlm;
 use words::{CardWords, Sentence};
 
 /// Where a setup action runs (Node's `ToolContext`): the project of the request, never an
@@ -61,6 +64,9 @@ use words::{CardWords, Sentence};
 pub struct SetupActionContext {
     /// The project the request is for.
     pub project_id: Uuid,
+    /// The conversation it is asked for in (`ToolContext.conversationId`); none outside Ask
+    /// AI's chat.
+    pub conversation: Option<ConversationSoFar>,
     /// The person, as the request authenticated them, pinned to the project.
     pub props: InteractionProps,
     /// The app's service, its hooks registered: every read and create as the person.
@@ -83,12 +89,29 @@ pub struct SetupActionContext {
     /// Whether it runs outside Ask AI's chat (`isOutsideChat`): an MCP client's, which draws no
     /// card, so what a card offers is said in words.
     pub is_outside_chat: bool,
-    /// Relays on-call policy runs into `ou-domain-incidents`' record feed.
-    pub run_feed: OnCallRunFeedRelay,
-    /// Code-task gate and starter for Data Security AI code fixes (`fix_data_security_issue_with_ai`).
-    pub code_tasks: Option<Arc<crate::code_task::CodeTaskApiState>>,
     /// Active Enterprise Edition features (used to gate SCIM Push Groups team locks).
     pub enterprise_features: Option<Arc<dyn EnterpriseFeatures>>,
+    /// The page the conversation is about, which an action goes by where its call does not say
+    /// (`ToolContext.pageContext`); none outside Ask AI's chat.
+    pub page: Option<PageContext>,
+    /// The projects' AI service, which an investigation is started for; none while the server
+    /// has none.
+    pub project_llm: Option<Arc<dyn ProjectLlm>>,
+    /// What the conversation has shown the model of the records its actions change
+    /// (`ToolContext.recordsSeen`); none where nobody keeps that, outside Ask AI's chat.
+    pub records_seen: Option<Vec<RecordSeen>>,
+}
+
+/// The conversation an action is asked for in, with what the answer being written has read and
+/// shown so far. What its earlier answers did is on their messages.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConversationSoFar {
+    /// The conversation.
+    pub id: Uuid,
+    /// What the answer cites.
+    pub citations: Vec<Value>,
+    /// The lists and cards it shows.
+    pub widgets: Vec<Value>,
 }
 
 impl std::fmt::Debug for SetupActionContext {
@@ -128,6 +151,19 @@ pub struct Prepared {
     pub arguments: Map<String, Value>,
     /// What its card says. Without a title of the prepare's own, the action's title stands.
     pub words: CardWords,
+    /// Set when it would undo what was saved after the model last saw the record: it is then
+    /// made only once a person approved it, whatever the permission mode
+    /// (`notRunWithoutApproval`).
+    pub not_run_without_approval: Option<NotRunWithoutApproval>,
+}
+
+/// Why an action was not made without a person's approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotRunWithoutApproval {
+    /// What the model is told instead of a result.
+    pub told_model: String,
+    /// What the answer's record of the action says of it.
+    pub summary: &'static str,
 }
 
 /// Why a call was refused (`AIToolRefusal`).
@@ -190,6 +226,8 @@ pub struct ActionResult {
     pub citation_target: Option<Value>,
     /// The card it leaves under the answer (`widget`, `WidgetBuilder.actionCard`).
     pub card: Option<cards::ActionCard>,
+    /// What the model has seen of the record it made or changed (`recordSeen`).
+    pub record_seen: Option<RecordSeen>,
 }
 
 /// Why an action failed when it ran.
@@ -284,12 +322,9 @@ pub trait SetupAction: Send + Sync + std::fmt::Debug {
         self.is_setup_action()
     }
     /// Whether this call asks for the person's approval in every permission mode, Auto-run
-    /// included (`ObservabilityTool.asksInEveryMode`).
-    async fn asks_in_every_mode(
-        &self,
-        _args: &Map<String, Value>,
-        _ctx: &SetupActionContext,
-    ) -> bool {
+    /// included (`ObservabilityTool.asksInEveryMode`), by its arguments and by what its card
+    /// says of it.
+    fn asks_in_every_mode(&self, _args: &Map<String, Value>, _words: &CardWords) -> bool {
         self.is_setup_action()
     }
     /// Its card's title, from its arguments (`buildActionTitle`).
@@ -430,7 +465,7 @@ fn is_granted_any(held: &HeldPermissions, group: &[&str]) -> bool {
 
 /// Whether the person holds one of the group, and no block on any of it (`holdsAnyOf` with
 /// `labelledBlocksRefuse`).
-pub(crate) fn holds_any_of(held: &HeldPermissions, group: &[&str]) -> bool {
+pub fn holds_any_of(held: &HeldPermissions, group: &[&str]) -> bool {
     !is_blocked_from_any(held, group) && is_granted_any(held, group)
 }
 
@@ -461,9 +496,9 @@ pub(crate) fn permission_titles(permissions: &[&str]) -> String {
         .join(", ")
 }
 
-/// What the model is told when the person may not use the action, and why
+/// What the model is told when the person may not use the tool `name`, and why
 /// (`describePermissionRefusal`, `getPermissionRefusal`).
-pub(crate) fn permission_refusal(
+pub fn permission_refusal(
     name: &str,
     held: &HeldPermissions,
     groups: &[Vec<&'static str>],

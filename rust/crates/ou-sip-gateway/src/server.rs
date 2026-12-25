@@ -10,7 +10,9 @@ use std::convert::Infallible;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use axum::serve::Listener;
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -24,7 +26,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::callbacks::{is_valid_callback_url, post_signed, verify_gateway_signature};
+use crate::callbacks::{is_valid_callback_url, verify_gateway_signature, Report};
+use crate::calls::CallsInProgress;
 use crate::client::{CallOutcome, DtmfCallback, SipCallInput, SipCallResult, SipClient};
 use crate::js;
 use crate::registrar::{SipRegistrar, SipRegistrationStatus};
@@ -54,6 +57,7 @@ pub struct GatewayServerConfig {
 struct ServerState {
     config: GatewayServerConfig,
     tts: Arc<TtsEngine>,
+    calls: CallsInProgress,
 }
 
 /// The control API's HTTP server (`SipVoiceGatewayServer`).
@@ -261,6 +265,7 @@ pub fn resolve_sip_config(
         rtp_port_max: js::number_field(field("rtpPortMax"))
             .or_else(|| base.and_then(|b| b.rtp_port_max)),
         srtp_mode: Some(SipSrtpMode::parse_lenient(&srtp_mode)),
+        timers: base.map(|b| b.timers).unwrap_or_default(),
         transport: SipTransportKind::parse_lenient(&transport),
         pbx_host,
         pbx_port,
@@ -284,7 +289,11 @@ impl SipVoiceGatewayServer {
             ..TtsEngineConfig::default()
         }));
         Self {
-            state: Arc::new(ServerState { config, tts }),
+            state: Arc::new(ServerState {
+                config,
+                tts,
+                calls: CallsInProgress::default(),
+            }),
             port: AtomicU16::new(0),
             shutdown: CancellationToken::new(),
             accept: Mutex::new(None),
@@ -305,7 +314,7 @@ impl SipVoiceGatewayServer {
             .clone()
             .filter(|host| !host.is_empty())
             .unwrap_or_else(|| "0.0.0.0".to_string());
-        let listener = TcpListener::bind((host.as_str(), self.state.config.port)).await?;
+        let mut listener = TcpListener::bind((host.as_str(), self.state.config.port)).await?;
         let port = listener.local_addr()?.port();
         self.port.store(port, Ordering::SeqCst);
 
@@ -313,13 +322,11 @@ impl SipVoiceGatewayServer {
         let shutdown = self.shutdown.clone();
         let accept = tokio::spawn(async move {
             loop {
-                let accepted = tokio::select! {
+                // One that cannot be accepted is said in the log, and the next is tried a moment
+                // later.
+                let (stream, _) = tokio::select! {
                     () = shutdown.cancelled() => break,
-                    accepted = listener.accept() => accepted,
-                };
-                let Ok((stream, _)) = accepted else {
-                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    continue;
+                    accepted = Listener::accept(&mut listener) => accepted,
                 };
                 let state = Arc::clone(&state);
                 let shutdown = shutdown.clone();
@@ -342,6 +349,18 @@ impl SipVoiceGatewayServer {
             *slot = Some(accept);
         }
         Ok(port)
+    }
+
+    /// Places no new call from now on, lets those in progress come to their end for up to
+    /// `within`, and stops.
+    pub async fn finish(&self, within: Duration) {
+        let left = self.state.calls.finish(within).await;
+        if left > 0 {
+            tracing::warn!(
+                "The gateway stops with {left} calls it placed in progress or not reported"
+            );
+        }
+        self.stop().await;
     }
 
     /// Stops listening and drops every connection (`stop`).
@@ -537,24 +556,34 @@ async fn route(
             }
         }
 
+        let Some(call) = state.calls.begin() else {
+            return Ok(error_response(
+                503,
+                "The SIP voice gateway is stopping and takes no new calls.",
+            ));
+        };
+        let calls = state.calls.clone();
         let secret = state.config.gateway_secret.clone();
         let on_dtmf: DtmfCallback = {
             let call_id = call_id.clone();
+            let calls = calls.clone();
             Arc::new(move |digit: String| {
                 let action_url = truthy_string(actions.get(&digit));
                 let call_id = call_id.clone();
+                let calls = calls.clone();
                 let secret = secret.clone();
                 Box::pin(async move {
                     if let Some(url) = action_url {
-                        post_callback(
-                            &url,
-                            &DtmfActionCallback {
+                        // The call is over once a key is pressed, whatever comes of it.
+                        let telling = calls.go_on();
+                        tokio::spawn(async move {
+                            let _telling = telling;
+                            let pressed = DtmfActionCallback {
                                 call_id: &call_id,
                                 digit: &digit,
-                            },
-                            secret.as_deref(),
-                        )
-                        .await;
+                            };
+                            post_callback(&calls, &url, &pressed, secret.as_deref()).await;
+                        });
                     }
                 })
             })
@@ -572,11 +601,12 @@ async fn route(
             frame_interval_ms: js::number_field(fields.get("frameIntervalMs")),
             on_dtmf: Some(on_dtmf),
         };
-        let client = SipClient::new(sip, Arc::clone(&state.tts));
+        let client = SipClient::new(sip, Arc::clone(&state.tts)).among(&state.calls);
         let secret = state.config.gateway_secret.clone();
 
         if fields.get("sync").is_some_and(js::truthy) {
             let result = execute_call(
+                &calls,
                 &client,
                 input,
                 status_callback_url.as_deref(),
@@ -595,7 +625,9 @@ async fn route(
         // The call goes on after the 202.
         let placed_call_id = call_id.clone();
         tokio::spawn(async move {
+            let _call = call;
             let placed = execute_call(
+                &calls,
                 &client,
                 input,
                 status_callback_url.as_deref(),
@@ -609,6 +641,7 @@ async fn route(
             // call would stay calling.
             if let (Err(error), Some(url)) = (placed, status_callback_url.as_deref()) {
                 post_callback(
+                    &calls,
                     url,
                     &StatusCallback {
                         call_id: &placed_call_id,
@@ -638,6 +671,7 @@ async fn route(
 
 /// Places the call, then tells the status callback how it went.
 async fn execute_call(
+    calls: &CallsInProgress,
     client: &SipClient,
     input: SipCallInput,
     status_callback_url: Option<&str>,
@@ -646,6 +680,7 @@ async fn execute_call(
     let result = client.place_call(input).await?;
     if let Some(url) = status_callback_url {
         post_callback(
+            calls,
             url,
             &StatusCallback {
                 call_id: &result.call_id,
@@ -677,10 +712,27 @@ fn sip_endpoint_has_ctl(sip: &SipEndpointConfig) -> bool {
         })
 }
 
-/// A signed, best-effort POST (`postCallback`).
-async fn post_callback(url: &str, payload: &impl Serialize, secret: Option<&str>) {
+/// Posts `payload`, signed (`postCallback`). While OneUptime does not take it, it is sent again
+/// behind what goes on here; a gateway that is stopped waits for that too.
+async fn post_callback(
+    calls: &CallsInProgress,
+    url: &str,
+    payload: &impl Serialize,
+    secret: Option<&str>,
+) {
     let Ok(raw_body) = serde_json::to_string(payload) else {
         return;
     };
-    let _ = post_signed(url, raw_body, secret).await;
+    let report = Report {
+        url: url.to_owned(),
+        raw_body,
+        secret: secret.map(str::to_owned),
+    };
+    if !report.is_settled().await {
+        let telling = calls.go_on();
+        tokio::spawn(async move {
+            let _telling = telling;
+            report.send_again().await
+        });
+    }
 }

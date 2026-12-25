@@ -2,6 +2,7 @@
 //! what copies of a value share counted once, and nothing that has been
 //! dropped.
 
+use ou_config::js_json::JsValue;
 use ou_sandbox::js::regexp::JsRegExp;
 use ou_sandbox::{SandboxOptions, SandboxResult, SandboxRunner};
 use serde_json::json;
@@ -27,6 +28,94 @@ fn ran_out_of_memory(result: &SandboxResult) -> bool {
 }
 
 const FOUR_MIB: usize = 4 * 1024 * 1024;
+
+/// Runs `code` with four megabytes of memory.
+async fn run_in_little_memory(code: &str) -> SandboxResult {
+    SandboxRunner::new()
+        .run_code(
+            code,
+            SandboxOptions {
+                script_timeout_ms: 30_000,
+                memory_limit_bytes: FOUR_MIB,
+                ..SandboxOptions::default()
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_expression_counts_as_long_as_the_script_holds_it() {
+    let another = r"new RegExp(`item ${i} of ([a-z]{2,40}) at [0-9]{2}:[0-9]{2}`)";
+    let held = run_in_little_memory(&format!(
+        "const held = []; for (let i = 0; i < 5000; i++) held.push({another}); return held.length;"
+    ))
+    .await;
+    assert!(ran_out_of_memory(&held), "{held:?}");
+
+    // Let go of one after the other, they are never more than one.
+    let dropped = run_in_little_memory(&format!(
+        "let found = 0;
+         for (let i = 0; i < 600; i++) if ({another}.test('item 7 of pears at 12:30')) found++;
+         return found;"
+    ))
+    .await;
+    assert_eq!(dropped.script_error, None);
+    assert_eq!(dropped.return_value, json!(1));
+
+    // One that many values share is held once.
+    let shared = run_in_little_memory(
+        r"const held = [];
+          for (let i = 0; i < 5000; i++) held.push(/item ([a-z]{2,40}) at [0-9]{2}:[0-9]{2}/);
+          return held.length;",
+    )
+    .await;
+    assert_eq!(shared.script_error, None);
+    assert_eq!(shared.return_value, json!(5000));
+}
+
+/// Each part of a pattern is written once for `regex-automata`, and none of one with more parts
+/// than fit into an automaton.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn compiling_a_long_expression_takes_little_more_than_is_counted_for_it(
+) -> std::io::Result<()> {
+    let compile = |part: &str, count: usize| {
+        format!("return new RegExp({part:?}.repeat({count})).source.length;")
+    };
+    run(&compile("a.", 10)).await;
+    let before = ou_testkit::most_memory_kb()?;
+    for part in [".", r"\d", r"\S", "[^]", "a?", "|", "(a)", r"[^\w-]"] {
+        for length in [40_000, 80_000, 200_000] {
+            let compiled = run(&compile(part, length / part.len())).await;
+            assert_eq!(compiled.script_error, None, "{part}");
+        }
+    }
+    // With what the allocator keeps for the thread of each script. It used to be over 500 MB.
+    let took = ou_testkit::most_memory_kb()? - before;
+    assert!(took < 200_000, "{took} kB");
+    Ok(())
+}
+
+/// The matches of a global expression are used one after the other: all of them at once would be
+/// many times as large as the text.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn replacing_every_match_of_a_text_takes_little_more_than_the_text() -> std::io::Result<()> {
+    let replace = |count: usize| {
+        format!(
+            "const text = 'ab,'.repeat({count}).replace(/(a)(b),/g, '$2$1;');
+             return [text.length, text.slice(0, 6)];"
+        )
+    };
+    run(&replace(10)).await;
+    let before = ou_testkit::most_memory_kb()?;
+    let replaced = run(&replace(200_000)).await;
+    let took = ou_testkit::most_memory_kb()? - before;
+    assert_eq!(replaced.script_error, None);
+    assert_eq!(replaced.return_value, json!([600_000, "ba;ba;"]));
+    assert!(took < 20_000, "{took} kB");
+    Ok(())
+}
 
 #[tokio::test]
 async fn copies_of_a_value_share_what_it_holds() {
@@ -519,11 +608,11 @@ async fn adversarial_map_set_weakmap_nested_cycles_and_overwrites_and_fuel() {
          s.add(s); s.add(m); s.add(obj); s.add(arr);\n\
          wm.set(obj, m); wm.set(arr, s); ws.add(obj); ws.add(arr);\n\
          return m.size + s.size + (wm.has(obj) ? 1 : 0) + (ws.has(arr) ? 1 : 0);",
-        &serde_json::json!({}),
+        &JsValue::Null,
         Arc::clone(&host),
     )
     .await;
-    assert_eq!(cycle_res.ok().flatten(), Some(serde_json::json!(9)));
+    assert_eq!(cycle_res.ok().flatten(), Some(JsValue::Number(9.0)));
     assert!(
         host.memory.peak_bytes() >= 1024 * 1024,
         "expected >= 1 MiB tracked peak bytes, got {}",
@@ -576,4 +665,277 @@ async fn code_that_waits_counts_towards_the_memory_limit() {
     let too_many = run(100_000).await;
     let error = too_many.script_error.unwrap_or_default();
     assert!(error.contains("memory"), "{error}");
+}
+
+/// What a built-in makes of texts and lists is held to the script's memory while it is made, also
+/// what it needs only for a while.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_a_built_in_makes_counts_while_it_is_made() -> std::io::Result<()> {
+    // One text of 1 MB in 5,000 places.
+    let texts = "const list = Array(5000).fill('x'.repeat(1e6));";
+    let lists = "const list = Array(5000).fill(['x'.repeat(1e6)]);";
+    let long = "const text = 'ab'.repeat(3e7);";
+    let bytes = "const bytes = new Uint8Array(6e7);";
+    let numbers = "const numbers = new Float64Array(1e7).fill(1 / 3);";
+    let many = "const many = Array(3e6).fill(1);";
+    let own = "let n = 0; const own = () => 'x'.repeat(1e6) + n++;";
+    for (given, made) in [
+        (lists, "list.sort()"),
+        (lists, "list.toSorted()"),
+        (texts, "String.raw({ raw: list })"),
+        (texts, "''.concat(...list)"),
+        (texts, "new Function(...list)"),
+        (lists, "new URLSearchParams(list.map(item => [item, '1']))"),
+        (long, "new URL('https://example.com/?' + text)"),
+        (own, "Object.groupBy(Array(5000).fill(1), own)"),
+        (long, "text.split('')"),
+        (long, "Object.keys(text)"),
+        (long, "Object.entries(text)"),
+        (long, "Object.assign({}, text)"),
+        (long, "Object.getOwnPropertyNames(text)"),
+        (bytes, "Object.keys(bytes)"),
+        (bytes, "Object.values(bytes)"),
+        (bytes, "String(bytes)"),
+        (numbers, "String(numbers)"),
+        (many, "Object.getOwnPropertyNames(many)"),
+        (many, "Reflect.ownKeys(many)"),
+    ] {
+        let before = ou_testkit::most_memory_kb()?;
+        let result = run(&format!("{given} const made = {made}; return typeof made;")).await;
+        assert!(ran_out_of_memory(&result), "{made}: {result:?}");
+        // The 128 MB, and what it takes to make the last piece.
+        let took = ou_testkit::most_memory_kb()? - before;
+        assert!(took < 400_000, "{made}: {took} kB");
+    }
+    Ok(())
+}
+
+/// The names given to `JSON.stringify` are read once each, however often they are given and
+/// however many objects are written.
+#[tokio::test]
+async fn names_given_to_stringify_are_read_once_each() {
+    for (written, json) in [
+        (
+            "{ b: 1, a: 2, 7: 3, c: 4 }, ['a', 'b', 'a', 7, 'missing', '7']",
+            r#"{"a":2,"b":1,"7":3}"#,
+        ),
+        // More names than the object has.
+        (
+            "{ b: { a: 1, x: 2 }, a: 2 }, ['q', 'r', 'a', 's', 'b']",
+            r#"{"a":2,"b":{"a":1}}"#,
+        ),
+        (
+            "[{ toJSON: () => ({ a: 5, b: 6, c: 7 }) }], ['q', 'r', 'b', 's', 'a']",
+            r#"[{"b":6,"a":5}]"#,
+        ),
+        ("{ a: 1 }, Array(5000).fill('x'.repeat(1e6))", "{}"),
+    ] {
+        let result = run(&format!("return JSON.stringify({written});")).await;
+        assert_eq!(result.return_value, json!(json), "{written}: {result:?}");
+    }
+    let result = run("const names = Object.keys('x'.repeat(50000));
+         return JSON.stringify(Array(50000).fill({ 9: 1 }), names).length;")
+    .await;
+    assert_eq!(result.return_value, json!(50_000 * 8 + 1), "{result:?}");
+}
+
+#[tokio::test]
+async fn built_ins_make_the_same_of_small_values() {
+    for (code, value) in [
+        (
+            "['b', 'a', 10, 9, null, undefined, 'B', [2, 1]].sort().join('|')",
+            "10|2,1|9|B|a|b||",
+        ),
+        // By their UTF-16 units, not by their code points.
+        (
+            r"['\u{1F600}', '\uFFFD', '\uE000', 'z'].sort().map(t => t.codePointAt(0).toString(16)).join()",
+            "7a,1f600,e000,fffd",
+        ),
+        (r"String.raw`a${1}b\n${[2, 3]}c`", r"a1b\n2,3c"),
+        ("String.raw({ raw: 'xyz' }, 1, 2, 3)", "x1y2z"),
+        (
+            "'a'.concat(1, null, [2, 3], undefined)",
+            "a1null2,3undefined",
+        ),
+        (
+            "new Function('a', 'b', 'return a + b')(1, 2) + ':' + new Function()()",
+            "3:undefined",
+        ),
+        (
+            "'a\u{e9}b'.split('').join('|') + '/' + 'abc'.split('', 2) + '/' + 'a,b,c'.split(',', 2)",
+            "a|\u{e9}|b/a,b/a,b",
+        ),
+        (
+            "Object.entries('ab').join(';') + '|' + Object.getOwnPropertyNames('ab') + '|' + Reflect.ownKeys([1, 2])",
+            "0,a;1,b|0,1,length|0,1,length",
+        ),
+        (
+            "String(new Uint8Array([1, 2])) + '|' + String(new Float32Array([0.5, 2])) + '|' + new Int16Array(0)",
+            "1,2|0.5,2|",
+        ),
+        (
+            "Object.entries(Object.groupBy([1, 2, 3], n => n % 2 ? 'odd' : 'even')).join(';')",
+            "odd,1,3;even,2",
+        ),
+        (
+            "new URLSearchParams([['a', 1], ['b', [2, 3]], ['c']]).toString()",
+            "a=1&b=2%2C3",
+        ),
+        (
+            "new URLSearchParams('?a=1&a=%20&b').toString() + '|' + new URLSearchParams({ q: 'a b', n: 1 })",
+            "a=1&a=+&b=|q=a+b&n=1",
+        ),
+        (
+            "new URL('/p?q=1#h', 'https://example.com').searchParams.get('q')",
+            "1",
+        ),
+    ] {
+        let result = run(&format!("return {code};")).await;
+        assert_eq!(result.return_value, json!(value), "{code}: {result:?}");
+    }
+    let logged =
+        run("console.log('a', { b: 1 }, [2], null); console.log('x'.repeat(1e6), 'y');").await;
+    let messages: Vec<usize> = logged.log_messages.iter().map(String::len).collect();
+    assert_eq!(logged.log_messages[0], r#"a {"b":1} [2] null"#);
+    assert_eq!(messages.len(), 2, "{messages:?}");
+}
+
+/// The names of getters and of what classes have, the code of functions made of texts, and the
+/// texts of formatters count towards the script's memory as long as the script holds them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_functions_and_classes_hold_counts() -> std::io::Result<()> {
+    for held in [
+        "{ get [name + i]() { return 1; } }",
+        "{ set [name + i](value) {} }",
+        "Object.defineProperty({}, name + i, { get() { return 1; } })",
+        "class { [name + i]() {} }",
+        "class { get [name + i]() { return 1; } }",
+        "class { set [name + i](value) {} }",
+        "class { static [name + i]() {} }",
+        "class { static get [name + i]() { return 1; } }",
+        "new Function(code)",
+        "new Function(code).bind({})",
+        "new Function('a = () => {' + code + '}', '')",
+        "new Function('return function* () {' + code + '}')()()",
+        "new Intl.DateTimeFormat(name + i)",
+        "new Intl.DateTimeFormat('en', { timeZone: name + i })",
+        "new Intl.NumberFormat('en', { currency: name + i })",
+    ] {
+        let before = ou_testkit::most_memory_kb()?;
+        let result = run(&format!(
+            "const name = 'x'.repeat(100000);
+             const code = 'a;'.repeat(15000);
+             const list = [];
+             for (let i = 0; i < 20000; i++) list.push({held});
+             return list.length;"
+        ))
+        .await;
+        assert!(ran_out_of_memory(&result), "{held}: {result:?}");
+        let took = ou_testkit::most_memory_kb()? - before;
+        assert!(took < 400_000, "{held}: {took} kB");
+    }
+    // And the script's own code.
+    let result = run_in_little_memory(&"1;".repeat(20_000)).await;
+    assert!(ran_out_of_memory(&result), "{result:?}");
+    Ok(())
+}
+
+/// The text and the code of functions and classes are there once, however many are made of them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn functions_and_classes_share_their_code() -> std::io::Result<()> {
+    let nested = format!(
+        "{} return '{}'.length; {} return f().length;",
+        "function f() {".repeat(100),
+        "x".repeat(2_000_000),
+        "} return f();".repeat(99) + "}",
+    );
+    let numbers = "1,".repeat(10_000);
+    let each = |made: &str| {
+        format!(
+            "const code = 'a => 1;'.repeat(5000);
+             const list = [];
+             for (let i = 0; i < 1000; i++) {{ {made}; }}
+             return 1;"
+        )
+    };
+    for code in [
+        nested,
+        each(&format!("list.push(class {{ numbers = [{numbers}]; }})")),
+        each("list.push(new URLSearchParams('a=1'))"),
+        each("list.push(new TextEncoder(), new TextDecoder())"),
+        each("if (i < 100) new Function(code)"),
+    ] {
+        let before = ou_testkit::most_memory_kb()?;
+        let result = run(&code).await;
+        let shown: String = code.chars().take(200).collect();
+        assert_eq!(result.script_error, None, "{shown}");
+        let took = ou_testkit::most_memory_kb()? - before;
+        assert!(took < 80_000, "{shown}: {took} kB");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn functions_and_classes_show_the_text_they_are_written_as() {
+    for (code, text) in [
+        (
+            "function add(a, b) { return a + b; } return String(add);",
+            "function add(a, b) { return a + b; }",
+        ),
+        (
+            "const add = a => b => a + b; return add + ' | ' + add(1);",
+            "a => b => a + b | b => a + b",
+        ),
+        (
+            "return String({ \u{e9}t\u{e9}(a) { return a; } }.\u{e9}t\u{e9});",
+            "\u{e9}t\u{e9}(a) { return a; }",
+        ),
+        (
+            "class A { b = 1; static c() { return class D {}; } } return A + ' | ' + A.c();",
+            "class A { b = 1; static c() { return class D {}; } } | class D {}",
+        ),
+        (
+            "return String(new Function('a', 'b', 'return a'));",
+            "function anonymous(a,b\n) {\nreturn a\n}",
+        ),
+        (
+            "const make = new Function('a = c => c', 'return b => a(b)'); return make() + ' | ' + make()(2);",
+            "b => a(b) | 2",
+        ),
+        ("return new Function('a // the first', 'return a')(3) + '';", "3"),
+        (
+            "return (a => a).bind(1) + ' | ' + new URLSearchParams('').get;",
+            "function () { [native code] } | function get() { [native code] }",
+        ),
+        (
+            "try { new Function('/*', '*/) {'); } catch (error) { return error.name; }",
+            "SyntaxError",
+        ),
+        (
+            "try { new Function('a) { } (b', ''); } catch (error) { return error.name; }",
+            "SyntaxError",
+        ),
+        (
+            "const o = { get a() { return 1; }, set a(b) { this.c = b; }, get d() { return 2; } };
+             o.a = 5; return [o.a, o.c, o.d].join();",
+            "1,5,2",
+        ),
+        (
+            "class A { static get a() { return 1; } static b() { return 2; } static c = 3; #d = 4; e = this.#d;
+             get f() { return this.e + 1; } set g(h) { this.e = h; } }
+             const a = new A(); a.g = 9; return [A.a, A.b(), A.c, a.e, a.f].join();",
+            "1,2,3,9,10",
+        ),
+        (
+            "const f = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+             return f.format(1234.5) + new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(new Date(0));",
+            "$1,234.501/1/1970",
+        ),
+    ] {
+        let result = run(code).await;
+        assert_eq!(result.return_value, json!(text), "{code}: {result:?}");
+    }
 }

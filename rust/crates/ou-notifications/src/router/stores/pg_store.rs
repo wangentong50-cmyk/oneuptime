@@ -11,17 +11,19 @@ use serde_json::{Map, Value};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+use crate::delivery_health::ServerDeliveryReport;
 use crate::email_log::clip_text;
+use crate::messaging_push::MessagingError;
 use crate::notification_records::{
     record_provider_report, record_send_result_via_service, PROVIDER_REPORT_MOVES_ON_FROM,
 };
+use crate::project_messaging::detects_voicemail;
 use crate::push_support::{
     deactivate_gone_push_device, load_or_create_vapid_keys_via_service, VapidKeyPair,
 };
 use crate::router::EmailEventSecrets;
 use crate::sending_health::{
-    record_project_sending_outcome, record_server_sending_outcome, ProjectSendingOutcome,
-    ServerSendingOutcome,
+    record_server_delivery, record_server_sending_outcome, ServerSendingOutcome,
 };
 use crate::telegram_updates::TelegramVerificationOutcome;
 use crate::telephony_config::ServerTelephonyConfig;
@@ -37,6 +39,21 @@ fn log_words(said: Option<&str>) -> Option<String> {
     said.map(|said| clip_text(said, 500))
 }
 
+fn sms_log_of(row: &sqlx::postgres::PgRow) -> SmsLogCallbackRecord {
+    let id = |column: &str| row.get::<Option<Uuid>, _>(column).map(|id| id.to_string());
+    let created_at: Option<DateTime<Utc>> = row.try_get("createdAt").ok().flatten();
+    SmsLogCallbackRecord {
+        id: row.get::<Uuid, _>("_id").to_string(),
+        project_id: id("projectId"),
+        status: row.get("status"),
+        status_callback_token: row.get("statusCallbackToken"),
+        user_on_call_log_timeline_id: id("userOnCallLogTimelineId"),
+        from_number: row.get("fromNumber"),
+        to_number: row.get("toNumber"),
+        created_at,
+    }
+}
+
 fn call_log_of(row: &sqlx::postgres::PgRow) -> CallLogCallbackRecord {
     let id = |column: &str| row.get::<Option<Uuid>, _>(column).map(|id| id.to_string());
     let created_at: Option<DateTime<Utc>> = row.try_get("createdAt").ok().flatten();
@@ -45,8 +62,11 @@ fn call_log_of(row: &sqlx::postgres::PgRow) -> CallLogCallbackRecord {
         project_id: id("projectId"),
         provider_type: row.get("providerType"),
         status: row.get("status"),
+        status_message: row.get("statusMessage"),
         status_callback_token: row.get("statusCallbackToken"),
         user_on_call_log_timeline_id: id("userOnCallLogTimelineId"),
+        from_number: row.get("fromNumber"),
+        to_number: row.get("toNumber"),
         created_at,
     }
 }
@@ -337,7 +357,7 @@ impl NotificationDataStore for PgNotificationDataStore {
         let row = sqlx::query(
             r#"
             SELECT "_id", "projectId", "status", "statusCallbackToken", "userOnCallLogTimelineId",
-                   "createdAt"
+                   "fromNumber", "toNumber", "createdAt"
             FROM "SmsLog"
             WHERE "_id" = $1 AND "deletedAt" IS NULL
             "#,
@@ -347,19 +367,7 @@ impl NotificationDataStore for PgNotificationDataStore {
         .await
         .map_err(|e| DbError::Database(e.to_string()))?;
 
-        Ok(row.map(|r| SmsLogCallbackRecord {
-            id: r.get::<Uuid, _>("_id").to_string(),
-            project_id: r.get::<Option<Uuid>, _>("projectId").map(|u| u.to_string()),
-            status: r.get::<Option<String>, _>("status"),
-            status_callback_token: r.get::<Option<String>, _>("statusCallbackToken"),
-            user_on_call_log_timeline_id: r
-                .get::<Option<Uuid>, _>("userOnCallLogTimelineId")
-                .map(|u| u.to_string()),
-            created_at: r
-                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("createdAt")
-                .ok()
-                .flatten(),
-        }))
+        Ok(row.as_ref().map(sms_log_of))
     }
 
     async fn update_sms_log_status(
@@ -498,8 +506,8 @@ impl NotificationDataStore for PgNotificationDataStore {
         };
         let row = sqlx::query(
             r#"
-            SELECT "_id", "projectId", "status", "statusCallbackToken", "userOnCallLogTimelineId",
-                   "providerType", "createdAt"
+            SELECT "_id", "projectId", "status", "statusMessage", "statusCallbackToken",
+                   "userOnCallLogTimelineId", "providerType", "fromNumber", "toNumber", "createdAt"
             FROM "CallLog"
             WHERE "_id" = $1 AND "deletedAt" IS NULL
             "#,
@@ -725,7 +733,8 @@ impl NotificationDataStore for PgNotificationDataStore {
                     device_token: token,
                     device_name: r
                         .get::<Option<String>, _>("deviceName")
-                        .unwrap_or_else(|| "Device".to_owned()),
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| "Unknown Device".to_owned()),
                     device_type: r
                         .get::<Option<String>, _>("deviceType")
                         .unwrap_or_else(|| "Expo".to_owned()),
@@ -876,7 +885,7 @@ impl NotificationDataStore for PgNotificationDataStore {
         let row = sqlx::query(
             r#"
             SELECT "_id", "projectId", "status", "statusCallbackToken", "userOnCallLogTimelineId",
-                   "createdAt"
+                   "fromNumber", "toNumber", "createdAt"
             FROM "SmsLog"
             WHERE "providerMessageId" = $1 AND "deletedAt" IS NULL
             ORDER BY "createdAt" DESC
@@ -887,19 +896,7 @@ impl NotificationDataStore for PgNotificationDataStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DbError::Database(e.to_string()))?;
-        Ok(row.map(|r| SmsLogCallbackRecord {
-            id: r.get::<Uuid, _>("_id").to_string(),
-            project_id: r.get::<Option<Uuid>, _>("projectId").map(|u| u.to_string()),
-            status: r.get::<Option<String>, _>("status"),
-            status_callback_token: r.get::<Option<String>, _>("statusCallbackToken"),
-            user_on_call_log_timeline_id: r
-                .get::<Option<Uuid>, _>("userOnCallLogTimelineId")
-                .map(|u| u.to_string()),
-            created_at: r
-                .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("createdAt")
-                .ok()
-                .flatten(),
-        }))
+        Ok(row.as_ref().map(sms_log_of))
     }
 
     async fn find_call_log_by_provider_call_id(
@@ -912,8 +909,8 @@ impl NotificationDataStore for PgNotificationDataStore {
         }
         let row = sqlx::query(
             r#"
-            SELECT "_id", "projectId", "status", "statusCallbackToken", "userOnCallLogTimelineId",
-                   "providerType", "createdAt"
+            SELECT "_id", "projectId", "status", "statusMessage", "statusCallbackToken",
+                   "userOnCallLogTimelineId", "providerType", "fromNumber", "toNumber", "createdAt"
             FROM "CallLog"
             WHERE "providerCallId" = $1 AND "deletedAt" IS NULL
             ORDER BY "createdAt" DESC
@@ -998,21 +995,8 @@ impl NotificationDataStore for PgNotificationDataStore {
         let Ok(uuid) = parse_uuid(project_id) else {
             return Ok(true);
         };
-        let row = sqlx::query(
-            r#"
-            SELECT "detectVoicemailOnCalls"
-            FROM "Project"
-            WHERE "_id" = $1 AND "deletedAt" IS NULL
-            LIMIT 1
-            "#,
-        )
-        .bind(uuid)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| DbError::Database(e.to_string()))?;
-        Ok(row
-            .and_then(|r| r.get::<Option<bool>, _>("detectVoicemailOnCalls"))
-            .unwrap_or(true))
+        let is_on = detects_voicemail(&self.pool, uuid).await;
+        is_on.map_err(|error| DbError::Database(error.to_string()))
     }
 
     async fn set_sms_log_cost(
@@ -1064,12 +1048,8 @@ impl NotificationDataStore for PgNotificationDataStore {
     }
 
     async fn load_server_telephony_config(&self) -> Result<ServerTelephonyConfig, DbError> {
-        if let Some(env) = &self.env {
-            return ServerTelephonyConfig::read_through(&self.service, env).await;
-        }
-        let env = EnvSource::from_process_env()
-            .map_err(|error| DbError::Database(format!("Could not read the settings: {error}")))?;
-        ServerTelephonyConfig::read_through(&self.service, &env).await
+        let settings = self.settings()?;
+        ServerTelephonyConfig::read_through(&self.service, &settings).await
     }
 
     async fn load_global_telegram_config(&self) -> Result<GlobalTelegramConfig, DbError> {
@@ -1300,13 +1280,14 @@ impl NotificationDataStore for PgNotificationDataStore {
         record_send_result_via_service(&self.service, uuid, is_sent, status_message).await
     }
 
-    async fn is_on_call_timeline_acknowledged(&self, timeline_id: &str) -> Result<bool, DbError> {
+    async fn is_on_call_timeline_answered(&self, timeline_id: &str) -> Result<bool, DbError> {
         let Ok(uuid) = parse_uuid(timeline_id) else {
             return Ok(false);
         };
-        let acked: Option<bool> = sqlx::query_scalar(
+        let answered: Option<bool> = sqlx::query_scalar(
             r#"
-            SELECT (COALESCE("isAcknowledged", FALSE) OR "status" = 'Acknowledged')
+            SELECT (COALESCE("isAcknowledged", FALSE)
+                    OR "status" IN ('Acknowledged', 'Passed On'))
             FROM "UserOnCallLogTimeline"
             WHERE "_id" = $1 AND "deletedAt" IS NULL
             "#,
@@ -1315,7 +1296,7 @@ impl NotificationDataStore for PgNotificationDataStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DbError::Database(e.to_string()))?;
-        Ok(acked.unwrap_or(false))
+        Ok(answered.unwrap_or(false))
     }
 
     async fn apply_on_call_keypad_digit(
@@ -1327,17 +1308,19 @@ impl NotificationDataStore for PgNotificationDataStore {
             .await
     }
 
-    async fn record_email_delivery_event(
-        &self,
-        provider: &str,
-        kind: EmailDeliveryEventKind,
-        message_ids: &[String],
-        recipient: Option<&str>,
-        detail: Option<&str>,
-        code: Option<&str>,
-    ) -> Result<u64, DbError> {
-        self.record_email_delivery_event_impl(provider, kind, message_ids, recipient, detail, code)
-            .await
+    async fn resolve_record_of_page(&self, timeline_id: &str) -> Result<Option<String>, DbError> {
+        let Ok(timeline_id) = parse_uuid(timeline_id) else {
+            return Ok(None);
+        };
+        let Some(answers) = self.keypad_answers.get() else {
+            let why = "On-call pages cannot be answered on this server.";
+            return Err(DbError::Database(why.to_owned()));
+        };
+        answers.resolve(timeline_id).await
+    }
+
+    async fn record_email_delivery_event(&self, event: &EmailEvent) -> Result<u64, DbError> {
+        self.record_email_delivery_event_impl(event).await
     }
 
     async fn record_server_sending_health(
@@ -1349,13 +1332,8 @@ impl NotificationDataStore for PgNotificationDataStore {
             .map_err(|e| DbError::Database(e.to_string()))
     }
 
-    async fn record_project_call_sms_sending_health(
-        &self,
-        _project_id: &str,
-        _config_id: &str,
-        outcome: &ProjectSendingOutcome,
-    ) -> Result<(), DbError> {
-        record_project_sending_outcome(&self.pool, outcome, None)
+    async fn record_server_delivery(&self, report: &ServerDeliveryReport) -> Result<(), DbError> {
+        record_server_delivery(&self.pool, report)
             .await
             .map_err(|e| DbError::Database(e.to_string()))
     }
@@ -1367,12 +1345,17 @@ impl NotificationDataStore for PgNotificationDataStore {
     }
 
     async fn load_or_create_vapid_keys(&self) -> Result<Option<VapidKeyPair>, DbError> {
+        let settings = self.settings()?;
         load_or_create_vapid_keys_via_service(
             &self.service,
-            std::env::var("VAPID_PUBLIC_KEY").ok().as_deref(),
-            std::env::var("VAPID_PRIVATE_KEY").ok().as_deref(),
+            settings.get("VAPID_PUBLIC_KEY"),
+            settings.get("VAPID_PRIVATE_KEY"),
         )
         .await
-        .map_err(|e| DbError::Database(e.to_string()))
+        .map_err(|error| match error {
+            // What is there is no pair of keys.
+            MessagingError::Validation(why) | MessagingError::Crypto(why) => DbError::BadData(why),
+            error => DbError::Database(error.to_string()),
+        })
     }
 }

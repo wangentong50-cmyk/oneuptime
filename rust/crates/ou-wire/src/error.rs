@@ -91,6 +91,10 @@ impl ErrorField {
     }
 }
 
+/// What the answer to a failure nothing explained begins with: what failed is in the log.
+pub const UNEXPLAINED_SERVER_ERROR: &str =
+    "The server ran into a problem it could not explain, so this did not finish.";
+
 const EMPTY_ERROR_PHRASES: &[&str] = &[
     "server error",
     "internal server error",
@@ -214,15 +218,15 @@ pub fn build_error_response(
         None
     };
 
+    let mut body = details.cloned().unwrap_or_default();
     if is_empty_error_phrase(message) {
         let reference = request_id.and_then(to_error_reference);
         let fallback_msg = match &reference {
             Some(r) => format!(
-                "The server ran into a problem it could not explain, so this did not finish. Try again, and if it keeps failing, give this reference to your administrator or OneUptime support: {r}."
+                "{UNEXPLAINED_SERVER_ERROR} Try again, and if it keeps failing, give this reference to your administrator or OneUptime support: {r}."
             ),
-            None => "The server ran into a problem it could not explain, so this did not finish. Try again in a moment.".to_string(),
+            None => format!("{UNEXPLAINED_SERVER_ERROR} Try again in a moment."),
         };
-        let mut body = Map::new();
         body.insert(field.as_str().to_string(), Value::String(fallback_msg));
         if let Some(r) = reference {
             body.insert("reference".to_string(), Value::String(r));
@@ -234,12 +238,6 @@ pub fn build_error_response(
         };
     }
 
-    let mut body = Map::new();
-    if let Some(extra) = details {
-        for (k, v) in extra {
-            body.insert(k.clone(), v.clone());
-        }
-    }
     body.insert(
         field.as_str().to_string(),
         Value::String(message.to_string()),

@@ -42,11 +42,13 @@ use ou_notifications::chat_members::{member_props, ChatRefusal};
 use ou_notifications::custom_channel::{
     send_custom_channel, CustomChannelConfig, CustomChannelFailure, MqttChannelConfig,
 };
+use ou_notifications::delivery_health::ServerDeliveryReport;
 use ou_notifications::delivery_reports::{
     count_email_event, count_whatsapp_report, ReportedMessage,
 };
 use ou_notifications::email::{HttpMailApi, SmtpOAuthConfig, SmtpOAuthGrant, SmtpOAuthService};
 use ou_notifications::email_color::template_variables;
+use ou_notifications::email_events::EmailEvent;
 use ou_notifications::email_providers::{
     AmazonSesTransport, GraphOAuth, MailgunRegion, MailgunTransport, MicrosoftGraphTransport,
     PostmarkTransport,
@@ -64,7 +66,7 @@ use ou_notifications::push_support::{
 };
 use ou_notifications::remediation_approval::VIEW_APPROVE_REMEDIATION;
 use ou_notifications::router::incoming_call::{
-    generate_greeting_and_dial_twiml, generate_hangup_twiml, PgIncomingCallStore,
+    generate_greeting_and_dial_twiml, generate_hangup_twiml, GreetingSpeech, PgIncomingCallStore,
 };
 use ou_notifications::router::stores::{
     CallLogCallbackRecord, ClaimedTelegramRow, EmailDeliveryEventKind, GlobalTelegramConfig,
@@ -74,10 +76,7 @@ use ou_notifications::router::stores::{
 };
 use ou_notifications::router::{EmailEventSecrets, NotificationRouterState};
 use ou_notifications::rules::UserOnCallPageStatus;
-use ou_notifications::sending_health::{
-    ProjectSenderType, ProjectSendingOutcome, ProjectSendingPart, ServerSendingChannel,
-    ServerSendingOutcome,
-};
+use ou_notifications::sending_health::{ServerSendingChannel, ServerSendingOutcome};
 use ou_notifications::slack::{markdown_to_slack_mrkdwn, SlackClient};
 use ou_notifications::smpp_snpp::parse_snpp_response_line;
 use ou_notifications::smtp_egress::EgressPolicy;
@@ -190,7 +189,7 @@ async fn pure_helpers_links_refusals_health_delivery_twiml_and_speech_fallback()
     let moved = WhatsAppStatusMoved {
         from: None,
         project_id: Some(Uuid::new_v4()),
-        is_on_call_page: true,
+        page: Some(Uuid::new_v4()),
         created_at: Some(Utc::now()),
     };
     count_whatsapp_report(
@@ -216,7 +215,7 @@ async fn pure_helpers_links_refusals_health_delivery_twiml_and_speech_fallback()
         "+15550002222",
         15,
         "https://app.test/cb?a=1&b=<2>\"3\"\t\n\r",
-        Some("fr"),
+        GreetingSpeech::NO_VOICE_CHOSEN,
     );
     assert!(dial.contains("&amp;"));
     assert!(dial.contains("&lt;"));
@@ -224,7 +223,15 @@ async fn pure_helpers_links_refusals_health_delivery_twiml_and_speech_fallback()
     assert!(dial.contains("&#x9;"));
     assert!(dial.contains("&#xA;"));
     assert!(dial.contains("&#xD;"));
-    let _hangup = generate_hangup_twiml(Some("Bye"), Some("es"));
+    let spanish = GreetingSpeech {
+        voice: Some("Polly.Lupe-Neural"),
+        language: Some("es-US"),
+    };
+    let hangup = generate_hangup_twiml(Some("Adiós"), spanish);
+    assert!(
+        hangup.contains(r#"<Say voice="Polly.Lupe-Neural" language="es-US">Adiós</Say><Hangup/>"#),
+        "{hangup}"
+    );
 
     // 7. Debug redaction impls on ProjectAuth & WorkspaceUserGroupError & Target
     let auth = ProjectAuth {
@@ -463,7 +470,7 @@ async fn live_pg_chat_members_matrix_room_name_mattermost_not_in_team_and_record
     stub_auth.mode.store(2, Ordering::SeqCst);
     assert!(matches!(
         member_props(&pool, Some(&stub_auth), project_id, user_id).await,
-        Err(ChatRefusal::Said(_))
+        Err(ChatRefusal::Unavailable(_))
     ));
 
     // 2. Mock Matrix + Mattermost server for:
@@ -778,39 +785,16 @@ async fn notification_data_store_trait_default_methods_behave_safely() -> TestRe
             .record_on_call_timeline_provider_report("tl-1", "Delivered", "ok")
             .await?
     );
-    assert!(!store.is_on_call_timeline_acknowledged("tl-1").await?);
+    assert!(!store.is_on_call_timeline_answered("tl-1").await?);
     assert!(!store.apply_on_call_keypad_digit("tl-1", "1").await?);
     assert_eq!(
         store
-            .record_email_delivery_event(
-                "sendgrid",
-                EmailDeliveryEventKind::Delivered,
-                &["m1".to_owned()],
-                Some("a@example.com"),
-                None,
-                None,
-            )
+            .record_email_delivery_event(&email_event(EmailDeliveryEventKind::Delivered))
             .await?,
         0
     );
     store
         .record_server_sending_health(&ServerSendingOutcome::success(ServerSendingChannel::Sms))
-        .await?;
-    store
-        .record_project_call_sms_sending_health(
-            "p",
-            "c",
-            &ProjectSendingOutcome {
-                project_id: Uuid::new_v4(),
-                sender_type: ProjectSenderType::CallSmsConfig,
-                sender_id: Uuid::new_v4(),
-                part: ProjectSendingPart::Sms,
-                succeeded: true,
-                failure_reason: None,
-                error_code: None,
-                at: Utc::now(),
-            },
-        )
         .await?;
     assert_eq!(store.deactivate_push_device("tok").await?, 0);
     assert!(store.load_or_create_vapid_keys().await?.is_none());
@@ -822,6 +806,20 @@ async fn notification_data_store_trait_default_methods_behave_safely() -> TestRe
     .pg_service()
     .is_none());
     Ok(())
+}
+
+/// What SendGrid says became of an email.
+fn email_event(kind: EmailDeliveryEventKind) -> EmailEvent {
+    EmailEvent {
+        service: DeliveryProvider::SendGrid,
+        kind,
+        message_ids: vec!["m1".to_owned()],
+        recipient: Some("a@example.com".to_owned()),
+        answer: Some("550 bounced".to_owned()),
+        code: Some("550".to_owned()),
+        reply_code: Some("550".to_owned()),
+        at: None,
+    }
 }
 
 #[derive(Debug)]
@@ -867,6 +865,8 @@ impl NotificationDataStore for FaultyCallbackStore {
             status: Some("Sent".to_owned()),
             status_callback_token: Some("cb-tok-1".to_owned()),
             user_on_call_log_timeline_id: Some("tl-1".to_owned()),
+            from_number: Some("+14155550100".to_owned()),
+            to_number: Some("+14155550123".to_owned()),
             created_at: None,
         }))
     }
@@ -895,8 +895,11 @@ impl NotificationDataStore for FaultyCallbackStore {
             project_id: Some("p1".to_owned()),
             provider_type: None,
             status: Some("Calling".to_owned()),
+            status_message: None,
             status_callback_token: Some("cb-tok-1".to_owned()),
             user_on_call_log_timeline_id: Some("tl-1".to_owned()),
+            from_number: Some("+14155550100".to_owned()),
+            to_number: Some("+14155550123".to_owned()),
             created_at: None,
         }))
     }
@@ -937,7 +940,7 @@ impl NotificationDataStore for FaultyCallbackStore {
             Ok(true)
         }
     }
-    async fn is_on_call_timeline_acknowledged(&self, _: &str) -> Result<bool, DbError> {
+    async fn is_on_call_timeline_answered(&self, _: &str) -> Result<bool, DbError> {
         if self.fail_aux_writes {
             Err(DbError::Database("ack check err".to_owned()))
         } else {
@@ -947,6 +950,13 @@ impl NotificationDataStore for FaultyCallbackStore {
     async fn record_server_sending_health(&self, _: &ServerSendingOutcome) -> Result<(), DbError> {
         if self.fail_aux_writes {
             Err(DbError::Database("health err".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+    async fn record_server_delivery(&self, _: &ServerDeliveryReport) -> Result<(), DbError> {
+        if self.fail_aux_writes {
+            Err(DbError::Database("delivery err".to_owned()))
         } else {
             Ok(())
         }
@@ -964,12 +974,11 @@ async fn callback_gateway_handlers_faulty_store_error_and_health_paths() -> Test
             })),
             ..NotificationRouterState::default()
         });
-        let status_of = |is_told_to_the_page: bool| {
-            if fail_log_writes || (fail_aux_writes && is_told_to_the_page) {
-                StatusCode::INTERNAL_SERVER_ERROR
-            } else {
-                StatusCode::OK
-            }
+        // Each of these reports says how a message ended, which its page is told as well.
+        let answer = if fail_log_writes || fail_aux_writes {
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            StatusCode::OK
         };
 
         // Signed Twilio SMS callback ("failed")
@@ -992,7 +1001,7 @@ async fn callback_gateway_handlers_faulty_store_error_and_health_paths() -> Test
                 ))?,
         )
         .await?;
-        assert_eq!(r_sms.status, status_of(true));
+        assert_eq!(r_sms.status, answer);
 
         // Signed Twilio Call callback ("failed")
         let call_url = "https://oneuptime.test/call/status-callback/call-1/cb-tok-1";
@@ -1011,7 +1020,7 @@ async fn callback_gateway_handlers_faulty_store_error_and_health_paths() -> Test
                 .body(Body::from("CallStatus=failed&ErrorCode=31000"))?,
         )
         .await?;
-        assert_eq!(r_call.status, status_of(true));
+        assert_eq!(r_call.status, answer);
 
         // Signed Twilio AMD callback ("machine_start")
         let amd_url = "https://oneuptime.test/call/amd-callback/call-1/cb-tok-1";
@@ -1028,7 +1037,7 @@ async fn callback_gateway_handlers_faulty_store_error_and_health_paths() -> Test
                 .body(Body::from("AnsweredBy=machine_start"))?,
         )
         .await?;
-        assert_eq!(r_amd.status, status_of(true));
+        assert_eq!(r_amd.status, answer);
 
         // Gateway delivery callbacks for SMS (delivered & failed) and Call (completed & failed)
         for (kind, status_str) in [
@@ -1055,11 +1064,7 @@ async fn callback_gateway_handlers_faulty_store_error_and_health_paths() -> Test
                     .body(Body::from(body_bytes))?,
             )
             .await?;
-            assert_eq!(
-                r_gw.status,
-                status_of(status_str == "failed"),
-                "{kind} {status_str}"
-            );
+            assert_eq!(r_gw.status, answer, "{kind} {status_str}");
         }
     }
     Ok(())
@@ -1577,9 +1582,9 @@ async fn wave_h_members_withheld_debug_redaction_whatsapp_templates_teams_errors
         project_id: Some("proj-1"),
         written_at: Some(Utc::now()),
     };
-    count_email_event(false, true, reported, None);
-    count_email_event(true, false, reported, None);
-    count_email_event(false, false, reported, Some("550 bounced".to_owned()));
+    count_email_event(&email_event(EmailDeliveryEventKind::Spam), reported);
+    count_email_event(&email_event(EmailDeliveryEventKind::Delivered), reported);
+    count_email_event(&email_event(EmailDeliveryEventKind::Bounced), reported);
 
     // 2b. fit_notification_sms_for_sending (trimming turn-off footer fits into 1 SMS segment)
     //     + parse_snpp_response_line malformed lines + VAPID key pair mismatch

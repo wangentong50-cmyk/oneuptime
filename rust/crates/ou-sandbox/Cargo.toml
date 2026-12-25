@@ -18,6 +18,8 @@ data-encoding.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
+# `\p{...}` in a script's regular expressions.
+icu_properties.workspace = true
 md-5.workspace = true
 ou-http-kit.workspace = true
 parking_lot.workspace = true
@@ -37,9 +39,11 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 flate2.workspace = true
-# A test run again in a child process, NODE_EXTRA_CA_CERTS set.
-ou-http-kit = { workspace = true, features = ["testing"] }
+# A test run again in a child process, NODE_EXTRA_CA_CERTS set, and the TLS of the server's programs.
+ou-http-kit = { workspace = true, features = ["openssl", "testing"] }
 # HTTPS servers for the tests, with certificates made when they run.
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+# The most memory a test took.
+ou-testkit.workspace = true

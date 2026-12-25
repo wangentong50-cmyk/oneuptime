@@ -1,15 +1,15 @@
 use super::{
     check_public_webhook, confirm_subscription, default_email_subject, describe_subscriber_contact,
     describe_subscriber_limit, enforce_subscriber_rate_limit, get_subscription,
-    get_unsubscribe_link_details, holds_its_contact, is_valid_email, is_valid_phone,
-    is_valid_slack_webhook, is_valid_teams_webhook, language_to_store, manage_subscription,
-    normalize_subscriber_language, notice_channel_name, page_template_email, read_resource_ids,
-    reader_language_of, resolve_status_page_base_url, resolve_status_page_logo_url,
-    status_page_language, subscribe, subscriber_chat_message, subscriber_language,
-    subscriber_list_tab, subscriber_list_url, subscriber_sms_text, subscriber_webhook_payload,
-    team_unsubscribe_notice_email, unsubscribe_with_link, update_subscription,
-    validate_public_subscriber_webhook, verify_subscriber_token, ConfirmSubscriptionQuery,
-    LiveSubscriberNotifier, NewSubscriberMessages, SubscriberMessageKind, SubscriberMessageLimits,
+    get_unsubscribe_link_details, holds_its_contact, is_valid_email, is_valid_slack_webhook,
+    is_valid_teams_webhook, language_to_store, manage_subscription, normalize_subscriber_language,
+    notice_channel_name, page_template_email, read_resource_ids, reader_language_of,
+    resolve_status_page_base_url, resolve_status_page_logo_url, status_page_language, subscribe,
+    subscriber_chat_message, subscriber_language, subscriber_list_tab, subscriber_list_url,
+    subscriber_sms_text, subscriber_webhook_payload, team_unsubscribe_notice_email,
+    unsubscribe_with_link, update_subscription, validate_public_subscriber_webhook,
+    verify_subscriber_token, ConfirmSubscriptionQuery, LiveSubscriberNotifier,
+    NewSubscriberMessages, SubscriberMessageKind, SubscriberMessageLimits,
     SubscriberRateLimitChannel, SubscriberRateLimitContact, SubscriberRateLimitScope,
 };
 use crate::pg_store::PgPlatformStore;
@@ -1303,10 +1303,34 @@ impl HostResolver for Finds {
     }
 }
 
+/// What is logged.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `#17279`: whoever opens a status page could sign up with any URL, and find out from the
-/// answers which names the server's own network has.
+/// answers which names the server's own network has. Whoever runs the server reads the cause in
+/// its debug log.
 #[tokio::test]
 async fn a_visitor_is_not_told_whether_a_webhooks_host_name_exists() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let debug_log = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _logging = tracing::subscriber::set_default(debug_log);
     let mut said = Vec::new();
     for found in [
         None,
@@ -1322,6 +1346,14 @@ async fn a_visitor_is_not_told_whether_a_webhooks_host_name_exists() {
         said,
         [not_reached.clone(), not_reached.clone(), not_reached, None]
     );
+    let log = String::from_utf8_lossy(&logged.0.lock()).into_owned();
+    for cause in [
+        "db.example.com could not be resolved - no such host",
+        "db.example.com resolved to 10.0.0.5",
+        "db.example.com resolved to 127.0.0.1",
+    ] {
+        assert!(log.contains(cause), "{cause}: {log}");
+    }
     // An address is refused for what it shows.
     let written = check_public_webhook("https://10.0.0.5/hook", &Finds(None)).await;
     assert_eq!(
@@ -1976,9 +2008,6 @@ async fn subscriber_validation_routes_and_notifier_cover_all_channels_and_unsubs
     assert!(!is_valid_email("bad email@example.com"));
     assert!(!is_valid_email("no-at-sign"));
     assert!(!is_valid_email("a@.example.com"));
-    assert!(is_valid_phone("+1 (555) 123-4567"));
-    assert!(!is_valid_phone("123"));
-    assert!(!is_valid_phone("+1-555-abc-1234"));
     assert!(is_valid_slack_webhook(
         "https://hooks.slack.com/services/T0/B0/XX"
     ));

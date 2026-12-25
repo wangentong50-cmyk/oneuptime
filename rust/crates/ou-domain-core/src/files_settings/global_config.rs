@@ -1,3 +1,5 @@
+use ou_notifications::sending_entry::recipient_refusals;
+
 use super::*;
 
 // ============================================================================
@@ -10,19 +12,22 @@ use super::*;
 /// `serverSendingHealth` read by `PgCoreStore::get_global_config`). Never the
 /// version the server runs: Node tells it to master admins alone, since it
 /// says which published security issues the server still has. Projects choose
-/// their call voice only on a self-hosted server whose master admin let them
-/// (`ProjectCallVoice.areOffered`).
+/// their call voice only on a self-hosted server whose master admin, or whose
+/// environment, let them (`ProjectCallVoice.areOffered`).
 pub(super) async fn global_config_vars(
     State(state): State<Arc<CoreDomainState>>,
 ) -> Result<Json<Value>, DomainError> {
     let cfg = state.store.get_global_config().await?;
+    let can_choose_voice = projects_choose_call_voice(
+        Some(cfg.let_projects_choose_call_voice),
+        state.config.billing_enabled,
+    );
     Ok(Json(json!({
         "disableUserProjectCreation": cfg.disable_user_project_creation,
         "disablePushNotifications": cfg.disable_push_notifications,
         "canSendEmail": cfg.email_configured,
         "canSendSmsOrCall": cfg.twilio_configured,
-        "canProjectsChooseCallVoice":
-            !state.config.billing_enabled && cfg.let_projects_choose_call_voice,
+        "canProjectsChooseCallVoice": can_choose_voice,
     })))
 }
 
@@ -149,6 +154,11 @@ pub(super) fn build_server_channel_status(
     }
     if is_failing && failure.is_credentials_refused {
         status.insert("isCredentialsRefused".to_string(), json!(true));
+    }
+    // Those a provider refused, or did not reach, while every other message goes out (#12941).
+    let refusals = entry.map(recipient_refusals).unwrap_or_default();
+    if is_set_up && !refusals.is_empty() {
+        status.insert("recipientRefusals".to_string(), json!(refusals));
     }
     Value::Object(status)
 }
@@ -579,6 +589,10 @@ pub(super) async fn global_config_retention_projects_reached(
     })))
 }
 
+/// `GET /global-config/twilio-environment` (Node's `GlobalConfigAPI`): whether environment
+/// variables set the server's Twilio account and the voice of its calls, what they set and what
+/// is wrong with them. The Admin Dashboard shows it in place of the saved account, without an
+/// Edit button - master admins only.
 pub(super) async fn global_config_twilio_environment(
     State(state): State<Arc<CoreDomainState>>,
     headers: HeaderMap,
@@ -586,10 +600,11 @@ pub(super) async fn global_config_twilio_environment(
 ) -> Result<Json<Value>, DomainError> {
     let props = authenticate(&state, &headers, HashMap::new(), qp, None).await?;
     assert_master_admin(&props)?;
-    let cfg = state.store.get_global_config().await?;
-    Ok(Json(json!({ "configured": cfg.twilio_configured })))
+    Ok(Json(state.config.sending_environment.twilio.clone()))
 }
 
+/// `GET /global-config/email-environment`: likewise for the server's email settings, which the
+/// `GLOBAL_EMAIL_` variables set - master admins only.
 pub(super) async fn global_config_email_environment(
     State(state): State<Arc<CoreDomainState>>,
     headers: HeaderMap,
@@ -597,8 +612,7 @@ pub(super) async fn global_config_email_environment(
 ) -> Result<Json<Value>, DomainError> {
     let props = authenticate(&state, &headers, HashMap::new(), qp, None).await?;
     assert_master_admin(&props)?;
-    let cfg = state.store.get_global_config().await?;
-    Ok(Json(json!({ "configured": cfg.email_configured })))
+    Ok(Json(state.config.sending_environment.email.clone()))
 }
 
 /// `GET /global-config/update-status` (Node's `GlobalConfigAPI`): whether,
@@ -1611,7 +1625,7 @@ mod tests {
         )
         .await?;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(tw["configured"], true);
+        assert_eq!(tw["isSetByEnvironment"], false);
 
         let (st, em) = call_json(
             &app,
@@ -1622,7 +1636,7 @@ mod tests {
         )
         .await?;
         assert_eq!(st, StatusCode::OK);
-        assert_eq!(em["configured"], true);
+        assert_eq!(em["isSetByEnvironment"], false);
 
         // Retention projects reached (with kind+max, invalid partial query, and summary)
         let (st, r1) = call_json(

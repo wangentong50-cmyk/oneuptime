@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
 use ou_db_pg::server_products::{ProductKey, ServerProducts};
 use ou_db_pg::{
     DbError, InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor, UserPermission,
@@ -11,7 +10,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::plan_limits::PlanLimits;
-use super::words::Sentence;
+use super::words::{CardWords, Sentence};
 use super::{
     action, arg_bool, arg_optional_number, arg_string_array, check_before_approval, check_gates,
     delete_permissions, execute, read_permissions, setup_action, ActionFailure, ActionResult,
@@ -77,6 +76,7 @@ impl SetupAction for FakeAction {
                 citation: Sentence::plain("Done"),
                 citation_target: None,
                 card: None,
+                record_seen: None,
             }),
             "not_auth" => Err(ActionFailure::NotAuthorized("denied".to_string())),
             "payment" => Err(ActionFailure::PaymentRequired("upgrade".to_string())),
@@ -168,6 +168,7 @@ async fn setup_action_gates_check_before_approval_and_execute_branches() -> Test
 
     let mk_ctx = |props: InteractionProps, products: Option<ServerProducts>| SetupActionContext {
         project_id,
+        conversation: None,
         props,
         service: service.clone(),
         pool: pool.clone(),
@@ -178,9 +179,10 @@ async fn setup_action_gates_check_before_approval_and_execute_branches() -> Test
         public_origin: None,
         plan_limits: PlanLimits::default(),
         is_outside_chat: false,
-        run_feed: OnCallRunFeedRelay::default(),
-        code_tasks: None,
         enterprise_features: None,
+        page: None,
+        project_llm: None,
+        records_seen: None,
     };
 
     let fake_ok = FakeAction { mode: "ok" };
@@ -257,7 +259,7 @@ async fn setup_action_gates_check_before_approval_and_execute_branches() -> Test
 
     // 6. check_before_approval & execute outcome variants
     let good_ctx = mk_ctx(allowed, None);
-    assert!(fake_ok.asks_in_every_mode(&Map::new(), &good_ctx).await);
+    assert!(fake_ok.asks_in_every_mode(&Map::new(), &CardWords::default()));
     assert!(check_before_approval(
         &FakeAction {
             mode: "refuse_check"

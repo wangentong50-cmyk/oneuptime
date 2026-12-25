@@ -13,6 +13,7 @@ use crate::cron::HandlerError;
 use async_trait::async_trait;
 use ou_admin::health_findings::{InstallationHealthReport, PgInstallationHealthFindings};
 use ou_admin::health_history::HealthCheck;
+use ou_base_api::pg_auth::props_of_person_in_project;
 use ou_blob::{BlobBackendConfig, BlobError, BlobStore};
 use ou_cache::{
     AtomicCacheBackend, CacheBackend, LocalCacheBackend, PubSubBackend, ValkeyCacheBackend,
@@ -23,7 +24,7 @@ use ou_db_ch::ClickHouseClient;
 use ou_db_pg::enterprise_features::{CommunityEditionFeatures, EnterpriseFeatures};
 use ou_db_pg::trial_features::{NothingHeldBack, TrialFeatureGate};
 use ou_db_pg::workspace_messaging::{NotPortedWorkspaceMessaging, WorkspaceMessaging};
-use ou_db_pg::{InteractionProps, PgService};
+use ou_db_pg::{DbError, InteractionProps, PgService};
 use ou_notifications::email_service::{MailService, ProviderMailTransports};
 use ou_notifications::email_settings::{
     read_server_email_environment, SERVER_EMAIL_ENVIRONMENT_VARIABLES,
@@ -34,7 +35,9 @@ use ou_notifications::smtp_egress::EgressPolicy;
 use ou_notifications::workspace_bot_posts::WorkspaceBotPosts;
 use ou_notifications::workspace_user_groups::WorkspaceUserGroupSync;
 use ou_schema_ir::PgTableDescriptor;
+use ou_telemetry::otlp_codec::{OtlpLogsRequest, OtlpMetricsRequest};
 use ou_telemetry::OwnChanges;
+use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -66,14 +69,34 @@ pub trait RecordOnCallPolicyStarter: Send + Sync {
         record_id: Uuid,
     ) -> Result<(), String>;
 
+    /// Pages for a change of a record what the server that wrote the change did not get to.
+    /// `change` is what that server queued with it.
+    async fn page_for_change(&self, change: &serde_json::Value) -> Result<(), String>;
+
     /// Whether the grouping rule that put an alert in its episode pages for the episode instead
     /// of each alert (`suppressAlertNotifications`): asked of an alert whose create ended before
-    /// it said so.
+    /// it said so. Starts what is left of an episode that was opened again for the alert, and one
+    /// whose policies cannot be started does not page for it.
     async fn is_paged_by_episode(&self, project_id: Uuid, alert_id: Uuid) -> Result<bool, String>;
 
     /// Starts none of the policies of such an alert, and sees that its feed says so.
     async fn leave_paging_to_episode(&self, project_id: Uuid, alert_id: Uuid)
         -> Result<(), String>;
+
+    /// Draws the chat messages of the runs that page about a record: they come after the message
+    /// that says what the record is.
+    async fn draw_runs_of_record(&self, record_type: &str, record_id: Uuid) -> Result<(), String>;
+}
+
+/// Which monitors an auto import rule's devices have from the template the rule uses: a change
+/// that gives the rule another template moves them along.
+///
+/// Kept as a trait in `ou-workers` so `ou-app` can wire `ou-domain-core`'s rules without
+/// creating a circular crate edge.
+#[async_trait]
+pub trait AutoImportRuleMonitors: Send + Sync + fmt::Debug {
+    /// Their ids, whoever may see them.
+    async fn of_rule(&self, project_id: Uuid, rule_id: Uuid) -> Result<Vec<Uuid>, String>;
 }
 
 /// Where `InstanceHealth:RecordFindings` reads what OneUptime Health finds:
@@ -127,6 +150,28 @@ pub trait TelemetryImporter: Send + Sync + fmt::Debug {
         source_id: &str,
         payload: &serde_json::Value,
     ) -> Result<usize, String>;
+
+    /// [`Self::import_metrics`] of an export that is decoded already, `bytes` long as JSON.
+    async fn import_decoded_metrics(
+        &self,
+        _project_id: Uuid,
+        _source_id: &str,
+        _request: &OtlpMetricsRequest,
+        _bytes: u64,
+    ) -> Result<usize, String> {
+        Err("this importer takes no decoded metrics".to_string())
+    }
+
+    /// [`Self::import_logs`] of an export that is decoded already, `bytes` long as JSON.
+    async fn import_decoded_logs(
+        &self,
+        _project_id: Uuid,
+        _source_id: &str,
+        _request: &OtlpLogsRequest,
+        _bytes: u64,
+    ) -> Result<usize, String> {
+        Err("this importer takes no decoded logs".to_string())
+    }
 
     /// Whether `project_id` may take telemetry now, as every ingest path admits it: a project a
     /// master admin blocked may not, nor one pay-as-you-go billing refuses
@@ -211,6 +256,9 @@ pub struct ExecutorDeps {
     /// What stores the batches a Node.js server had accepted and not yet stored, which the server
     /// sets where it has the Valkey they wait in.
     pub accepted_batches: Option<Arc<dyn AcceptedBatchIngest>>,
+    /// Which monitors a project's auto import rule gave its devices: the server's rules, which
+    /// the server sets. Where it set none, a change that moves them fails and says so.
+    pub auto_import_rules: Option<Arc<dyn AutoImportRuleMonitors>>,
     /// Optional explicit [`BlobStore`] (e.g. injected in tests or server bootstrap). When
     /// `None`, [`Self::effective_blob_store`] resolves from `BLOB_STORE_BACKEND` /
     /// `BLOB_STORE_LOCAL_DIR` in [`Self::env`] if explicitly configured.
@@ -248,6 +296,7 @@ impl fmt::Debug for ExecutorDeps {
             .field("has_claims", &self.claims.is_some())
             .field("telemetry_importer", &self.telemetry_importer)
             .field("accepted_batches", &self.accepted_batches)
+            .field("auto_import_rules", &self.auto_import_rules)
             .field("has_blob_store", &self.blob_store.is_some())
             .finish_non_exhaustive()
     }
@@ -280,6 +329,7 @@ impl ExecutorDeps {
             trial_gate: Arc::new(NothingHeldBack),
             telemetry_importer: None,
             accepted_batches: None,
+            auto_import_rules: None,
             blob_store: None,
         }
     }
@@ -321,6 +371,13 @@ impl ExecutorDeps {
     #[must_use]
     pub fn with_accepted_batches(mut self, ingest: Arc<dyn AcceptedBatchIngest>) -> Self {
         self.accepted_batches = Some(ingest);
+        self
+    }
+
+    /// The same stores, asking `rules` which monitors an auto import rule gave its devices.
+    #[must_use]
+    pub fn with_auto_import_rules(mut self, rules: Arc<dyn AutoImportRuleMonitors>) -> Self {
+        self.auto_import_rules = Some(rules);
         self
     }
 
@@ -458,7 +515,7 @@ impl ExecutorDeps {
     }
 
     /// Where what only one server may do is claimed.
-    pub(crate) fn effective_claims(&self) -> Arc<dyn AtomicCacheBackend> {
+    pub fn effective_claims(&self) -> Arc<dyn AtomicCacheBackend> {
         match &self.claims {
             Some(claims) => Arc::clone(claims),
             None => PROCESS_CLAIMS.clone(),
@@ -556,6 +613,40 @@ pub fn root() -> InteractionProps {
 /// The table of `name`, as the schema has it.
 pub fn table(name: &'static str) -> Result<&'static PgTableDescriptor, String> {
     ou_db_pg::find_table(name).ok_or_else(|| format!("the schema has no table {name}"))
+}
+
+/// Whether `person` may read the record `id` of the table `name` in `project`, by the check a
+/// read of their own goes through: their roles in the project now, the resources those reach,
+/// their blocks, and who may see a private record.
+pub(crate) async fn may_read(
+    deps: &ExecutorDeps,
+    person: Uuid,
+    name: &'static str,
+    id: Uuid,
+    project: Uuid,
+) -> Result<bool, DbError> {
+    let project = project.to_string();
+    let props = props_of_person_in_project(&deps.pool, &person.to_string(), &project).await?;
+    let query = Map::from_iter([
+        ("_id".to_string(), json!(id.to_string())),
+        ("projectId".to_string(), json!(project)),
+    ]);
+    let select = Map::from_iter([("_id".to_string(), Value::Bool(true))]);
+    let table = table(name).map_err(DbError::Database)?;
+    let found = deps
+        .service
+        .find_by(table, query, Some(&select), None, 0, 1, &props, false)
+        .await;
+    match found {
+        Ok(found) => Ok(!found.rows.is_empty()),
+        Err(
+            DbError::BadData(_)
+            | DbError::NotAuthorized(_)
+            | DbError::Forbidden(_)
+            | DbError::PaymentRequired(_),
+        ) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// A run that failed with `err`, as the job's own error.

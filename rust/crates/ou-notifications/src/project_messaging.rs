@@ -28,7 +28,10 @@ use crate::email_service::{EmailSendOptions, MailService, OutgoingEmail};
 use crate::email_templates::EmailEnvelope;
 use crate::notification_records::NotificationRecords;
 use crate::sms_or_call_auto_recharge::AutoRechargeSettings;
-use crate::telephony_config::{count_sms_segments, is_high_risk_phone_number};
+use crate::telephony_config::{
+    count_sms_segments, is_high_risk_phone_number, ServerTelephonyConfig,
+};
+use crate::voice_sms::Sender;
 
 /// Per-channel messaging costs in integer US cents, as the server is configured with them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -533,6 +536,19 @@ pub async fn project_name(pool: &PgPool, project_id: Uuid) -> Result<Option<Stri
     Ok(name.flatten())
 }
 
+/// Whether the calls that page somebody in a project find out if voicemail answered them. It is
+/// on until the project switches it off, as the provider charges for each call it checks.
+pub async fn detects_voicemail(pool: &PgPool, project_id: Uuid) -> Result<bool, sqlx::Error> {
+    let is_on: Option<Option<bool>> = sqlx::query_scalar(
+        r#"SELECT "detectVoicemailOnCalls" FROM "Project"
+           WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
+    )
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(is_on.flatten().unwrap_or(true))
+}
+
 /// Atomically deducts `cost_cents` from `"Project"."smsOrCallCurrentBalanceInUSDCents"`
 /// after a provider accepted a billed message. Never fails the send on DB error.
 pub async fn deduct_project_messaging_balance(
@@ -646,6 +662,20 @@ impl ProjectSendChecks {
     /// Whether this server bills its projects for their messages (OneUptime Cloud).
     pub fn billing_enabled(&self) -> bool {
         self.billing_enabled
+    }
+
+    /// Gives a call on the server's Twilio account the voice its project chose, where projects
+    /// may choose one.
+    pub(crate) async fn speak_for_project(
+        &self,
+        server: &ServerTelephonyConfig,
+        sender: &mut Sender,
+        project_id: Option<&str>,
+    ) {
+        let project_id = project_id.and_then(|id| Uuid::try_parse(id.trim()).ok());
+        server
+            .speak_for_project(sender, project_id, &self.pool, self.billing_enabled)
+            .await;
     }
 
     /// What each message costs.

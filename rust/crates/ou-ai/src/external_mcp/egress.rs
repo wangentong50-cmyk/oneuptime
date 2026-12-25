@@ -14,8 +14,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use ou_http_kit::egress::{check_address, BlockedAddress};
 use ou_http_kit::{
-    certificate_name_mismatch, certificate_problem, node_tls_config_with, pinned_client_direct,
-    AllowlistEntry, CertificateCheck, CertificateProblem, NameMismatch, ProxyConfig, TrustRoots,
+    causes, certificate_name_mismatch, certificate_problem, connecting_within,
+    node_tls_config_with, pinned_client_direct, AllowlistEntry, CertificateCheck,
+    CertificateProblem, NameMismatch, ProxyConfig, TrustRoots,
 };
 
 use super::error::{FailureKind, McpError};
@@ -207,20 +208,19 @@ impl McpEgress {
         // A certificate is checked against the server's roots, a refusal kept in Node's
         // words. A TLS config that cannot be made fails the request: reqwest's own roots
         // would leave out the certificates `NODE_EXTRA_CA_CERTS` names (#14233).
-        let tls =
-            node_tls_config_with(CertificateCheck::Required, &self.trust_roots).map_err(|err| {
-                McpError::new(
-                    FailureKind::Unreachable,
-                    format!(
-                        "OneUptime could not set up the TLS client it reaches the {} with: {err}",
-                        TARGET_LABEL.to_lowercase()
-                    ),
-                )
-            })?;
+        let check = CertificateCheck::of_process();
+        let tls = node_tls_config_with(check, &self.trust_roots).map_err(|err| {
+            McpError::new(
+                FailureKind::Unreachable,
+                format!(
+                    "OneUptime could not set up the TLS client it reaches the {} with: {err}",
+                    TARGET_LABEL.to_lowercase()
+                ),
+            )
+        })?;
         // Node's `http` asks for no compressed answer, and reads none.
-        let mut builder = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .connect_timeout(CONNECT_TIMEOUT)
+        let builder = tls.onto(reqwest::Client::builder());
+        let mut builder = connecting_within(builder, CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_gzip()
             .no_brotli()
@@ -267,6 +267,9 @@ pub(crate) fn connection_failure(error: &(dyn StdError + 'static)) -> McpError {
     let refusal = certificate_problem(error)
         .map(|problem| match problem {
             CertificateProblem::IssuerUnknown => Err(problem.to_string()),
+            CertificateProblem::Other { code, words } if !code.starts_with("CERT_") => {
+                Err(words.to_string())
+            }
             problem => Ok(problem.code()),
         })
         .or_else(|| certificate_name_mismatch(error).map(|_| Ok(NameMismatch::CODE)));
@@ -276,9 +279,8 @@ pub(crate) fn connection_failure(error: &(dyn StdError + 'static)) -> McpError {
             Err(words) => format!("Could not reach the server: {words}"),
         });
     }
-    let mut cause: Option<&(dyn StdError + 'static)> = Some(error);
-    while let Some(current) = cause {
-        let io_kind = current
+    for cause in causes(error) {
+        let io_kind = cause
             .downcast_ref::<std::io::Error>()
             .map(std::io::Error::kind);
         if io_kind == Some(std::io::ErrorKind::ConnectionRefused) {
@@ -286,7 +288,7 @@ pub(crate) fn connection_failure(error: &(dyn StdError + 'static)) -> McpError {
         }
         // Node's ECONNRESET and EPIPE: the connection closed before the answer's head or
         // all of its body came.
-        let hung_up = current
+        let hung_up = cause
             .downcast_ref::<hyper::Error>()
             .is_some_and(hyper::Error::is_incomplete_message)
             || matches!(
@@ -300,7 +302,6 @@ pub(crate) fn connection_failure(error: &(dyn StdError + 'static)) -> McpError {
         if hung_up {
             return unreachable("The server closed the connection.");
         }
-        cause = current.source();
     }
     let mut words = error.to_string();
     let mut cause = error.source();

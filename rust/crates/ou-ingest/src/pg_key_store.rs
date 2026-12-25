@@ -312,7 +312,7 @@ impl CloudStreamActivityTracker {
         if let Some(seen) = should_write {
             let tracker = Arc::clone(self);
             let conn_id = key.to_string();
-            tokio::spawn(async move {
+            ou_runtime::requests::spawn(async move {
                 {
                     let _one_at_a_time = tracker.writing.lock().await;
                     Self::write_one(&pool, &conn_id, &seen, now).await;
@@ -556,9 +556,9 @@ impl PgTelemetryKeyStore {
     }
 
     /// The store, counting its keys' requests against their per-minute
-    /// ceilings with `limiter`: Valkey's ([`ValkeyRpmLimiter`]), where every
-    /// Node and Rust process counts them together. Without one, each
-    /// process counts its own.
+    /// ceilings with `limiter`: the server's cache's ([`ValkeyRpmLimiter`]),
+    /// where every process and every way in counts them together. Without
+    /// one, the store counts its own.
     ///
     /// [`ValkeyRpmLimiter`]: ou_telemetry::key_rate_limit::ValkeyRpmLimiter
     pub fn with_rate_limiter(self, limiter: Arc<dyn RpmRateLimiter>) -> Self {

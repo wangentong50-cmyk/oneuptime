@@ -8,9 +8,9 @@ use crate::metadata::{
 use crate::pending_invitee_profiles::{self, MembershipRecord, ProfileReader, WithheldProfile};
 use crate::props::{DbError, InteractionProps};
 use crate::query::{
-    compile_m2m_batch_read, extract_uuid, glob_to_like_pattern, sanitize_retired_query,
-    unwrap_typed_wire_scalar, CompiledSql, ScopePredicate, ScopedQueryBranch, SortDirection,
-    SortItem, COUNT_BY_GROUP_MAX_GROUPS,
+    compile_m2m_batch_read, extract_uuid, extract_wildcard_patterns, glob_to_like_pattern,
+    sanitize_retired_query, searched_text, unwrap_typed_wire_scalar, CompiledSql, ScopePredicate,
+    ScopedQueryBranch, SortDirection, SortItem, COUNT_BY_GROUP_MAX_GROUPS,
 };
 use crate::record_memory::bytes_of;
 use crate::record_privacy::{
@@ -128,6 +128,125 @@ impl InMemoryPgExecutor {
         let of_a_write = state.next_write_error.take();
         state.next_error = state.next_error.take().or(of_a_write);
         Self::take_injected_error(state, table_name)
+    }
+
+    fn insert_row(state: &mut InMemoryState, req: &InsertExecRequest) -> Result<(), DbError> {
+        state.executed_sql.push(req.compiled.clone());
+        Self::take_injected_write_error(state, req.table.table_name)?;
+        Self::check_unique(state, req.table.table_name, &req.row, None)?;
+
+        state
+            .tables
+            .entry(req.table.table_name.to_string())
+            .or_default()
+            .push(req.row.clone());
+
+        if let Some(src_id) = req.row.get("_id").and_then(|v| extract_uuid(v).ok()) {
+            for m2m in &req.m2m_writes {
+                let entry = state.m2m.entry(m2m.join_table.clone()).or_default();
+                for &dst in &m2m.target_ids {
+                    if !entry.contains(&(src_id, dst)) {
+                        entry.push((src_id, dst));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn update_rows(state: &mut InMemoryState, req: &UpdateExecRequest) -> Result<u64, DbError> {
+        state.executed_sql.push(req.compiled.clone());
+        Self::take_injected_write_error(state, req.table.table_name)?;
+
+        let matching_indices: Vec<usize> = state
+            .tables
+            .get(req.table.table_name)
+            .map(|rows| {
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        eval_branches(state, req.table, r, &req.branches, &req.props, false)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if matching_indices.is_empty() {
+            return Ok(0);
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        let mut updated_ids = Vec::new();
+        for &idx in &matching_indices {
+            if let Some(existing) = state
+                .tables
+                .get(req.table.table_name)
+                .and_then(|rows| rows.get(idx))
+                .cloned()
+            {
+                let mut candidate = existing;
+                for (k, v) in &req.patch {
+                    candidate.insert(k.clone(), v.clone());
+                }
+                let sid = candidate
+                    .get("_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                Self::check_unique(state, req.table.table_name, &candidate, sid.as_deref())?;
+            }
+        }
+
+        if let Some(rows) = state.tables.get_mut(req.table.table_name) {
+            for &idx in &matching_indices {
+                if let Some(row) = rows.get_mut(idx) {
+                    for (k, v) in &req.patch {
+                        row.insert(k.clone(), v.clone());
+                    }
+                    row.insert("updatedAt".to_string(), Value::String(now_str.clone()));
+                    let next_ver = row.get("version").and_then(Value::as_i64).unwrap_or(1) + 1;
+                    row.insert("version".to_string(), json!(next_ver));
+                    if let Some(u) = row.get("_id").and_then(|v| extract_uuid(v).ok()) {
+                        updated_ids.push(u);
+                    }
+                }
+            }
+        }
+
+        // Whole-list replacements from `data`
+        for rep in &req.m2m_replacements {
+            let entry = state.m2m.entry(rep.join_table.clone()).or_default();
+            entry.retain(|(s, _)| !updated_ids.contains(s));
+            for &src in &updated_ids {
+                for &dst in &rep.target_ids {
+                    if !entry.contains(&(src, dst)) {
+                        entry.push((src, dst));
+                    }
+                }
+            }
+        }
+
+        // Incremental ListChanges (`addToList` / `removeFromList`)
+        if let Some(changes) = &req.list_changes {
+            for (rel_name, change) in changes {
+                if let Some(rel) = find_relation(req.table, rel_name) {
+                    if let Some(jt) = rel.join_table {
+                        let entry = state.m2m.entry(jt.to_string()).or_default();
+                        for &src in &updated_ids {
+                            entry.retain(|(s, d)| !(*s == src && change.remove.contains(d)));
+                            for &dst in &change.add {
+                                if !entry.contains(&(src, dst)) {
+                                    entry.push((src, dst));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(matching_indices.len() as u64)
     }
 
     fn check_unique(
@@ -425,6 +544,16 @@ pub(super) fn eval_scope_pred(state: &InMemoryState, row: &PgRow, pred: &ScopePr
             let links = state.m2m.get(join_table);
             !links.is_some_and(|links| links.iter().any(|(source, _)| Some(*source) == row_id))
         }
+        ScopePredicate::AboveOtherColumnTimes {
+            column,
+            other,
+            times,
+        } => {
+            let number = |column: &str| row.get(column).and_then(Value::as_f64);
+            number(column)
+                .zip(number(other))
+                .is_some_and(|(value, other)| value > times * other)
+        }
         ScopePredicate::ProjectHasRecord {
             table,
             project_id,
@@ -441,12 +570,25 @@ pub(super) fn eval_scope_pred(state: &InMemoryState, row: &PgRow, pred: &ScopePr
                         .all(|pred| eval_scope_pred(state, record, pred))
             })
         }),
+        ScopePredicate::MadeByOrShared {
+            person,
+            said_in,
+            shared,
+        } => {
+            let made_by = row
+                .get("createdByUserId")
+                .and_then(|id| extract_uuid(id).ok());
+            let says = row.get(said_in).and_then(|said| said.get(shared));
+            made_by == Some(*person) || says == Some(&Value::Bool(true))
+        }
         ScopePredicate::PrivateRecord(condition) => eval_private_record(state, row, condition),
         // The rows in memory are not read as an AI run's rule reads them, in SQL: a rule on AI
         // runs keeps every row from the reader it narrows.
         ScopePredicate::AiRun(_) => false,
         // Nor as a subject's readers' rule reads them: it keeps every row from the run.
         ScopePredicate::ReadAudience(_) => false,
+        // Nor are a timeline's rows put in their order: a delete by query leaves every one.
+        ScopePredicate::KeptOnDelete { stays, .. } => *stays,
         ScopePredicate::NotPendingInvitee(reader) => eval_not_pending_invitee(state, row, *reader),
         ScopePredicate::Or(items) => items.iter().any(|p| eval_scope_pred(state, row, p)),
         ScopePredicate::And(items) => items.iter().all(|p| eval_scope_pred(state, row, p)),
@@ -670,11 +812,11 @@ pub(super) fn eval_field_cond(
     {
         match ObjectType::parse(tag) {
             Some(ObjectType::MultiSearch) => {
-                let term = cond
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let term = cond.as_object().map(searched_text);
+                let Some(Ok(term)) = term else {
+                    return false;
+                };
+                let term = term.to_ascii_lowercase();
                 return cond
                     .get("fields")
                     .and_then(Value::as_array)
@@ -891,6 +1033,7 @@ pub(super) fn eval_field_cond(
         Some((false, Some(fk), rel)) => {
             if cond.is_string()
                 || cond.is_null()
+                || cond.is_array()
                 || cond.as_object().and_then(|m| m.get("_type")).is_some()
             {
                 return eval_scalar_cond(row.get(fk), cond);
@@ -1034,32 +1177,27 @@ pub(super) fn eval_scalar_cond(cell: Option<&Value>, cond: &Value) -> bool {
                         };
                         return ge && le;
                     }
-                    ObjectType::Search => {
-                        let needle = rhs.as_str().unwrap_or("").to_ascii_lowercase();
-                        return cell
-                            .and_then(val_as_cmp_str)
-                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
-                    }
-                    ObjectType::StartsWith => {
-                        let needle = rhs.as_str().unwrap_or("").to_ascii_lowercase();
-                        return cell
-                            .and_then(val_as_cmp_str)
-                            .is_some_and(|s| s.to_ascii_lowercase().starts_with(&needle));
-                    }
-                    ObjectType::EndsWith => {
-                        let needle = rhs.as_str().unwrap_or("").to_ascii_lowercase();
-                        return cell
-                            .and_then(val_as_cmp_str)
-                            .is_some_and(|s| s.to_ascii_lowercase().ends_with(&needle));
-                    }
-                    ObjectType::NotContains => {
-                        if is_null {
-                            return true;
-                        }
-                        let needle = rhs.as_str().unwrap_or("").to_ascii_lowercase();
-                        return !cell
-                            .and_then(val_as_cmp_str)
-                            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+                    ObjectType::Search
+                    | ObjectType::StartsWith
+                    | ObjectType::EndsWith
+                    | ObjectType::NotContains => {
+                        let Ok(asked) = searched_text(map) else {
+                            return false;
+                        };
+                        let asked = asked.to_ascii_lowercase();
+                        let is_found = cell.and_then(val_as_cmp_str).is_some_and(|text| {
+                            let text = text.to_ascii_lowercase();
+                            match op {
+                                ObjectType::StartsWith => text.starts_with(&asked),
+                                ObjectType::EndsWith => text.ends_with(&asked),
+                                _ => text.contains(&asked),
+                            }
+                        });
+                        return if op == ObjectType::NotContains {
+                            is_null || !is_found
+                        } else {
+                            is_found
+                        };
                     }
                     ObjectType::Includes => {
                         return rhs
@@ -1079,15 +1217,7 @@ pub(super) fn eval_scalar_cond(cell: Option<&Value>, cond: &Value) -> bool {
                                 .is_some_and(|arr| !arr.iter().any(|v| scalar_eq(cell, v)));
                     }
                     ObjectType::Wildcard | ObjectType::NotWildcard => {
-                        let patterns: Vec<String> = match rhs {
-                            Value::String(s) => vec![s.clone()],
-                            Value::Array(arr) => arr
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(ToString::to_string)
-                                .collect(),
-                            _ => Vec::new(),
-                        };
+                        let patterns = extract_wildcard_patterns(map).unwrap_or_default();
                         let matched = cell.and_then(val_as_cmp_str).is_some_and(|hay| {
                             patterns
                                 .iter()
@@ -1104,7 +1234,8 @@ pub(super) fn eval_scalar_cond(cell: Option<&Value>, cond: &Value) -> bool {
             }
         }
     }
-    scalar_eq(cell, cond)
+    let is_any_of = |values: &Vec<Value>| values.iter().any(|value| scalar_eq(cell, value));
+    cond.as_array().is_some_and(is_any_of) || scalar_eq(cell, cond)
 }
 
 pub(super) fn scalar_eq(cell: Option<&Value>, cond: &Value) -> bool {
@@ -1392,125 +1523,26 @@ impl PgExecutor for InMemoryPgExecutor {
         })
     }
 
-    async fn insert(&self, req: &InsertExecRequest) -> Result<PgRow, DbError> {
+    async fn insert(&self, req: &InsertExecRequest) -> Result<InsertExecResult, DbError> {
         let mut state = self.state.lock();
-        state.executed_sql.push(req.compiled.clone());
-        Self::take_injected_write_error(&mut state, req.table.table_name)?;
-        Self::check_unique(&state, req.table.table_name, &req.row, None)?;
-
-        state
-            .tables
-            .entry(req.table.table_name.to_string())
-            .or_default()
-            .push(req.row.clone());
-
-        if let Some(src_id) = req.row.get("_id").and_then(|v| extract_uuid(v).ok()) {
-            for m2m in &req.m2m_writes {
-                let entry = state.m2m.entry(m2m.join_table.clone()).or_default();
-                for &dst in &m2m.target_ids {
-                    if !entry.contains(&(src_id, dst)) {
-                        entry.push((src_id, dst));
-                    }
-                }
-            }
+        let before = (!req.updates.is_empty()).then(|| (state.tables.clone(), state.m2m.clone()));
+        let written = Self::insert_row(&mut state, req).and_then(|()| {
+            let updates = req.updates.iter();
+            updates
+                .map(|update| Self::update_rows(&mut state, update))
+                .collect::<Result<Vec<u64>, DbError>>()
+        });
+        if let (Err(_), Some(before)) = (&written, before) {
+            (state.tables, state.m2m) = before;
         }
-
-        Ok(req.row.clone())
+        Ok(InsertExecResult {
+            row: req.row.clone(),
+            updated: written?,
+        })
     }
 
     async fn update(&self, req: &UpdateExecRequest) -> Result<u64, DbError> {
-        let mut state = self.state.lock();
-        state.executed_sql.push(req.compiled.clone());
-        Self::take_injected_write_error(&mut state, req.table.table_name)?;
-
-        let matching_indices: Vec<usize> = state
-            .tables
-            .get(req.table.table_name)
-            .map(|rows| {
-                rows.iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        eval_branches(&state, req.table, r, &req.branches, &req.props, false)
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        if matching_indices.is_empty() {
-            return Ok(0);
-        }
-
-        let now_str = Utc::now().to_rfc3339();
-        let mut updated_ids = Vec::new();
-        for &idx in &matching_indices {
-            if let Some(existing) = state
-                .tables
-                .get(req.table.table_name)
-                .and_then(|rows| rows.get(idx))
-                .cloned()
-            {
-                let mut candidate = existing;
-                for (k, v) in &req.patch {
-                    candidate.insert(k.clone(), v.clone());
-                }
-                let sid = candidate
-                    .get("_id")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string);
-                Self::check_unique(&state, req.table.table_name, &candidate, sid.as_deref())?;
-            }
-        }
-
-        if let Some(rows) = state.tables.get_mut(req.table.table_name) {
-            for &idx in &matching_indices {
-                if let Some(row) = rows.get_mut(idx) {
-                    for (k, v) in &req.patch {
-                        row.insert(k.clone(), v.clone());
-                    }
-                    row.insert("updatedAt".to_string(), Value::String(now_str.clone()));
-                    let next_ver = row.get("version").and_then(Value::as_i64).unwrap_or(1) + 1;
-                    row.insert("version".to_string(), json!(next_ver));
-                    if let Some(u) = row.get("_id").and_then(|v| extract_uuid(v).ok()) {
-                        updated_ids.push(u);
-                    }
-                }
-            }
-        }
-
-        // Whole-list replacements from `data`
-        for rep in &req.m2m_replacements {
-            let entry = state.m2m.entry(rep.join_table.clone()).or_default();
-            entry.retain(|(s, _)| !updated_ids.contains(s));
-            for &src in &updated_ids {
-                for &dst in &rep.target_ids {
-                    if !entry.contains(&(src, dst)) {
-                        entry.push((src, dst));
-                    }
-                }
-            }
-        }
-
-        // Incremental ListChanges (`addToList` / `removeFromList`)
-        if let Some(changes) = &req.list_changes {
-            for (rel_name, change) in changes {
-                if let Some(rel) = find_relation(req.table, rel_name) {
-                    if let Some(jt) = rel.join_table {
-                        let entry = state.m2m.entry(jt.to_string()).or_default();
-                        for &src in &updated_ids {
-                            entry.retain(|(s, d)| !(*s == src && change.remove.contains(d)));
-                            for &dst in &change.add {
-                                if !entry.contains(&(src, dst)) {
-                                    entry.push((src, dst));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(matching_indices.len() as u64)
+        Self::update_rows(&mut self.state.lock(), req)
     }
 
     async fn delete(&self, req: &DeleteExecRequest) -> Result<u64, DbError> {

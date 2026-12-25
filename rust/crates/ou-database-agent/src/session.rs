@@ -13,11 +13,12 @@
 use crate::rows::{Cell, Row};
 use crate::work::DatabaseAgentEngine;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow};
+use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow, PgValueFormat};
 use sqlx::{
     AssertSqlSafe, Column, ConnectOptions, Connection, Executor, Row as _, TypeInfo, ValueRef,
 };
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// How long a connection may take to open.
@@ -73,13 +74,13 @@ impl std::fmt::Debug for ReadOnlySession {
     }
 }
 
-async fn within<T>(
+async fn within<T, E: Into<SessionError>>(
     limit: Duration,
     what: &str,
-    work: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+    work: impl std::future::Future<Output = Result<T, E>>,
 ) -> Result<T, SessionError> {
     match tokio::time::timeout(limit, work).await {
-        Ok(result) => result.map_err(SessionError::from),
+        Ok(result) => result.map_err(Into::into),
         Err(_) => Err(SessionError(format!("{what} timed out."))),
     }
 }
@@ -92,13 +93,37 @@ fn whole_seconds(duration: Duration) -> u64 {
     duration.as_secs().max(1)
 }
 
+/// Connects to a MySQL or MariaDB server. One whose TLS cannot be used is reached without it
+/// where nobody asked for TLS, as MySQL's own clients do.
+pub async fn connect_mysql(options: &MySqlConnectOptions) -> Result<MySqlConnection, sqlx::Error> {
+    match options.connect().await {
+        Err(sqlx::Error::Tls(_)) if matches!(options.get_ssl_mode(), MySqlSslMode::Preferred) => {
+            let options = options.clone().ssl_mode(MySqlSslMode::Disabled);
+            options.connect().await
+        }
+        connected => connected,
+    }
+}
+
 impl ReadOnlySession {
-    /// Opens a read-only session to a PostgreSQL database.
-    pub async fn open_postgres(options: PgConnectOptions) -> Result<Self, SessionError> {
+    /// Opens a read-only session to a PostgreSQL database, at the first of `approved` that
+    /// answers where the caller looked up its host and may connect to those addresses alone.
+    /// `explain` says why one that cannot be reached was not.
+    pub async fn open_postgres(
+        options: PgConnectOptions,
+        approved: Option<&[IpAddr]>,
+        explain: fn(sqlx::Error) -> SessionError,
+    ) -> Result<Self, SessionError> {
         let options = options
             .application_name(APPLICATION_NAME)
             .statement_cache_capacity(0);
-        let connecting = ou_postgres_relay::connect(&options);
+        let connecting = async {
+            let connected = match approved {
+                Some(approved) => ou_postgres_relay::connect_at(&options, approved).await,
+                None => ou_postgres_relay::connect(&options).await,
+            };
+            connected.map_err(explain)
+        };
         let mut connection = within(CONNECT_TIMEOUT, "Connecting", connecting).await?;
         if let Err(error) = within(
             STATEMENT_TIMEOUT,
@@ -118,10 +143,32 @@ impl ReadOnlySession {
         })
     }
 
-    /// Opens a read-only session to a MySQL or MariaDB database (or server).
-    pub async fn open_mysql(options: MySqlConnectOptions) -> Result<Self, SessionError> {
+    /// The same to a MySQL or MariaDB database (or server). Its driver does not tell when an
+    /// address answers, so each has [`CONNECT_TIMEOUT`] to let the session in.
+    pub async fn open_mysql(
+        options: MySqlConnectOptions,
+        approved: Option<&[IpAddr]>,
+        explain: fn(sqlx::Error) -> SessionError,
+    ) -> Result<Self, SessionError> {
         let options = options.statement_cache_capacity(0);
-        let mut connection = within(CONNECT_TIMEOUT, "Connecting", options.connect()).await?;
+        let ways = match approved {
+            Some(approved) => approved
+                .iter()
+                .map(|address| options.clone().host(&address.to_string()))
+                .collect(),
+            None => vec![options],
+        };
+        let mut connected = Err(SessionError(
+            "No database address to connect to.".to_string(),
+        ));
+        for options in &ways {
+            let connecting = async { connect_mysql(options).await.map_err(explain) };
+            connected = within(CONNECT_TIMEOUT, "Connecting", connecting).await;
+            if connected.is_ok() {
+                break;
+            }
+        }
+        let mut connection = connected?;
         let setup = async {
             connection
                 .execute(sqlx::raw_sql("SET SESSION TRANSACTION READ ONLY"))
@@ -811,7 +858,6 @@ pub(crate) mod fake_mysql {
 mod tests {
     use super::fake_mysql::*;
     use super::*;
-    use sqlx::mysql::MySqlSslMode;
     use std::str::FromStr;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -869,7 +915,7 @@ mod tests {
             return Ok(());
         };
         let opts = PgConnectOptions::from_str(&pg_url)?;
-        let mut session = ReadOnlySession::open_postgres(opts).await?;
+        let mut session = ReadOnlySession::open_postgres(opts, None, SessionError::from).await?;
         assert_eq!(session.engine(), DatabaseAgentEngine::Postgresql);
         let rows = session
             .rows(
@@ -977,7 +1023,7 @@ mod tests {
             .username("root")
             .password("")
             .ssl_mode(MySqlSslMode::Disabled);
-        let mut session = ReadOnlySession::open_mysql(opts).await?;
+        let mut session = ReadOnlySession::open_mysql(opts, None, SessionError::from).await?;
         assert_eq!(session.engine(), DatabaseAgentEngine::Mysql);
 
         // Both text protocol (no params) and binary prepared protocol (with params).
@@ -1019,7 +1065,34 @@ mod tests {
             .username("root")
             .password("")
             .ssl_mode(MySqlSslMode::Disabled);
-        assert!(ReadOnlySession::open_mysql(fail_opts).await.is_err());
+        let refused = ReadOnlySession::open_mysql(fail_opts, None, SessionError::from).await;
+        assert!(refused.is_err());
+        Ok(())
+    }
+
+    /// The next approved address is taken when one does not let the session in, and the host is
+    /// never looked up in their place.
+    #[tokio::test]
+    async fn a_mysql_session_is_opened_at_the_first_approved_address_that_lets_it_in() -> TestResult
+    {
+        let port = spawn(|_| FakeReply::Ok).await?;
+        let options = MySqlConnectOptions::new()
+            .host("localhost")
+            .port(port)
+            .username("root")
+            .password("")
+            .ssl_mode(MySqlSslMode::Disabled);
+        let nobody = IpAddr::from([127, 0, 0, 2]);
+        let approved = [nobody, IpAddr::from([127, 0, 0, 1])];
+        let open = async |approved: &[IpAddr]| {
+            ReadOnlySession::open_mysql(options.clone(), Some(approved), SessionError::from).await
+        };
+        open(&approved).await?.close().await;
+        assert!(open(&[nobody]).await.is_err());
+        assert_eq!(
+            open(&[]).await.err().map(|error| error.0),
+            Some("No database address to connect to.".to_string())
+        );
         Ok(())
     }
 }

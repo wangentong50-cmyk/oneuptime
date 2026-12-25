@@ -5,7 +5,7 @@
 //! is over.
 
 use crate::entry_words::{archiving, cause, members_moved, state_changed, StateStage};
-use crate::feed::{columns, text_of};
+use crate::feed::{color_of, columns, text_of};
 use crate::incident_feed::FeedApiKeyActor;
 use crate::record_entries::{RecordEntry, RecordFeeds};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -94,6 +94,12 @@ fn kind_of(record: WorkspaceEventType) -> Option<Kind> {
         ),
         _ => None,
     }
+}
+
+/// Where a kind of record keeps its states: their table, its state timeline, and there the columns
+/// of the record and of its state. None for a record without states.
+pub fn state_tables(record: WorkspaceEventType) -> Option<(&'static str, [&'static str; 3])> {
+    kind_of(record).map(|kind| (kind.table, kind.timeline))
 }
 
 /// What a state means for the records in it.
@@ -197,12 +203,7 @@ impl RecordStates {
         };
         Some(StateMeaning {
             name: text_of(state, "name").unwrap_or_default().to_string(),
-            color: state.get("color").and_then(|color| {
-                color
-                    .as_str()
-                    .or_else(|| color.get("value").and_then(Value::as_str))
-                    .map(str::to_string)
-            }),
+            color: color_of(state).map(str::to_string),
             stage,
             is_complete,
             is_last: self
@@ -408,6 +409,28 @@ impl RecordFeeds {
         Ok(())
     }
 
+    /// Whether a record's feed tells of `change` in an entry written since `since`. The records an
+    /// episode took along, which its entry counts, are not compared.
+    pub async fn is_told_of(
+        &self,
+        service: &PgService,
+        change: &StateChange<'_>,
+        since: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let alone = StateChange {
+            members_moved: 0,
+            ..change.clone()
+        };
+        let kind = kind_of(change.record.event_type);
+        let post = self.try_state_change_post(service, &alone).await?;
+        let (Some(kind), Some(post)) = (kind, post) else {
+            return Ok(false);
+        };
+        let is_told = |said: &str| said.starts_with(&post.markdown);
+        self.has_entry_since(service, &change.record, kind.entry_type, since, is_told)
+            .await
+    }
+
     /// Draws a record's Created card and its channels' topic again, in the background, once it is
     /// in another state.
     pub async fn show_state(&self, change: &StateChange<'_>) {
@@ -552,7 +575,7 @@ impl RecordFeeds {
 /// run it on.
 pub async fn in_background(work: impl std::future::Future<Output = ()> + Send + 'static) {
     match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn(work)),
+        Ok(runtime) => drop(ou_runtime::requests::spawn_on(&runtime, work)),
         Err(_) => work.await,
     }
 }

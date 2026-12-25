@@ -10,17 +10,22 @@
 //! `evaluate_merged_page_standing`, starting a page whose start failed, and settling
 //! completed logs via `PgService` so `PageHooks` updates
 //! `"OnCallDutyPolicyExecutionLogTimeline"`. A try that fails is made again
-//! (`OnCallPolicyRunRetry`).
+//! (`OnCallPolicyRunRetry`). Beside it, the notifications that did not go out yet are sent
+//! again ([`send_again`]).
 
 use crate::live_notifications::{
     DispatchChannel, LaterRule, LiveNotificationDispatcher, LoadedPageRow,
     WAITING_FOR_LATER_RULES_MESSAGE,
 };
+use crate::paging_feed::text::read_merged_line;
 use crate::policy_runs::execute_pending::{
     record_lifecycle_state, PendingRecordKind, RecordLifecycleState,
 };
+use crate::policy_runs::page_endings::{
+    answered_reason, ends_only_by_answer, page_ended_message, RunOrigin,
+};
 use crate::policy_runs::rounds::{work_on, Round};
-use crate::state::{DispatchPageOutcome, DomainError, WhyNotSent};
+use crate::state::{DispatchPageOutcome, DomainError};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::future::BoxFuture;
 use ou_cache::CacheBackend;
@@ -29,9 +34,10 @@ use ou_delivery_ledger::timing::{self, ScheduledSendMoment};
 use ou_notifications::email_store::STUCK_NOTIFICATION_STATUS_MESSAGE;
 use ou_notifications::rules::{
     evaluate_merged_page_standing, get_due_rule_execution, get_first_owed_rule_execution,
-    get_repeat_claim_key, get_rule_execution_due_after_minutes, is_rule_for_severity,
-    is_rule_fully_executed, OnCallMergedPageStanding, OnCallRuleClaimInFlight, OnCallRunDescriptor,
-    PolicyRunStatus, UserNotificationEventType, UserOnCallPageRecord, UserOnCallPageStatus,
+    get_on_call_page_cover_name, get_on_call_page_merge_taken_over_message, get_repeat_claim_key,
+    get_rule_execution_due_after_minutes, is_rule_for_severity, is_rule_fully_executed,
+    OnCallMergedPageStanding, OnCallRuleClaimInFlight, OnCallRunDescriptor, PolicyRunStatus,
+    UserNotificationEventType, UserOnCallPageRecord, UserOnCallPageStatus,
     ON_CALL_RULE_CLAIM_CACHE_NAMESPACE, ON_CALL_RULE_CLAIM_SETTLE_AFTER_SECS,
 };
 use ou_runtime::app_metrics::notification::SendSchedule;
@@ -44,6 +50,7 @@ use uuid::Uuid;
 
 mod execution;
 mod retries;
+mod send_again;
 mod stuck_notifications;
 
 use execution::process_single_user_on_call_log;
@@ -106,6 +113,10 @@ pub struct UserOnCallPendingReport {
     pub skipped: u64,
     /// Logs marked `'Error'` or failed transiently.
     pub failed: u64,
+    /// Notifications that did not go out before, sent again.
+    pub notifications_sent_again: u64,
+    /// Notifications that did not go out, and are not sent again.
+    pub notifications_given_up: u64,
 }
 
 impl UserOnCallPendingReport {
@@ -116,6 +127,8 @@ impl UserOnCallPendingReport {
         self.claims_recovered += other.claims_recovered;
         self.skipped += other.skipped;
         self.failed += other.failed;
+        self.notifications_sent_again += other.notifications_sent_again;
+        self.notifications_given_up += other.notifications_given_up;
     }
 
     /// Total logs touched across all outcomes.
@@ -124,6 +137,8 @@ impl UserOnCallPendingReport {
             .saturating_add(self.completed)
             .saturating_add(self.merged_settled)
             .saturating_add(self.claims_recovered)
+            .saturating_add(self.notifications_sent_again)
+            .saturating_add(self.notifications_given_up)
     }
 }
 
@@ -182,17 +197,15 @@ fn parse_page_status(raw: &str) -> UserOnCallPageStatus {
     }
 }
 
-fn parse_policy_run_status(raw: &str) -> PolicyRunStatus {
-    match raw {
-        "Scheduled" => PolicyRunStatus::Scheduled,
-        "Started" => PolicyRunStatus::Started,
-        "Executing" => PolicyRunStatus::Executing,
-        "Acknowledged" => PolicyRunStatus::Acknowledged,
-        "Execution Completed" | "Execution Completed - No One Notified" => {
-            PolicyRunStatus::Completed
-        }
-        "Error" => PolicyRunStatus::Error,
-        _ => PolicyRunStatus::Executing,
+/// Whether a run is still paging, of the status it has: one that is gone, or waits for its
+/// hours, is not (`PAGING_RUN_STATUSES`).
+fn run_status_of(status: Option<&str>) -> PolicyRunStatus {
+    match status {
+        Some("Scheduled") => PolicyRunStatus::Scheduled,
+        Some("Started") => PolicyRunStatus::Started,
+        Some("Executing") => PolicyRunStatus::Executing,
+        Some("Error") => PolicyRunStatus::Error,
+        _ => PolicyRunStatus::Completed,
     }
 }
 
@@ -293,7 +306,7 @@ pub async fn atomic_claim_notification_rule<'e>(
 /// Atomically releases a previously claimed key ONLY if its stored value matches
 /// `expected_claimed_at` (pre-send failure give-back / crash recovery).
 pub async fn atomic_release_notification_rule_claim(
-    pool: &PgPool,
+    db: impl PgExecutor<'_>,
     log_id: Uuid,
     claim_key: &str,
     expected_claimed_at: &str,
@@ -309,7 +322,7 @@ pub async fn atomic_release_notification_rule_claim(
     .bind(log_id)
     .bind(claim_key)
     .bind(expected_claimed_at)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(res.rows_affected() == 1)
 }
@@ -357,9 +370,9 @@ async fn settle_in_flight_claim(
         return Ok(InFlightSettlement::Settled);
     }
 
+    let claimed_dt = DateTime::from_timestamp_millis(claim.claimed_at_ms).unwrap_or(now);
+    let since = claimed_dt - ChronoDuration::seconds(30);
     if !claim.owed {
-        let claimed_dt = DateTime::from_timestamp_millis(claim.claimed_at_ms).unwrap_or(now);
-        let since = claimed_dt - ChronoDuration::seconds(30);
         let timeline_exists: bool = if let Ok(rule_uuid) = Uuid::parse_str(&claim.rule_id) {
             sqlx::query_scalar(
                 r#"SELECT EXISTS(
@@ -395,15 +408,61 @@ async fn settle_in_flight_claim(
         }
     }
 
-    let is_released =
-        atomic_release_notification_rule_claim(deps.pool, log_id, &claim.claim_key, stored_val)
-            .await?;
+    let is_released = give_back(deps.pool, log_id, &claim, stored_val, since).await?;
     let _ = deps.cache.delete(&cache_key).await;
     Ok(if is_released {
         InFlightSettlement::GivenBack(claim.claim_key)
     } else {
         InFlightSettlement::Settled
     })
+}
+
+/// Gives `claim` back, so that its rule runs again. When only the answer to the write was lost
+/// (`owed`), the rule's notifications are stored and nobody sends them: they go with it. `false`
+/// when it is another claim by now, or [`send_again`] sent one of them already.
+async fn give_back(
+    pool: &PgPool,
+    log_id: Uuid,
+    claim: &OnCallRuleClaimInFlight,
+    claimed_at: &str,
+    since: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    if claim.owed {
+        let rule = Uuid::parse_str(&claim.rule_id).ok();
+        sqlx::query(
+            r#"DELETE FROM "UserOnCallLogTimeline"
+               WHERE "userNotificationLogId" = $1 AND "createdAt" >= $3
+                 AND "userNotificationRuleId" IS NOT DISTINCT FROM $2
+                 AND "status" = 'Sending' AND "version" = 1"#,
+        )
+        .bind(log_id)
+        .bind(rule)
+        .bind(since)
+        .execute(&mut *tx)
+        .await?;
+        let is_sent_again: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM "UserOnCallLogTimeline"
+                   WHERE "userNotificationLogId" = $1 AND "createdAt" >= $3
+                     AND "userNotificationRuleId" IS NOT DISTINCT FROM $2
+                     AND "deletedAt" IS NULL
+               )"#,
+        )
+        .bind(log_id)
+        .bind(rule)
+        .bind(since)
+        .fetch_one(&mut *tx)
+        .await?;
+        if is_sent_again {
+            return Ok(false);
+        }
+    }
+    let is_released =
+        atomic_release_notification_rule_claim(&mut *tx, log_id, &claim.claim_key, claimed_at)
+            .await?;
+    tx.commit().await?;
+    Ok(is_released)
 }
 
 async fn load_record_title_and_severity(
@@ -469,9 +528,26 @@ async fn load_record_title_and_severity(
     Ok((None, page.test_page_severity_id, is_incident_sev))
 }
 
-/// Runs `UserOnCallLog:ExecutePendingExecutions` (`#14107`) until `has_passed()`.
+/// Runs `UserOnCallLog:ExecutePendingExecutions` (`#14107`) until `has_passed()`: the rules that
+/// are due, and beside them the notifications that did not go out yet. One failing does not
+/// keep the other from running.
 pub async fn execute_pending_user_on_call_logs(
     deps: UserOnCallPendingDeps<'_>,
+    now: DateTime<Utc>,
+    has_passed: &(dyn Fn() -> bool + Sync),
+) -> Result<UserOnCallPendingReport, DomainError> {
+    let (rules, again) = tokio::join!(
+        run_the_rules_due(&deps, now, has_passed),
+        send_again::send_what_is_due_again(&deps, has_passed)
+    );
+    let mut report = rules?;
+    report.add(&again.map_err(|e| DomainError::ServiceUnavailable(e.to_string()))?);
+    Ok(report)
+}
+
+/// Goes through the pages that may have rules due.
+async fn run_the_rules_due(
+    deps: &UserOnCallPendingDeps<'_>,
     now: DateTime<Utc>,
     has_passed: &(dyn Fn() -> bool + Sync),
 ) -> Result<UserOnCallPendingReport, DomainError> {
@@ -490,7 +566,6 @@ pub async fn execute_pending_user_on_call_logs(
 
         let mut logs: Vec<BoxFuture<'_, UserOnCallPendingReport>> = Vec::with_capacity(rows.len());
         for (row, log_id) in rows.iter().zip(&log_ids) {
-            let deps = &deps;
             logs.push(Box::pin(async move {
                 let mut of_log = UserOnCallPendingReport::default();
                 // Boxed again, so that a log that is not begun yet takes little room.
@@ -517,38 +592,42 @@ pub async fn execute_pending_user_on_call_logs(
     Ok(report)
 }
 
+/// A person's page, with its run: what [`PendingLogCtx::from_row`] reads.
+const PAGE_WITH_ITS_RUN: &str = r#"
+    SELECT u."_id", u."projectId", u."createdAt", u."status",
+           u."mergedIntoUserOnCallLogId", u."statusMessage",
+           u."executedNotificationRules", u."userId", u."acknowledgedAt",
+           u."userNotificationEventType", u."triggeredByIncidentId",
+           u."triggeredByAlertId", u."triggeredByAlertEpisodeId",
+           u."triggeredByIncidentEpisodeId", u."onCallDutyPolicyEscalationRuleId",
+           u."onCallDutyPolicyExecutionLogTimelineId", u."onCallDutyPolicyExecutionLogId",
+           u."onCallDutyPolicyId", u."userBelongsToTeamId", u."onCallDutyScheduleId",
+           COALESCE(e."pageAgainNumber", 0) AS "pageAgainNumber",
+           e."acknowledgedAt" AS "runAcknowledgedAt",
+           e."triggeredByUserId", e."triggeredByWorkflowId",
+           COALESCE(e."isObserverPage", FALSE) AS "isObserverPage",
+           e."testPageRecordKind", e."testPageSeverityId"
+    FROM "UserOnCallLog" u
+    LEFT JOIN "OnCallDutyPolicyExecutionLog" e
+      ON e."_id" = u."onCallDutyPolicyExecutionLogId" AND e."deletedAt" IS NULL
+    WHERE u."deletedAt" IS NULL"#;
+
 /// The pages that may have rules due, a page of them.
 async fn fetch_pending_logs(
     pool: &PgPool,
     (after, up_to): (Option<Uuid>, Option<Uuid>),
     now: DateTime<Utc>,
 ) -> Result<Vec<PgRow>, sqlx::Error> {
-    sqlx::query(
-        r#"SELECT u."_id", u."projectId", u."createdAt", u."status",
-                  u."mergedIntoUserOnCallLogId", u."statusMessage",
-                  u."executedNotificationRules", u."userId",
-                  u."userNotificationEventType", u."triggeredByIncidentId",
-                  u."triggeredByAlertId", u."triggeredByAlertEpisodeId",
-                  u."triggeredByIncidentEpisodeId", u."onCallDutyPolicyEscalationRuleId",
-                  u."onCallDutyPolicyExecutionLogTimelineId", u."onCallDutyPolicyExecutionLogId",
-                  u."onCallDutyPolicyId", u."userBelongsToTeamId", u."onCallDutyScheduleId",
-                  COALESCE(e."pageAgainNumber", 0) AS "pageAgainNumber",
-                  e."acknowledgedAt" AS "runAcknowledgedAt",
-                  e."triggeredByUserId", e."triggeredByWorkflowId",
-                  COALESCE(e."isObserverPage", FALSE) AS "isObserverPage",
-                  e."testPageRecordKind", e."testPageSeverityId"
-           FROM "UserOnCallLog" u
-           LEFT JOIN "OnCallDutyPolicyExecutionLog" e
-             ON e."_id" = u."onCallDutyPolicyExecutionLogId" AND e."deletedAt" IS NULL
-           WHERE u."deletedAt" IS NULL
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"{PAGE_WITH_ITS_RUN}
              AND (u."status" IN ('Executing', 'Already Paged')
                   OR (u."status" IN ('Scheduled', 'Started')
                       AND u."createdAt" BETWEEN $4 AND $5))
              AND ($1::uuid IS NULL OR u."_id" > $1)
              AND ($2::uuid IS NULL OR u."_id" <= $2)
            ORDER BY u."_id" ASC
-           LIMIT $3"#,
-    )
+           LIMIT $3"#
+    )))
     .bind(after)
     .bind(up_to)
     .bind(PAGE_SIZE as i64)
@@ -565,6 +644,7 @@ struct PendingLogCtx {
     project_id: Uuid,
     user_id: Uuid,
     created_at: DateTime<Utc>,
+    acknowledged_at: Option<DateTime<Utc>>,
     status_str: String,
     status_message: String,
     merged_into_id: Option<Uuid>,
@@ -604,6 +684,7 @@ impl PendingLogCtx {
             project_id,
             user_id,
             created_at,
+            acknowledged_at: row.try_get("acknowledgedAt").ok().flatten(),
             status_str: row.try_get("status").unwrap_or_default(),
             status_message: row.try_get("statusMessage").unwrap_or_default(),
             merged_into_id: row.try_get("mergedIntoUserOnCallLogId").ok().flatten(),
@@ -653,9 +734,12 @@ impl PendingLogCtx {
     }
 
     fn ends_only_by_answer(&self) -> bool {
-        self.page_again_number > 0
-            || self.is_observer_page
-            || (self.triggered_by_user_id.is_some() && self.triggered_by_workflow_id.is_none())
+        ends_only_by_answer(RunOrigin {
+            page_again_number: self.page_again_number,
+            is_observer_page: self.is_observer_page,
+            is_started_by_person: self.triggered_by_user_id.is_some(),
+            is_started_by_workflow: self.triggered_by_workflow_id.is_some(),
+        })
     }
 
     fn to_loaded_page_row(&self) -> LoadedPageRow {

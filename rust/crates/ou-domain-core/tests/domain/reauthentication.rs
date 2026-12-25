@@ -13,6 +13,11 @@ use axum::http::StatusCode;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use fred::prelude::{Builder, ClientLike, Config, Expiration, KeysInterface};
+use ou_auth::account_mail::{
+    AccountMail, AccountMailer, AccountSecurityEvent, AccountSecurityMail, BackupCodeUse,
+    InMemoryAccountMailer, UndeliveredAccountMailer,
+};
+use ou_auth::authenticator_codes::{use_authenticator_code, EnteredCode, USED_CODE_MESSAGE};
 use ou_auth::crypto_tokens::{
     generate_backup_codes, generate_totp_code, generate_totp_secret, PASSWORD_HASH_CURRENT_PREFIX,
 };
@@ -21,6 +26,7 @@ use ou_auth::reauthentication::{
     KIND_REQUIRED_MESSAGE, NO_PASSKEY_MESSAGE, NO_SECURITY_KEY_MESSAGE,
     PASSKEY_NOT_ACCEPTED_MESSAGE, SECURITY_KEY_NOT_ACCEPTED_MESSAGE,
 };
+use ou_auth::request_origin::RequestOriginEmailVars;
 use ou_auth::HttpProtocol;
 use ou_base_api::UserSessionClaims;
 use ou_cache::{CacheBackend, LocalCacheBackend, ValkeyCacheBackend};
@@ -597,6 +603,96 @@ async fn the_status_says_what_each_account_confirms_with() -> TestResult {
     Ok(())
 }
 
+/// `OWNER` with two-factor authentication on and ten backup codes, as they were shown.
+fn owner_with_backup_codes(fx: &Fixture) -> Res<Vec<String>> {
+    let codes = generate_backup_codes(OWNER, &fx.state.config.encryption_secret);
+    let (shown, hashes): (Vec<String>, Vec<String>) = codes.into_iter().unzip();
+    owner(fx, |owner| {
+        owner.enable_two_factor_auth = true;
+        owner.totp_authenticators = vec![app(&generate_totp_secret())];
+        owner.backup_code_hashes = hashes;
+    })?;
+    Ok(shown)
+}
+
+/// A backup code works once, and whoever has them can confirm in the owner's place: each one spent
+/// is told to the account's address, with how many are left, when, from where and on which device.
+/// A wrong one, and one already spent, sends nothing.
+#[tokio::test]
+async fn a_backup_code_that_confirmed_is_told_to_the_accounts_owner() -> TestResult {
+    let mailer = Arc::new(InMemoryAccountMailer::new());
+    let outbox = Arc::clone(&mailer);
+    let fx = world_with(|state| state.account_mailer = mailer)?;
+    let codes = owner_with_backup_codes(&fx)?;
+    for (code, status) in [
+        ("AAAAA-BBBBB", StatusCode::BAD_REQUEST),
+        (&codes[0], StatusCode::OK),
+        (&codes[0], StatusCode::BAD_REQUEST),
+    ] {
+        let reply = fx
+            .post("/api/user/reauthentication")
+            .by_owner()
+            .via_peer(SocketAddr::from(([203, 0, 113, 24], 50_000)))
+            .header("user-agent", "curl/8.5.0")
+            .json(json!({ "password": PASSWORD, "backupCode": code }))
+            .send()
+            .await?;
+        assert_eq!(reply.status, status, "{code}: {}", reply.json);
+    }
+    fx.state.after_answer.wait().await;
+    let told = AccountSecurityMail {
+        to: "owner@acme.test".to_string(),
+        event: AccountSecurityEvent::BackupCodeUsed {
+            remaining: 9,
+            used_for: BackupCodeUse::ConfirmItsYou,
+        },
+        origin: RequestOriginEmailVars {
+            requested_at: "Jan 1, 2026, 12:00 AM UTC".to_string(),
+            request_ip_address: "203.0.113.24".to_string(),
+            request_location: String::new(),
+            request_device: "curl".to_string(),
+        },
+        language: None,
+    };
+    assert_eq!(outbox.sent_security(), [told]);
+    Ok(())
+}
+
+/// A mail server that takes an email and never answers.
+#[derive(Debug)]
+struct NeverAnswers;
+
+#[async_trait]
+impl AccountMailer for NeverAnswers {
+    async fn send(&self, _: AccountMail) {
+        std::future::pending().await
+    }
+    async fn send_asked_from(&self, _: AccountMail, _: RequestOriginEmailVars) {
+        std::future::pending().await
+    }
+    async fn send_security(&self, _: AccountSecurityMail) {
+        std::future::pending().await
+    }
+}
+
+/// The code is spent and the confirmation stands whatever becomes of the email: the answer waits
+/// for no mail server, and is the same on a server that has none.
+#[tokio::test]
+async fn a_confirmation_does_not_wait_for_the_email_about_its_backup_code() -> TestResult {
+    let mailers: [Arc<dyn AccountMailer>; 2] =
+        [Arc::new(NeverAnswers), Arc::new(UndeliveredAccountMailer)];
+    for mailer in mailers {
+        let fx = world_with(|state| state.account_mailer = mailer)?;
+        let codes = owner_with_backup_codes(&fx)?;
+        let proof = json!({ "password": PASSWORD, "backupCode": codes[0] });
+        let answer = tokio::time::timeout(Duration::from_secs(30), confirm(&fx, proof)).await??;
+        answer.assert_ok();
+        assert_eq!(answer.json, json!({ "confirmedUntil": CONFIRMED_UNTIL }));
+        assert_eq!(stored_owner(&fx).await?.backup_code_hashes.len(), 9);
+    }
+    Ok(())
+}
+
 /// The password, then - only once it is right - the second step two-factor
 /// authentication asks for: a code, a backup code (spent) or a security key.
 #[tokio::test]
@@ -685,6 +781,44 @@ async fn a_password_confirms_with_the_second_step_two_factor_authentication_asks
     )
     .await?
     .assert_error(StatusCode::BAD_REQUEST, SECURITY_KEY_NOT_ACCEPTED_MESSAGE);
+    Ok(())
+}
+
+/// A code of an authenticator app works once, at the sign-in and here: one
+/// that signed its owner in confirms nothing, nor does one that confirmed do
+/// so again. The next one does. While used codes cannot be kept, none does.
+#[tokio::test]
+async fn a_code_of_an_authenticator_app_confirms_once() -> TestResult {
+    let secret = generate_totp_secret();
+    let with_the_app = |owner: &mut UserRecord| {
+        owner.enable_two_factor_auth = true;
+        owner.totp_authenticators = vec![app(&secret)];
+    };
+    let proof = |code: &str| json!({ "password": PASSWORD, "code": code });
+
+    let fx = world()?;
+    owner(&fx, with_the_app)?;
+    let at_sign_in = code_now(&fx, &secret)?;
+    let now = u64::try_from(fx.now_ms() / 1_000)?;
+    let used = fx.state.challenges.as_ref();
+    let entered = use_authenticator_code(used, &app(&secret).id, &secret, &at_sign_in, now).await?;
+    assert_eq!(entered, EnteredCode::Right);
+    confirm(&fx, proof(&at_sign_in))
+        .await?
+        .assert_error(StatusCode::BAD_REQUEST, USED_CODE_MESSAGE);
+    fx.advance_ms(30_000);
+    let next = code_now(&fx, &secret)?;
+    confirm(&fx, proof(&next)).await?.assert_ok();
+    confirm(&fx, proof(&next))
+        .await?
+        .assert_error(StatusCode::BAD_REQUEST, USED_CODE_MESSAGE);
+
+    let forgetful = world_with(|state| state.challenges = Arc::new(FailingChallengeStore))?;
+    owner(&forgetful, with_the_app)?;
+    let code = code_now(&forgetful, &secret)?;
+    confirm(&forgetful, proof(&code))
+        .await?
+        .assert_error(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE_MESSAGE);
     Ok(())
 }
 
@@ -934,6 +1068,110 @@ async fn the_fifth_wrong_attempt_in_a_session_signs_it_out() -> TestResult {
     confirm(&fx, json!({ "password": PASSWORD }))
         .await?
         .assert_error(StatusCode::UNAUTHORIZED, SIGNED_OUT_MESSAGE);
+    Ok(())
+}
+
+/// `proof` sent from the session `session` of `OWNER`'s, which has `already` wrong attempts, at the
+/// address `203.0.113.<client>`.
+async fn attempt_in(
+    fx: &Fixture,
+    (session, already): (&str, usize),
+    client: u8,
+    proof: Value,
+) -> Res<Reply> {
+    fx.store.open_session(OWNER, session).await?;
+    let attempts = format!("reauthentication:attempts:{session}");
+    let an_hour = Duration::from_secs(60 * 60);
+    let store = &fx.state.reauthentication;
+    store.set(&attempts, already.to_string(), an_hour).await?;
+    let token = fx.resolver.sign_user_jwt(&UserSessionClaims {
+        user_id: OWNER.to_string(),
+        session_id: Some(session.to_string()),
+        is_master_admin: false,
+        exp: None,
+    })?;
+    let reply = fx
+        .post("/api/user/reauthentication")
+        .bearer(&token)
+        .via_peer(SocketAddr::from(([203, 0, 113, client], 50_000)))
+        .header("user-agent", "curl/8.5.0")
+        .json(proof)
+        .send()
+        .await;
+    fx.state.after_answer.wait().await;
+    reply
+}
+
+/// Wrong answers from a session that is signed in are the clearest sign that somebody else has it:
+/// its owner is told that it was signed out, when, from where and on which device, and whether a
+/// new password would help. Once for each session, and for three of them a day at most.
+#[tokio::test]
+async fn the_owner_of_a_session_signed_out_for_wrong_attempts_is_told() -> TestResult {
+    let mailer = Arc::new(InMemoryAccountMailer::new());
+    let outbox = Arc::clone(&mailer);
+    let fx = world_with(|state| state.account_mailer = mailer)?;
+    owner(&fx, |_| {})?;
+    let wrong = json!({ "password": "not it" });
+    let session = |number: u8| format!("5e5510{number:02}-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+    let first = session(1);
+
+    for already in 0..4 {
+        let reply = attempt_in(&fx, (&first, already), 24, wrong.clone()).await?;
+        reply.assert_error(StatusCode::BAD_REQUEST, WRONG_PASSWORD_MESSAGE);
+    }
+    assert_eq!(outbox.sent_security(), []);
+    let reply = attempt_in(&fx, (&first, 4), 24, wrong.clone()).await?;
+    reply.assert_error(StatusCode::UNAUTHORIZED, SIGNED_OUT_MESSAGE);
+    let told = AccountSecurityMail {
+        to: "owner@acme.test".to_string(),
+        event: AccountSecurityEvent::SessionSignedOut { has_password: true },
+        origin: RequestOriginEmailVars {
+            requested_at: "Jan 1, 2026, 12:00 AM UTC".to_string(),
+            request_ip_address: "203.0.113.24".to_string(),
+            request_location: String::new(),
+            request_device: "curl".to_string(),
+        },
+        language: None,
+    };
+    assert_eq!(outbox.sent_security(), [told]);
+
+    // The first session is over already. The second and the third are told of, the fourth is not.
+    for (number, emails) in [(1, 1), (2, 2), (3, 3), (4, 3)] {
+        let reply = attempt_in(&fx, (&session(number), 5), 30 + number, wrong.clone()).await?;
+        reply.assert_error(StatusCode::UNAUTHORIZED, SIGNED_OUT_MESSAGE);
+        assert!(fx.store.is_session_revoked(&session(number)).await?);
+        assert_eq!(outbox.sent_security().len(), emails, "session {number}");
+    }
+
+    // The next day they are told again: in their language, and - nobody ever chose a password for
+    // this account - of no new one.
+    fx.advance_ms(24 * 60 * 60 * 1_000);
+    let passkey = Key::new("laptop")?.row("0f000000-0000-4000-8000-0000000000b1", true, 0);
+    owner(&fx, |owner| {
+        owner.is_password_generated = true;
+        owner.webauthn_credentials = vec![passkey];
+        owner.language = Some("de".to_string());
+    })?;
+    let no_signature = json!({ "passkeyCredential": { "id": "bGFwdG9w" } });
+    let reply = attempt_in(&fx, (&session(5), 4), 40, no_signature.clone()).await?;
+    reply.assert_error(StatusCode::UNAUTHORIZED, SIGNED_OUT_MESSAGE);
+    let last = outbox.sent_security().pop().ok_or("nobody was told")?;
+    let without_password = AccountSecurityEvent::SessionSignedOut {
+        has_password: false,
+    };
+    assert_eq!(
+        (last.event, last.language.as_deref()),
+        (without_password, Some("de"))
+    );
+
+    // Emails that cannot be counted go out.
+    let count = format!("reauthentication:signed-out-emails:{OWNER}");
+    let a_day = Duration::from_secs(24 * 60 * 60);
+    let store = &fx.state.reauthentication;
+    store.set(&count, "many".to_string(), a_day).await?;
+    let reply = attempt_in(&fx, (&session(6), 5), 50, no_signature).await?;
+    reply.assert_error(StatusCode::UNAUTHORIZED, SIGNED_OUT_MESSAGE);
+    assert_eq!(outbox.sent_security().len(), 5);
     Ok(())
 }
 

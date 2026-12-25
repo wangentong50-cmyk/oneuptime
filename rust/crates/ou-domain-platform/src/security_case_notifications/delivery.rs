@@ -500,6 +500,7 @@ impl<'a> Notifier<'a> {
                 workspace_dm_blocks: workspace_dm.map(|dm| WorkspaceDirectMessageBlocks {
                     slack_blocks: dm.slack_blocks.clone(),
                     teams_card: dm.teams_card.clone(),
+                    mattermost: None,
                     notification_text: dm.notification_text.clone(),
                     live_message_key: Some(dm.message_key.clone()),
                     content_hash: Some(dm.content_hash.clone()),
@@ -507,7 +508,7 @@ impl<'a> Notifier<'a> {
             };
             let sent = self
                 .notifications
-                .send_user_notification_with_options(&request, &options)
+                .start_user_notification_with_options(&request, &options)
                 .await;
             match sent {
                 Ok(_) => notified.push(recipient.clone()),

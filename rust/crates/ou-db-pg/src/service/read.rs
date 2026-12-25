@@ -824,6 +824,51 @@ impl PgService {
         })
     }
 
+    /// How many of the rows `query` names, of those `props` reads, a delete by that query leaves
+    /// (Node's `countRowsKeptOnDeleteByQuery`), for whoever ran the delete to say so. None of a
+    /// table that keeps no rows, nor of a query that names one row by its id.
+    pub async fn count_rows_kept_on_delete(
+        &self,
+        table: &'static PgTableDescriptor,
+        query: Map<String, Value>,
+        props: &InteractionProps,
+    ) -> Result<u64, DbError> {
+        match rows_a_delete_leaves(table, &query) {
+            Some(kept) => self.count_kept(table, kept, query, props).await,
+            None => Ok(0),
+        }
+    }
+
+    /// Whether a delete by query leaves the row `id` of `table` (Node's
+    /// `isRowKeptOnDeleteByQuery`), read as OneUptime: for a hook that holds a delete of one row
+    /// by its id to the same rule.
+    pub async fn is_row_kept_on_delete(
+        &self,
+        table: &'static PgTableDescriptor,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        let Some(kept) = rows_kept(table.table_name) else {
+            return Ok(false);
+        };
+        let root = InteractionProps::root();
+        Ok(self.count_kept(table, kept, id_query(id), &root).await? > 0)
+    }
+
+    async fn count_kept(
+        &self,
+        table: &'static PgTableDescriptor,
+        kept: &'static RowsKept,
+        query: Map<String, Value>,
+        props: &InteractionProps,
+    ) -> Result<u64, DbError> {
+        let mut count_by = CountBy::new(query, props.clone());
+        count_by
+            .narrowed_by
+            .push(ScopePredicate::KeptOnDelete { kept, stays: true });
+        let counted = boxed(|| self.count_with(table, count_by, None, false)).await?;
+        Ok(counted.count)
+    }
+
     /// Grouped count (`1..=3` groupable columns, max `1000` groups, `hasMore`) enforcing read ACLs on every grouped column.
     pub async fn count_by_group(
         &self,
@@ -1167,6 +1212,33 @@ impl PgService {
             .read_rows_of_write(table, branches, select, (0, 1), (props, false))
             .await?;
         Ok(rows.into_iter().next())
+    }
+
+    /// The rows `update_by` would write, in its window, read with `select` and their ids: picked
+    /// as the update itself picks them (`readRowsCallerMayWrite`), from those its caller may
+    /// change, and without the table's hooks. Nothing is written.
+    pub async fn find_updatable(
+        &self,
+        table: &'static PgTableDescriptor,
+        update_by: &UpdateBy,
+        select: &Map<String, Value>,
+    ) -> Result<Vec<PgRow>, DbError> {
+        let props = &update_by.props;
+        let checked = self.config.rbac.check_query_permissions(
+            table,
+            &update_by.query,
+            None,
+            None,
+            props,
+            DatabaseRequestType::Update,
+            Some(&update_by.data),
+        )?;
+        let mut narrowing = privacy_narrowing(table, props, ServiceRequest::Update);
+        narrowing.extend(update_by.narrowed_by.clone());
+        let branches = narrowed(checked.branches, &narrowing);
+        let page = (update_by.skip, update_by.limit);
+        self.read_rows_of_write(table, branches, select, page, (props, false))
+            .await
     }
 
     /// Node's `findOneDeletableById`: `find_one_updatable_by_id`'s twin, asked of a delete by

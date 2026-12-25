@@ -57,6 +57,7 @@ fn check_config_with(vars: &[(&str, &str)]) -> Result<String, Box<dyn std::error
     for name in [
         "LOG_LEVEL",
         "LOG_FORMAT",
+        "NO_COLOR",
         "PORT",
         "ONEUPTIME_RUNNER_SANDBOX_MODE",
         "RUST_LOG",
@@ -92,8 +93,10 @@ fn the_runner_logs_at_log_level_in_log_format_and_says_what_it_cannot_use(
             .lines()
             .find(|line| line.contains(warning))
             .ok_or(format!("not said: {warning}\n{said}"))?;
-        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains(" WARN "), "{line}");
     }
+    // Nor does a line hold a colour, which would stick to its level.
+    assert!(!said.contains('\u{1b}'), "{said}");
     assert!(said.contains("\"metricsPort\":3875"), "{said}");
     assert!(said.contains("\"sandboxMode\":\"host\""), "{said}");
 
@@ -118,7 +121,17 @@ fn the_runner_logs_at_log_level_in_log_format_and_says_what_it_cannot_use(
         .ok_or(said.clone())?;
     let logged: serde_json::Value = serde_json::from_str(line)?;
     assert_eq!(logged["level"], "WARN");
-    assert_eq!(logged["fields"]["message"], warnings[1]);
+    assert_eq!(logged["service"], "runner");
+    assert_eq!(logged["message"], warnings[1]);
+    Ok(())
+}
+
+/// An installation on which no certificate is checked is told so at each start (#17957).
+#[test]
+fn the_runner_says_that_it_checks_no_certificate() -> Result<(), Box<dyn std::error::Error>> {
+    let said = check_config_with(&[("NODE_TLS_REJECT_UNAUTHORIZED", "0")])?;
+    let times = said.matches(ou_http_kit::CHECKS_NOTHING).count();
+    assert_eq!(times, 1, "{said}");
     Ok(())
 }
 

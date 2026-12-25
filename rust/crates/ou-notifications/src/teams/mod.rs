@@ -30,6 +30,7 @@ pub(super) use std::time::{Duration, Instant};
 pub(super) use thiserror::Error;
 pub(super) use url::Url;
 
+use crate::no_answer::not_reached;
 pub(super) use crate::workspace_app_health::{
     entra_not_answered, read_entra_token_answer, MicrosoftTeamsIncomingOutcome,
     MicrosoftTeamsSignInOutcome, WorkspaceAppProblem,
@@ -37,10 +38,16 @@ pub(super) use crate::workspace_app_health::{
 pub(super) use crate::workspace_app_outcomes;
 pub(super) use crate::workspace_messaging::{ChannelMessage, MAX_CHANNEL_HISTORY_PAGES};
 
+pub(crate) mod answer_card;
+pub(crate) mod card_choices;
 mod cards;
 #[cfg(test)]
 mod channel_message_tests;
 mod client;
+#[cfg(any(test, feature = "testkit"))]
+pub mod signed_bot;
+pub(crate) mod time_zone;
+pub(crate) mod typed_text;
 
 pub use cards::*;
 pub use client::*;
@@ -93,9 +100,15 @@ pub enum TeamsError {
     /// Inbound Azure Bot Service JWT authentication failed.
     #[error("Bot Framework JWT verification failed: {0}")]
     InvalidBotToken(String),
-    /// Bot / Graph OAuth2 token acquisition failed.
+    /// Microsoft Entra ID refused to sign the app in.
     #[error("Microsoft Entra ID token exchange failed: {0}")]
     TokenExchange(String),
+    /// Microsoft Entra ID was busy or answered without a token.
+    #[error("Microsoft Entra ID token exchange failed: {0}")]
+    SignInNotAnswered(String),
+    /// Microsoft Entra ID was not reached: why.
+    #[error("{0}")]
+    SignInNotReached(String),
     /// Teams HTTP API returned an error status.
     #[error("Microsoft Teams API returned HTTP {status_code}: {message}")]
     Api {
@@ -106,8 +119,8 @@ pub enum TeamsError {
         /// Response body / message.
         message: String,
     },
-    /// Transport error.
-    #[error("Microsoft Teams HTTP transport error: {0}")]
+    /// Microsoft was not reached, or gave no answer: why.
+    #[error("{0}")]
     Transport(String),
 }
 
@@ -536,7 +549,10 @@ impl BotFrameworkTokenVerifier {
             .send()
             .outside()
             .await
-            .map_err(|e| TeamsError::Transport(format!("OpenID metadata fetch failed: {e}")))?
+            .map_err(|e| {
+                let why = not_reached("The Bot Framework", e);
+                TeamsError::Transport(format!("OpenID metadata fetch failed: {why}"))
+            })?
             .json()
             .await
             .map_err(|e| TeamsError::InvalidBotToken(format!("invalid OpenID metadata: {e}")))?;
@@ -555,7 +571,10 @@ impl BotFrameworkTokenVerifier {
             .send()
             .outside()
             .await
-            .map_err(|e| TeamsError::Transport(format!("JWKS fetch failed: {e}")))?
+            .map_err(|e| {
+                let why = not_reached("The Bot Framework", e);
+                TeamsError::Transport(format!("JWKS fetch failed: {why}"))
+            })?
             .json()
             .await
             .map_err(|e| TeamsError::InvalidBotToken(format!("invalid JWKS JSON: {e}")))?;

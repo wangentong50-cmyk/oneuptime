@@ -1,6 +1,5 @@
 //! The network inventory: rows Node's `NetworkDeviceService`,
-//! `NetworkDeviceLinkService`, `NetworkSiteService`, the endpoint
-//! collector, `NetworkTopologySuppressionService`, the discovery import
+//! `NetworkDeviceLinkService`, `NetworkSiteService`, the discovery import
 //! runner, `HostService`, `HostLogSessionService`,
 //! `OpenStackProjectNoticeService`, `CloudConnectionService`,
 //! `CloudResourceService` and the AI agent services write, read by
@@ -17,8 +16,8 @@ use ou_domain_core::pg_store::{
 };
 use ou_domain_core::{
     build_router, CloudConnectionRecord, CoreDomainConfig, CoreDomainState, DomainError,
-    NetworkDeviceRecord, NetworkDiscoveredDeviceRecord, NetworkDiscoveryImportRecord,
-    NetworkInventoryStore, OpenStackNoticeRecord, ResourceAiAgentRecord,
+    NetworkDeviceRecord, NetworkDiscoveryImportRecord, NetworkInventoryStore,
+    OpenStackNoticeRecord, ResourceAiAgentRecord,
 };
 use ou_testkit::or_skip;
 use serde_json::{json, Value};
@@ -39,11 +38,6 @@ const LOBBY: &str = "de000000-0000-4000-8000-000000000003";
 const RETIRED: &str = "de000000-0000-4000-8000-000000000004";
 const ELSEWHERE: &str = "de000000-0000-4000-8000-000000000005";
 const SPINE: &str = "de000000-0000-4000-8000-000000000006";
-const PRINTER: &str = "e9000000-0000-4000-8000-000000000001";
-const CAMERA: &str = "e9000000-0000-4000-8000-000000000002";
-const SENSOR: &str = "e9000000-0000-4000-8000-000000000003";
-const GONE_ENDPOINT: &str = "e9000000-0000-4000-8000-000000000004";
-const OTHER_ENDPOINT: &str = "e9000000-0000-4000-8000-000000000005";
 const SCAN: &str = "5c000000-0000-4000-8000-000000000001";
 const SCAN_IMPORT: &str = "1a000000-0000-4000-8000-000000000001";
 const DEVICES_IMPORT: &str = "1a000000-0000-4000-8000-000000000002";
@@ -57,6 +51,7 @@ const DB: &str = "40500000-0000-4000-8000-000000000002";
 const OTHER_HOST: &str = "40500000-0000-4000-8000-000000000003";
 const SESSION: &str = "10900000-0000-4000-8000-000000000001";
 const OTHER_SESSION: &str = "10900000-0000-4000-8000-000000000002";
+const UNNAMED_SESSION: &str = "10900000-0000-4000-8000-000000000003";
 const OPENSTACK: &str = "05000000-0000-4000-8000-000000000001";
 const OTHER_OPENSTACK: &str = "05000000-0000-4000-8000-000000000002";
 const NOTICE: &str = "0e500000-0000-4000-8000-000000000001";
@@ -105,7 +100,7 @@ fn hash(digit: char) -> String {
 }
 
 /// Every table these scenarios write, rows that refer to others first.
-const WRITTEN_TABLES: [&str; 26] = [
+const WRITTEN_TABLES: [&str; 24] = [
     "MonitorStatusTimeline",
     "Monitor",
     "MonitorStatus",
@@ -121,8 +116,6 @@ const WRITTEN_TABLES: [&str; 26] = [
     "NetworkDeviceDiscoveryImport",
     "NetworkDeviceDiscoveryScan",
     "Probe",
-    "NetworkTopologySuppression",
-    "NetworkEndpoint",
     "NetworkDeviceLink",
     "NetworkDevice",
     "ScheduledMaintenanceNetworkSite",
@@ -170,10 +163,6 @@ type SiteRead<'a> = (&'a str, Option<&'a str>, Option<f64>, Option<f64>, u32);
 /// devices, its status, the devices it made and its retries.
 type ImportRead<'a> = (&'a str, Option<&'a str>, bool, &'a str, u32, u32);
 
-/// A host as the scenarios compare it: its ID, name, cloud machine, and
-/// whether and why it needs attention.
-type HostRead<'a> = (&'a str, &'a str, Option<&'a str>, bool, Option<&'a str>);
-
 fn store(pool: &PgPool) -> PgCoreStore {
     PgCoreStore::new(pool.clone())
 }
@@ -191,9 +180,6 @@ async fn network_rows_are_the_rows_both_releases_read_and_write() -> TestResult 
     clear(&pool).await?;
     projects(&pool).await?;
     sites_are_read_with_the_maintenance_naming_them(&pool).await?;
-    clear(&pool).await?;
-    projects(&pool).await?;
-    discovered_devices_are_the_endpoints_devices_saw(&pool).await?;
     clear(&pool).await?;
     projects(&pool).await?;
     discovery_imports_are_the_runners_rows(&pool).await?;
@@ -741,227 +727,6 @@ async fn sites_are_read_with_the_maintenance_naming_them(pool: &PgPool) -> TestR
     Ok(())
 }
 
-/// An endpoint a device of `project` saw, by `hostname` and `ip` when it
-/// had them, last seen `seen`.
-async fn node_endpoint(
-    pool: &PgPool,
-    endpoint: &str,
-    project: &str,
-    (hostname, ip): (Option<&str>, Option<&str>),
-    seen: Option<&str>,
-    deleted: bool,
-) -> TestResult {
-    let attached = if project == PROJECT { CORE } else { ELSEWHERE };
-    sqlx::query(
-        r#"INSERT INTO "NetworkEndpoint" ("_id", "projectId", "attachedNetworkDeviceId",
-           "macAddress", "hostname", "ipAddress", "lastSeenAt", "version", "deletedAt")
-           VALUES ($1, $2, $3, '02:00:00:00:00:' || right($1::text, 2), $4, $5,
-           $6::timestamptz, 1, CASE WHEN $7 THEN now() END)"#,
-    )
-    .bind(id(endpoint)?)
-    .bind(id(project)?)
-    .bind(id(attached)?)
-    .bind(hostname)
-    .bind(ip)
-    .bind(seen)
-    .bind(deleted)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// `node` of `project` hidden from the topology map, as the Discovered
-/// Devices list hides it.
-async fn node_suppression(pool: &PgPool, project: &str, node: &str, deleted: bool) -> TestResult {
-    sqlx::query(
-        r#"INSERT INTO "NetworkTopologySuppression" ("_id", "projectId", "nodeKey",
-           "nodeName", "reason", "version", "deletedAt")
-           VALUES (gen_random_uuid(), $1, $2, 'printer-2f', 'Not ours', 1,
-           CASE WHEN $3 THEN now() END)"#,
-    )
-    .bind(id(project)?)
-    .bind(node)
-    .bind(deleted)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// The suppressions of `node` in `project`: live ones, and all.
-async fn suppressions(
-    pool: &PgPool,
-    project: &str,
-    node: &str,
-) -> Result<(i64, i64), Box<dyn std::error::Error>> {
-    let row = sqlx::query(
-        r#"SELECT count(*) FILTER (WHERE "deletedAt" IS NULL) AS "live", count(*) AS "all"
-           FROM "NetworkTopologySuppression" WHERE "projectId" = $1 AND "nodeKey" = $2"#,
-    )
-    .bind(id(project)?)
-    .bind(node)
-    .fetch_one(pool)
-    .await?;
-    Ok((row.try_get("live")?, row.try_get("all")?))
-}
-
-fn discovered(
-    endpoint: &str,
-    hostname: &str,
-    ip: &str,
-    hidden: bool,
-) -> NetworkDiscoveredDeviceRecord {
-    NetworkDiscoveredDeviceRecord {
-        id: endpoint.to_string(),
-        project_id: PROJECT.to_string(),
-        scan_id: SCAN.to_string(),
-        hostname: hostname.to_string(),
-        ip_address: ip.to_string(),
-        hidden_from_map: hidden,
-    }
-}
-
-async fn discovered_devices_are_the_endpoints_devices_saw(pool: &PgPool) -> TestResult {
-    node_devices(pool).await?;
-    let seen = |day: u8| format!("2026-01-0{day}T00:00:00Z");
-    node_endpoint(
-        pool,
-        PRINTER,
-        PROJECT,
-        (Some("printer-2f"), Some("10.0.0.20")),
-        Some(&seen(3)),
-        false,
-    )
-    .await?;
-    node_endpoint(
-        pool,
-        CAMERA,
-        PROJECT,
-        (Some(""), Some("10.0.0.21")),
-        Some(&seen(2)),
-        false,
-    )
-    .await?;
-    node_endpoint(pool, SENSOR, PROJECT, (None, None), None, false).await?;
-    node_endpoint(
-        pool,
-        GONE_ENDPOINT,
-        PROJECT,
-        (Some("gone"), None),
-        Some(&seen(4)),
-        true,
-    )
-    .await?;
-    node_endpoint(
-        pool,
-        OTHER_ENDPOINT,
-        OTHER_PROJECT,
-        (Some("theirs"), None),
-        Some(&seen(5)),
-        false,
-    )
-    .await?;
-    let printer = format!("endpoint:{PRINTER}");
-    let camera = format!("endpoint:{CAMERA}");
-    let sensor = format!("endpoint:{SENSOR}");
-    node_suppression(pool, PROJECT, &printer, false).await?;
-    node_suppression(pool, PROJECT, &camera, true).await?;
-    node_suppression(pool, OTHER_PROJECT, &camera, false).await?;
-    let store = store(pool);
-
-    let listed = store.list_discovered_devices(PROJECT).await?;
-    let read: Vec<(&str, &str, &str, &str, bool)> = listed
-        .iter()
-        .map(|d| {
-            (
-                d.id.as_str(),
-                d.scan_id.as_str(),
-                d.hostname.as_str(),
-                d.ip_address.as_str(),
-                d.hidden_from_map,
-            )
-        })
-        .collect();
-    assert_eq!(
-        read,
-        vec![
-            (PRINTER, "", "printer-2f", "10.0.0.20", true),
-            (CAMERA, "", "10.0.0.21", "10.0.0.21", false),
-            (SENSOR, "", "02:00:00:00:00:03", "", false),
-        ]
-    );
-    assert_eq!(listed[0].project_id, PROJECT);
-
-    // Hidden by its address when it has no name, once however often.
-    for _ in 0..2 {
-        store
-            .upsert_discovered_device(discovered(CAMERA, " ", "10.0.0.21", true))
-            .await?;
-    }
-    assert_eq!(suppressions(pool, PROJECT, &camera).await?, (1, 2));
-    let row = sqlx::query(
-        r#"SELECT "nodeName", "reason", "version", "createdByActorType"
-           FROM "NetworkTopologySuppression"
-           WHERE "projectId" = $1 AND "nodeKey" = $2 AND "deletedAt" IS NULL"#,
-    )
-    .bind(id(PROJECT)?)
-    .bind(&camera)
-    .fetch_one(pool)
-    .await?;
-    assert_eq!(
-        row.try_get::<Option<String>, _>("nodeName")?.as_deref(),
-        Some("10.0.0.21")
-    );
-    assert_eq!(
-        row.try_get::<Option<String>, _>("reason")?.as_deref(),
-        Some("Hidden from the map on the Discovered Devices list.")
-    );
-    assert_eq!(row.try_get::<i32, _>("version")?, 1);
-    assert_eq!(
-        row.try_get::<Option<String>, _>("createdByActorType")?
-            .as_deref(),
-        Some("System")
-    );
-    // By its name, as much of it as Node keeps.
-    store
-        .upsert_discovered_device(discovered(SENSOR, &"s".repeat(150), "", true))
-        .await?;
-    let name: Option<String> = sqlx::query_scalar(
-        r#"SELECT "nodeName" FROM "NetworkTopologySuppression" WHERE "nodeKey" = $1"#,
-    )
-    .bind(&sensor)
-    .fetch_one(pool)
-    .await?;
-    assert_eq!(name, Some("s".repeat(100)));
-
-    // Shown again: the project's suppressions of it are gone, another
-    // project's are its own.
-    store
-        .upsert_discovered_device(discovered(CAMERA, "", "10.0.0.21", false))
-        .await?;
-    assert_eq!(suppressions(pool, PROJECT, &camera).await?, (0, 0));
-    assert_eq!(suppressions(pool, OTHER_PROJECT, &camera).await?, (1, 1));
-    assert!(
-        !store.list_discovered_devices(PROJECT).await?[1].hidden_from_map
-            && store.list_discovered_devices(PROJECT).await?[2].hidden_from_map
-    );
-
-    for gone in [OTHER_ENDPOINT, GONE_ENDPOINT] {
-        assert!(not_found(
-            store
-                .upsert_discovered_device(discovered(gone, "x", "", true))
-                .await,
-            "Discovered device not found."
-        ));
-    }
-    assert!(not_a_uuid(
-        store
-            .upsert_discovered_device(discovered("nope", "x", "", true))
-            .await
-    ));
-    assert!(store.list_discovered_devices("nope").await?.is_empty());
-    Ok(())
-}
-
 /// A discovery import as Node's runner keeps one.
 async fn node_import(
     pool: &PgPool,
@@ -1416,17 +1181,32 @@ async fn hosts_log_sessions_and_notices_are_nodes_rows(pool: &PgPool) -> TestRes
         .execute(pool)
         .await?;
     }
-    for (session, project, host) in [
-        (SESSION, PROJECT, WEB),
-        (OTHER_SESSION, OTHER_PROJECT, OTHER_HOST),
+    let (named, unnamed) = (Uuid::new_v4(), Uuid::new_v4());
+    for (person, name) in [(named, Some(" Dana Reyes ")), (unnamed, Some("  "))] {
+        sqlx::query(
+            r#"INSERT INTO "User" ("_id", "name", "email", "slug", "version")
+               VALUES ($1, $2, $1::text || '@acme.test', $1::text, 1)"#,
+        )
+        .bind(person)
+        .bind(name)
+        .execute(pool)
+        .await?;
+    }
+    for (session, project, host, person) in [
+        (SESSION, PROJECT, WEB, Some(named)),
+        (UNNAMED_SESSION, PROJECT, WEB, Some(unnamed)),
+        (OTHER_SESSION, OTHER_PROJECT, OTHER_HOST, None),
     ] {
         sqlx::query(
-            r#"INSERT INTO "HostLogSession" ("_id", "projectId", "hostId", "version")
-               VALUES ($1, $2, $3, 1)"#,
+            r#"INSERT INTO "HostLogSession" ("_id", "projectId", "hostId", "version",
+               "createdByUserId", "note", "minimumLevel", "startedAt", "endsAt")
+               VALUES ($1, $2, $3, 1, $4, 'Why does it stop?', 'debug',
+               '2026-12-23T18:30:00Z', '2026-12-23T19:00:00Z')"#,
         )
         .bind(id(session)?)
         .bind(id(project)?)
         .bind(id(host)?)
+        .bind(person)
         .execute(pool)
         .await?;
     }
@@ -1456,24 +1236,19 @@ async fn hosts_log_sessions_and_notices_are_nodes_rows(pool: &PgPool) -> TestRes
     let store = store(pool);
 
     let hosts = store.list_hosts(PROJECT).await?;
-    let read: Vec<HostRead<'_>> = hosts
+    let read: Vec<_> = hosts
         .iter()
         .map(|h| {
             (
                 h.id.as_str(),
                 h.hostname.as_str(),
                 h.cloud_resource_id.as_deref(),
-                h.needs_attention,
-                h.attention_reason.as_deref(),
             )
         })
         .collect();
     assert_eq!(
         read,
-        vec![
-            (DB, "db-1.acme.test", None, false, None),
-            (WEB, "web-1.acme.test", None, false, None),
-        ]
+        vec![(DB, "db-1.acme.test", None), (WEB, "web-1.acme.test", None),]
     );
     let web = store.get_host(PROJECT, WEB).await?.ok_or("no host")?;
     assert_eq!(web.project_id, PROJECT);
@@ -1493,7 +1268,35 @@ async fn hosts_log_sessions_and_notices_are_nodes_rows(pool: &PgPool) -> TestRes
         ),
         (SESSION, PROJECT, WEB)
     );
-    assert!(session.lines.is_empty());
+    let started_at = 1_798_050_600_000;
+    assert_eq!(
+        (
+            session.host_identifier.as_deref(),
+            session.host_name.as_deref(),
+            session.requested_by.as_deref(),
+            session.note.as_deref(),
+            session.minimum_level.as_deref(),
+            session.started_at_ms,
+            session.ended_at_ms
+        ),
+        (
+            Some("web-1.acme.test"),
+            Some("web-1.acme.test"),
+            Some("Dana Reyes"),
+            Some("Why does it stop?"),
+            Some("debug"),
+            Some(started_at),
+            Some(started_at + 30 * 60_000)
+        )
+    );
+    let unnamed_session = store
+        .get_host_log_session(PROJECT, UNNAMED_SESSION)
+        .await?
+        .ok_or("no session")?;
+    assert_eq!(
+        unnamed_session.requested_by,
+        Some(format!("{unnamed}@acme.test"))
+    );
     assert!(store
         .get_host_log_session(PROJECT, OTHER_SESSION)
         .await?
@@ -2250,14 +2053,6 @@ async fn a_database_that_cannot_be_reached_is_said_so(pool: &PgPool) -> TestResu
     ));
     assert!(unavailable(
         store.delete_network_site(PROJECT, HQ).await.map(|_| ())
-    ));
-    assert!(unavailable(
-        store.list_discovered_devices(PROJECT).await.map(|_| ())
-    ));
-    assert!(unavailable(
-        store
-            .upsert_discovered_device(discovered(CAMERA, "", "", true))
-            .await
     ));
     assert!(unavailable(
         store.get_discovery_import(SCAN_IMPORT).await.map(|_| ())

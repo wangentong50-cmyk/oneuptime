@@ -1,6 +1,7 @@
 //! Live PostgreSQL, Valkey, `WorkerRuntime`, and `RunnerRuntime` `PollCodeFixWork`
 //! integration tests for `ou-runbook`.
 
+use crate::server_api_operator_tests::refusal;
 use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
@@ -1837,9 +1838,14 @@ async fn live_pg_encrypted_ingest_keys_ouca_keys_claim_guards_and_data_observabi
     let k8s_cluster_uuid =
         Uuid::parse_str(k8s_reg["clusterId"].as_str().ok_or("no clusterId UUID")?)?;
 
-    // Verify Postgres-first + 40s silent takeover even when in-memory cache still holds fresh timestamp.
+    // Verify Postgres-first + 40s silent takeover even when in-memory cache still holds fresh timestamp:
+    // the agent answered nothing since another one was refused its place.
     sqlx::query(
-        r#"UPDATE "KubernetesAiAgent" SET "lastAliveAt" = NOW() - INTERVAL '60 seconds' WHERE "_id" = $1"#,
+        r#"UPDATE "KubernetesAiAgent"
+           SET "lastAliveAt" = NOW() - INTERVAL '60 seconds',
+               "lastRefusedRegistrationAt" = NOW() - INTERVAL '45 seconds',
+               "lastRefusedRegistrationReason" = 'previous_instance_online'
+           WHERE "_id" = $1"#,
     )
     .bind(k8s_agent_id)
     .execute(&pool)
@@ -2275,7 +2281,7 @@ async fn pg_a_deleted_runbook_is_started_by_no_server_that_read_it_before() -> T
         (status, body),
         (
             StatusCode::NOT_FOUND,
-            json!({ "message": "No runbook webhook answers at this URL." })
+            refusal("No runbook webhook answers at this URL.")
         )
     );
     Ok(())

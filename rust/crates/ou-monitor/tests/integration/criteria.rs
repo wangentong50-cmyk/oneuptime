@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Timelike, Utc};
 use ou_monitor::criteria::{
     convert_to_number, format_milliseconds, js_number, judge_certificate_filter, judge_criteria,
-    judge_filter, judge_step, judge_step_async, redact_destination, AsyncJudgeContext,
-    JudgedMonitor, NotJudged, REQUEST_MONITOR_TYPES, SSL_CERTIFICATE,
+    judge_filter, judge_step, judge_step_async, AsyncJudgeContext, JudgedMonitor, NotJudged,
+    REQUEST_MONITOR_TYPES, SSL_CERTIFICATE,
 };
 use ou_monitor::history::{
     match_history_filter_key, ClickHouseMonitorSeriesReader, CriteriaInEffect, HourBaseline,
@@ -238,15 +238,6 @@ fn reads_values_as_node_reads_them() {
     assert_eq!(format_milliseconds(3.0), "3.00 ms");
     assert_eq!(format_milliseconds(120.0), "120.0 ms");
     assert_eq!(format_milliseconds(1500.0), "1500 ms");
-    assert_eq!(
-        redact_destination("https://user:pw@example.com/a?token=x#f"),
-        "https://user:[REDACTED]@example.com/a?[REDACTED]"
-    );
-    assert_eq!(
-        redact_destination("https://token@example.com#frag"),
-        "https://[REDACTED]@example.com#[REDACTED]"
-    );
-    assert_eq!(redact_destination("example.com"), "example.com");
 }
 
 const NODE_CERTIFICATE_FILTERS: &str = include_str!("../fixtures/node_certificate_filters.json");
@@ -319,6 +310,37 @@ fn judges_certificate_filters_as_node_does() -> TestResult {
         node_ran_at()?
     )
     .is_err());
+    Ok(())
+}
+
+/// What is secret in an address is hidden in a root cause, and the names of its parameters stay,
+/// so that people can tell which address was asked (#17274).
+#[test]
+fn an_address_in_a_root_cause_keeps_the_names_of_its_parameters() -> TestResult {
+    use ou_monitor::criteria::request_context;
+    for (address, shown) in [
+        (
+            "http://api.example.com/json?token=abc&key=def&page=2",
+            r"http://api.example.com/json?token=\[REDACTED\]&key=\[REDACTED\]&page=2",
+        ),
+        (
+            "https://user:pw@example.com/a?access_token=x#part",
+            r"https://user:\[REDACTED\]@example.com/a?access_token=\[REDACTED\]#part",
+        ),
+        ("example.com", "example.com"),
+    ] {
+        let step = json!({"monitorDestination": {"_type": "URL", "value": address}});
+        let step = step.as_object().ok_or("a step")?;
+        let monitor = JudgedMonitor {
+            monitor_type: "Website",
+            now: Utc::now(),
+        };
+        let context = request_context(monitor, step, &json!({})).ok_or("a context")?;
+        assert_eq!(
+            context.as_str(),
+            format!("**Request Details**\n- Destination: {shown}")
+        );
+    }
     Ok(())
 }
 
@@ -502,6 +524,13 @@ impl MonitorSeriesReader for FailingSeriesReader {
         _extra_attributes: &[(String, String)],
     ) -> Result<Vec<SeriesSample>, String> {
         Err("simulated ClickHouse samples connection reset".to_string())
+    }
+
+    async fn read_interface_baselines(
+        &self,
+        _query: &InterfaceHistoryQuery<'_>,
+    ) -> Result<BTreeMap<String, HourBaseline>, String> {
+        Err("simulated ClickHouse baseline timeout".to_string())
     }
 
     async fn record_match_history(
@@ -1744,11 +1773,13 @@ async fn audit5_metric_coverage_anomaly_forecast_percentile_and_snmp_utilization
                 // A Monday, 12:00.
                 "hour": { "day": "2026-06-15", "hourOfWeek": 12 },
                 "normal": {
-                    "sampleCount": 480.0,
-                    "mean": 100.0,
-                    "stddev": 80.0,
-                    "isReliable": true,
-                    "leftFlatHistory": false
+                    "known": {
+                        "sampleCount": 480.0,
+                        "mean": 100.0,
+                        "stddev": 80.0,
+                        "isReliable": true,
+                        "leftFlatHistory": false
+                    }
                 }
             }]
         })
@@ -1850,6 +1881,10 @@ async fn audit5_metric_coverage_anomaly_forecast_percentile_and_snmp_utilization
             json!({ "value": { "monitorCriteriaInstanceArray": [{ "value": criteria }] } });
         json!({ "id": "step-ports", "monitorCriteria": criteria })
     };
+    let unread_context = AsyncJudgeContext {
+        series_reader: Some(&FailingSeriesReader),
+        ..device_context
+    };
     // Any interface, each of them on its own, and one of them.
     for scope in [
         json!({}),
@@ -1870,6 +1905,16 @@ async fn audit5_metric_coverage_anomaly_forecast_percentile_and_snmp_utilization
         );
         let (usual, _) = judge_step_async(&device_context, step, &device(16.0)).await?;
         assert!(usual.first_met.is_none(), "16 % on eth1 with {scope}");
+        assert!(usual.undecided_criteria_ids.is_empty(), "{scope}");
+        // Whether 88 % is normal for eth1 is not known while its history cannot be read (#17765).
+        let (unread, log) = judge_step_async(&unread_context, step, &device(88.0)).await?;
+        assert!(unread.first_met.is_none(), "{scope}");
+        assert_eq!(unread.undecided_criteria_ids, ["crit-ports"], "{scope}");
+        assert_eq!(
+            log.criteria_results[0].filters[0].message,
+            "What is normal at this hour of the week could not be read, so this was not judged.",
+            "{scope}"
+        );
     }
     let reads = std::mem::take(&mut *history.interface_reads.lock());
     assert!(
@@ -1919,7 +1964,7 @@ async fn audit5_metric_coverage_anomaly_forecast_percentile_and_snmp_utilization
     assert!(
         default_forecast_hit
             .as_deref()
-            .is_some_and(|m| m.contains("168.00 hour")),
+            .is_some_and(|m| m.contains("in 7 days")),
         "default forecast horizon must be 168h (7 days), got: {default_forecast_hit:?}"
     );
     let custom_horizon_filter = json!({

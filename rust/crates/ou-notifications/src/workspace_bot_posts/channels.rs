@@ -4,7 +4,6 @@
 //! `archiveChannels` of each workspace).
 
 use ou_db_pg::workspace_messaging::WorkspaceType;
-use ou_runtime::job_places::WaitsOutside;
 use reqwest::Method;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -12,11 +11,13 @@ use uuid::Uuid;
 use super::{
     encode, is_mattermost_id, is_teams_message_gone, matrix_message, matrix_server,
     mattermost_channel, mattermost_post, mattermost_server, organization_not_added_message_for,
-    slack_inputs, slack_workspace_not_added_for, teams_card, teams_thread_of, MattermostSigning,
-    PostBlock, ServerError, WorkspaceBotPosts,
+    slack_inputs, slack_workspace_not_added_for, teams_card, teams_of_bot, teams_thread_of,
+    BotOfConnection, MattermostSigning, PostBlock, ServerError, WorkspaceBotPosts,
 };
+use crate::no_answer::not_reached;
 use crate::slack::{build_slack_blocks, SlackError};
 use crate::teams::TeamsError;
+use crate::tries::WayOut;
 use crate::workspace_connection::ProjectAuth;
 use crate::workspace_refusal::{describe_slack_error, describe_teams_error};
 use crate::workspace_user_groups::organization;
@@ -237,22 +238,20 @@ impl WorkspaceBotPosts {
             .graph_token(project_id, auth)
             .await
             .map_err(ChannelRefused::because)?;
+        let url = self.graph_url(&format!("/teams/{}/channels", encode(team_id)));
+        let channel = json!({
+            "displayName": name,
+            "description": format!("OneUptime notifications for {name}"),
+            "membershipType": if is_private { "private" } else { "standard" },
+        });
         let response = self
-            .http
-            .post(self.graph_url(&format!("/teams/{}/channels", encode(team_id))))
-            .bearer_auth(token)
-            .json(&json!({
-                "displayName": name,
-                "description": format!("OneUptime notifications for {name}"),
-                "membershipType": if is_private { "private" } else { "standard" },
-            }))
-            .send()
-            .outside()
+            .teams
+            .tries(WayOut::ChatPost)
+            .response(|| self.http.post(&url).bearer_auth(&token).json(&channel))
             .await
             .map_err(|error| {
-                ChannelRefused::because(describe_teams_error(&TeamsError::Transport(
-                    error.without_url().to_string(),
-                )))
+                let error = TeamsError::Transport(not_reached("Microsoft Graph", error));
+                ChannelRefused::because(describe_teams_error(&error))
             })?;
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -331,8 +330,11 @@ impl WorkspaceBotPosts {
                 if server.team_id.as_ref() != Some(&team_id) {
                     return Err(ChannelRefused::because("OneUptime's bot may not create channels in the Mattermost team this rule names. Add the bot to that team in Mattermost, or choose another team in the rule, then try again."));
                 }
-                let is_out_of_team = self
-                    .mattermost_teams_of_bot(&server)
+                let bot = BotOfConnection {
+                    posts: self,
+                    server: &server,
+                };
+                let is_out_of_team = teams_of_bot(&bot)
                     .await
                     .is_ok_and(|teams| !teams.contains(&team_id));
                 Err(ChannelRefused::because(if is_out_of_team {
@@ -809,8 +811,7 @@ impl WorkspaceBotPosts {
             WorkspaceType::Mattermost => {
                 let server = mattermost_server(auth).map_err(failed)?;
                 let signing_key = self.mattermost_signing_key().await;
-                let interactive_url =
-                    format!("{}/mattermost/interactive", self.interactive_api_base);
+                let interactive_url = self.mattermost_interactive_url();
                 let team_id = place.team_id.or(server.team_id.as_deref()).unwrap_or("");
                 let signing = signing_key.as_deref().map(|key| MattermostSigning {
                     team_id,

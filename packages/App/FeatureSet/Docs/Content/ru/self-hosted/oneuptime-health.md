@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse не отвечает
 
-ClickHouse хранит журналы, метрики, трассировки и результаты мониторов. Пока он не отвечает, ничего из этого не сохраняется. Обычные причины: его контейнер или под остановился, его диск заполнен или ему не хватило памяти.
+ClickHouse хранит журналы, метрики, трассировки и результаты мониторов. Пока он не отвечает, ничего из этого не сохраняется. Мониторы журналов, метрик и трассировок ждут его. Все остальные мониторы, инциденты и вызовы дежурных продолжают работать. OneUptime запускается и без него и начинает использовать его, как только он ответит. Обычные причины: его контейнер или под остановился, его диск заполнен или ему не хватило памяти.
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey не отвечает
 
-Valkey хранит кэш OneUptime, счётчики ограничений частоты и блокировки и передаёт обновления в реальном времени. Пока он не отвечает, обновления в реальном времени останавливаются и никто не может войти, потому что попытки нельзя подсчитать. Мониторы, вызовы дежурных и остальные фоновые задания продолжают работать. Обычные причины: его контейнер или под остановился, ему не хватило памяти или пароль, с которым подключается OneUptime, не совпадает с паролем Valkey.
+Valkey хранит кэш OneUptime, счётчики ограничений частоты и блокировки и передаёт обновления в реальном времени. Пока он не отвечает, обновления в реальном времени останавливаются и никто не может войти, потому что попытки нельзя подсчитать. Мониторы, вызовы дежурных и остальные фоновые задания продолжают работать. OneUptime запускается и без него и начинает использовать его, как только он ответит. Обычные причины: его контейнер или под остановился, ему не хватило памяти или пароль, с которым подключается OneUptime, не совпадает с паролем Valkey.
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 Задайте `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, укажите в `DATABASE_SSL_CA` центр сертификации, который подписал сертификат PostgreSQL, если это не публичный центр, и выполните `npm start`. Если сертификат не проходит проверку, OneUptime не подключается, а журнал приложения объясняет почему:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 Посмотрите, что приложение получает из ваших значений:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 Задайте `externalPostgres.ssl.verify: true`, указав в `externalPostgres.ssl.ca` центр сертификации, который подписал сертификат PostgreSQL, если это не публичный центр, и выполните `helm upgrade`. Если сертификат не проходит проверку, OneUptime не подключается, а приложение и Job migrate записывают причину в журнал:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ kubectl exec my-oneuptime-valkey-0 -c valkey -- date -u
 
 Зонд не может отправлять нативные ICMP-пинги, поэтому мониторы Ping переключаются на запасной способ или завершаются ошибкой. Зонду нужна привилегия `NET_RAW` или `net.ipv4.ping_group_range`, в который входит его пользователь.
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-Зонды OneUptime `probe-1` и `probe-2` получают `NET_RAW`. Для зонда, который вы запускаете сами, добавьте `--cap-add NET_RAW` к его `docker run` или `cap_add: [NET_RAW]` к его сервису Compose.
+Зонды OneUptime `probe-1` и `probe-2` получают `NET_RAW`. Если в замечании названо `no-new-privileges`, ваши файлы Compose старше образа зонда: выполните `npm run update`, и оба будут одного выпуска. Для зонда, который вы запускаете сами, добавьте `--cap-add NET_RAW` к его `docker run` или `cap_add: [NET_RAW]` к его сервису Compose.
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-Чарт даёт своим зондам `NET_RAW`. Уровень Pod Security admission или политика, которые её отбрасывают, не дают пингам работать: разрешите её для подов зонда или задайте sysctl `net.ipv4.ping_group_range` равным `0 2147483647` в их контексте безопасности пода.
+Чарт даёт своим зондам `NET_RAW` и задаёт для их подов sysctl `net.ipv4.ping_group_range` равным `0 2147483647`, поэтому они пингуют и там, где политика отбирает эту привилегию. Если зонд всё равно не может пинговать, добавьте этот sysctl в `probes.<name>.podSecurityContext.sysctls` в значениях Helm: заданный там список заменяет список чарта.
 :::
 
 ### Синтетический браузер зонда

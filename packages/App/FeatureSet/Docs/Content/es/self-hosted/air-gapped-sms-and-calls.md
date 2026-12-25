@@ -61,6 +61,7 @@ El contenedor independiente **SIP Voice Gateway** (`rust/crates/ou-sip-gateway`)
 
 - **Señalización:** SIP RFC 3261 sobre UDP, TCP o TLS con autenticación Digest MD5 RFC 2617 y SHA-256 RFC 7616.
 - **Medios:** transmisión RTP RFC 3550 a 8 kHz G.711 PCMU (`PT 0`) y PCMA (`PT 8`).
+- **Tiempo de timbre:** el teléfono de la persona a la que se avisa suena durante 30 segundos. Si nadie contesta en ese tiempo, la pasarela deja de llamar e informa a OneUptime de que nadie contestó.
 - **DTMF interactivo:** captura tanto paquetes `telephone-event` RFC 4733 como tonos de audio en banda mediante Goertzel con interrupción inmediata de la reproducción (`1` Reconocer, `2` Escalar, `3` Resolver).
 - **Síntesis de voz sin conexión:** utiliza modelos neuronales locales Piper ONNX montados en `/voices` cuando están presentes, con respaldo automático a la síntesis multilingüe integrada eSpeak-NG.
 - **Autenticación:** todas las solicitudes a `/call`, `/test`, los enlaces de acción y los webhooks de estado de llamada se firman con HMAC-SHA256 (`X-OneUptime-Signature`).
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > Cada llamada usa dos puertos del rango de audio, así que el rango predeterminado (de 10000 a 10200) alcanza para 101 llamadas a la vez. Cuando se llama a más personas al mismo tiempo, la siguiente llamada espera un puerto hasta un minuto. Después usa cualquier otro puerto libre, y un cortafuegos que solo deja pasar el rango puede dejar la llamada sin sonido. Para ampliar el rango, configura `sipVoiceGateway.rtp.portMin` y `sipVoiceGateway.rtp.portMax`, o `SIP_RTP_PORT_MIN` y `SIP_RTP_PORT_MAX` en `config.env`.
 
+> [!IMPORTANT]
+> Solo tu PBX necesita llegar a los puertos de audio (de 10000 a 10200). Haz que tu cortafuegos los deje pasar solo para su dirección, y para las de tus teléfonos si la PBX hace que envíen el sonido directamente (direct media). La pasarela acepta sonido y teclas solo desde la dirección que la PBX indica para una llamada. Detrás de una traducción de direcciones (NAT), aprende la dirección real una sola vez, al principio de la llamada. Cuando descarta otra cosa, lo dice en su registro, una vez por llamada. Si tu PBX puede cifrar el sonido, configura `SIP_SRTP_MODE=required` en `config.env`, o `sipVoiceGateway.sip.srtpMode: required`.
+
 ### Instalar voces neuronales Piper sin conexión
 
 La imagen de contenedor incluye tanto el binario neuronal **Piper ONNX** (`piper`) como **eSpeak-NG** sin descargas en tiempo de ejecución, de modo que las llamadas de voz funcionan sin conexión desde el primer momento. Para cambiar de eSpeak-NG a voces neuronales multilingües naturales (por ejemplo francés `fr_FR`, alemán `de_DE` o inglés `en_US`), coloque los archivos emparejados `.onnx` y `.onnx.json` en `/voices`:
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 Para Docker Compose, configure `SIP_REGISTER_ENABLED=true`, `SIP_REGISTER_EXPIRES=300` y opcionalmente `SIP_AUTH_USERNAME` y `SIP_PUBLIC_HOST` en `config.env`. El estado de registro en vivo (`disabled`, `registering`, `registered`, `failed`), la marca de expiración y el estado degradado se muestran en `GET /healthz` y `POST /test`, y la pasarela envía una baja ordenada con `Expires: 0` al apagarse.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### Medios de voz cifrados (SDES-SRTP)
 

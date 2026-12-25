@@ -25,11 +25,11 @@ use crate::data_observability::table_health::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use ou_database_agent::connection_string::{postgres_error, postgres_options};
 use ou_database_agent::rows::{Cell, Row};
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow, PgValueFormat};
+use sqlx::postgres::{PgConnection, PgRow, PgValueFormat};
 use sqlx::{AssertSqlSafe, Column, Connection, Executor, Row as SqlxRow, TypeInfo, ValueRef};
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::time::Duration;
 
 const REDSHIFT_SCHEMA_FILTER: &str =
@@ -163,35 +163,25 @@ impl RedshiftCatalog {
         verify_postgres_hosts_approved("redshift", connection_string, approved)
             .map_err(EngineError::plain)?;
         let normalized = normalize_redshift_connection_string(connection_string);
-        let options = PgConnectOptions::from_str(&normalized)
+        let options = postgres_options(&normalized)
+            .await
             .map_err(|e| EngineError::plain(e.to_string()))?
             .application_name(APPLICATION_NAME);
         let addresses =
             resolve_postgres_approved_addresses("redshift", connection_string, &options, approved)
                 .map_err(EngineError::plain)?;
 
-        let mut last_error: Option<String> = None;
-        for &address in addresses {
-            let pinned = options.clone().hostaddr(address);
-            let connecting = ou_postgres_relay::connect(&pinned);
-            match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-                Ok(Ok(mut conn)) => {
-                    let set_sql =
-                        format!("SET statement_timeout TO {}", STATEMENT_TIMEOUT.as_millis());
-                    if let Err(err) = conn.execute(sqlx::raw_sql(AssertSqlSafe(set_sql))).await {
-                        let _ = conn.close().await;
-                        return Err(EngineError::plain(err.to_string()));
-                    }
-                    return Ok(Self { conn: Some(conn) });
-                }
-                Ok(Err(err)) => last_error = Some(err.to_string()),
-                Err(_) => last_error = Some("Connecting timed out.".to_string()),
-            }
+        let connecting = ou_postgres_relay::connect_at(&options, addresses);
+        let mut conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(|_| EngineError::plain("Connecting timed out."))?
+            .map_err(|err| EngineError::plain(postgres_error(err).to_string()))?;
+        let set_sql = format!("SET statement_timeout TO {}", STATEMENT_TIMEOUT.as_millis());
+        if let Err(err) = conn.execute(sqlx::raw_sql(AssertSqlSafe(set_sql))).await {
+            let _ = conn.close().await;
+            return Err(EngineError::plain(err.to_string()));
         }
-
-        Err(EngineError::plain(last_error.unwrap_or_else(|| {
-            "No database address to connect to.".to_string()
-        })))
+        Ok(Self { conn: Some(conn) })
     }
 
     async fn rows(&mut self, sql: &str, params: &[PgParam<'_>]) -> Result<Vec<Row>, EngineError> {

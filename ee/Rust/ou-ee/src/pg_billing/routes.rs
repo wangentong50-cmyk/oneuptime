@@ -9,6 +9,7 @@ use crate::billing::{
     PROJECT_CUSTOMER_BALANCE_READ_PERMISSIONS,
 };
 use crate::caller::{thrown, thrown_error, unexplained, with_callers, Caller, EeAuth};
+use crate::server::or_logged;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -27,12 +28,16 @@ use ou_db_pg::{
     find_table, DeleteBy, InteractionProps, PgService, PgServiceConfig, SqlxPgExecutor,
 };
 use ou_runtime::app_metrics::access::{count_billing_webhook, BillingWebhookOutcome};
+use ou_runtime::requests::failed_because;
 use serde_json::{json, Map, Value};
 use sqlx::Row;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Why a request fails on a server that bills and has nothing to bill with.
+const NO_PROVIDER: &str = "billing has no payment provider";
 
 // ============================================================================
 // SMS / Call Notification Balance Recharge Service (#13892)
@@ -256,7 +261,7 @@ impl PgNotificationRechargeService {
                             req.project_id
                         )),
                     );
-                    let _ = mailer
+                    let sent = mailer
                         .send_template(
                             &email,
                             &subject,
@@ -265,6 +270,8 @@ impl PgNotificationRechargeService {
                             Some(req.project_id),
                         )
                         .await;
+                    let project_id = req.project_id;
+                    or_logged(sent, format_args!("The balance of project {project_id} was recharged, and one of its owners could not be told"));
                 }
             }
         }
@@ -518,6 +525,7 @@ async fn prepare_billing_post_request(
     }
     let (project_id, cid) = load_project_customer_id(state, session.project_id(), headers).await?;
     let Some(provider) = state.provider.clone() else {
+        failed_because(NO_PROVIDER);
         return Err(unexplained(headers));
     };
     Ok((project_id, cid, body, provider))
@@ -601,7 +609,7 @@ async fn finish_settled_invoice_payment(
     now: DateTime<Utc>,
 ) {
     PgBillingStore::forget_invoice_list_read(state.cache.as_deref(), project_id).await;
-    let _ = sqlx::query(
+    let written = sqlx::query(
         r#"UPDATE "BillingInvoice"
            SET status = $2, "updatedAt" = NOW()
            WHERE "projectId" = $1 AND "paymentProviderInvoiceId" = $3 AND "deletedAt" IS NULL"#,
@@ -611,13 +619,18 @@ async fn finish_settled_invoice_payment(
     .bind(invoice_id)
     .execute(&state.store.pool)
     .await;
+    let after = format!("After a payment of invoice {invoice_id} of project {project_id}");
+    or_logged(
+        written,
+        format_args!("{after}, the invoice's status could not be written"),
+    );
     if let Err(err) = provider
         .sync_subscription_payment_methods_with_customer_default(customer_id)
         .await
     {
         tracing::error!("Best-effort subscription pin sync failed for {project_id}: {err}");
     }
-    let _ = state
+    let read = state
         .store
         .refresh_subscription_status_with_plans(
             project_id,
@@ -628,6 +641,10 @@ async fn finish_settled_invoice_payment(
             now,
         )
         .await;
+    or_logged(
+        read,
+        format_args!("{after}, its subscription's status could not be brought up to date"),
+    );
 }
 
 struct OpenInvoicePaymentIntent<'a> {
@@ -1140,6 +1157,7 @@ async fn pg_customer_balance(
         );
     };
     let Some(provider) = state.provider.as_ref() else {
+        failed_because(NO_PROVIDER);
         return unexplained(&headers);
     };
     match provider.get_customer_balance(&cid).await {

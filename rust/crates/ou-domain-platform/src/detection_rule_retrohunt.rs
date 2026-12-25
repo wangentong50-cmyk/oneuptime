@@ -39,7 +39,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use ou_analytics_api::scope::TelemetryServiceFilter;
-use ou_cache::ValkeyCacheBackend;
+use ou_cache::CacheBackend;
 use ou_db_ch::{
     format_clickhouse_datetime64, ChParamType, ClickHouseClient, ClickHouseError, QuerySettings,
     Statement,
@@ -82,13 +82,6 @@ static RETROHUNT_CHECKS: [Check; 5] = [
         "Running a rule on past events takes a role that can read security events.",
     ),
 ];
-
-fn thrown_db_error(error: ou_db_pg::DbError) -> PlatformError {
-    PlatformError::Thrown {
-        code: error.exception_code(),
-        message: error.to_string(),
-    }
-}
 
 fn bad_data(message: impl Into<String>) -> PlatformError {
     PlatformError::Thrown {
@@ -920,7 +913,7 @@ pub struct DetectionRetrohuntInput<'a> {
 pub async fn run_detection_retrohunt(
     pool: &PgPool,
     clickhouse: &ClickHouseClient,
-    valkey: Option<&ValkeyCacheBackend>,
+    cache: &dyn CacheBackend,
     input: &DetectionRetrohuntInput<'_>,
 ) -> Result<DetectionRetrohuntResult, PlatformError> {
     let &DetectionRetrohuntInput {
@@ -1050,7 +1043,7 @@ pub async fn run_detection_retrohunt(
         }
     };
 
-    let all_refusals = read_refused_telemetry_for_project(pool, valkey, project_id, end_time).await;
+    let all_refusals = read_refused_telemetry_for_project(pool, cache, project_id, end_time).await;
     result.refused_telemetry =
         get_refused_telemetry_between(&all_refusals, start_time, end_time, end_time);
     Ok(result)
@@ -1120,7 +1113,7 @@ async fn read_retrohunt_rule(
         let parsed_id = Uuid::parse_str(rule_id_text).map_err(|_| bad_data("Invalid ObjectID."))?;
         let found = service
             .find_by(
-                table("DetectionRule").map_err(thrown_db_error)?,
+                table("DetectionRule").map_err(PlatformError::thrown)?,
                 object([("_id", json!(parsed_id)), ("projectId", json!(project_id))]),
                 Some(&select(&[
                     "_id",
@@ -1138,7 +1131,7 @@ async fn read_retrohunt_rule(
                 false,
             )
             .await
-            .map_err(thrown_db_error)?
+            .map_err(PlatformError::thrown)?
             .rows
             .into_iter()
             .next();
@@ -1259,12 +1252,11 @@ async fn handle_retrohunt(
     let period_in_hours = read_optional_number(body, "periodInHours", "The period")?
         .unwrap_or(DETECTION_RETROHUNT_DEFAULT_PERIOD_IN_HOURS as f64);
     let service_filter = event_filter(pool, props, "SecurityEventItemV1").await?;
-    let valkey = state.workspace_cache.as_valkey();
 
     let result = run_detection_retrohunt(
         pool,
         clickhouse,
-        valkey,
+        state.workspace_cache.as_ref(),
         &DetectionRetrohuntInput {
             project_id,
             rule: &rule,

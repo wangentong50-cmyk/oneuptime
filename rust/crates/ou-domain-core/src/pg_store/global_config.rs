@@ -24,6 +24,7 @@
 //! `GlobalConfigService.onUpdateSuccess` announces it.
 
 use super::{at, failed, flag, ms_of, uuid_text, PgCoreStore};
+use crate::files_settings::is_channel_failing;
 use crate::state::{
     GlobalConfigState, GlobalConfigStore, ServerAlertDestination, ServerEmailLogEntry,
 };
@@ -74,38 +75,18 @@ fn non_empty_str(val: Option<&str>) -> Option<&str> {
     val.map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// What takes the server's email (`getEmailSentThrough`): the mail server's
-/// host, or the provider's name, with its region for Amazon SES; none while
-/// nothing is set up. Never a key, a username or a password. The settings
-/// are the ones the `GLOBAL_EMAIL_` variables set, once they are: none while
-/// something is wrong with them.
+/// What takes the server's email ([`ServerEmailConfig::sent_through`]): none while nothing is
+/// set up. The settings are the ones the `GLOBAL_EMAIL_` variables set, once they are: none
+/// while something is wrong with them.
 pub(crate) fn email_sent_through(
     row: Option<&ServerEmailConfig>,
     env: &EnvSource,
 ) -> Option<String> {
-    let config = match email_config_from_env(env) {
-        Some(Ok(config)) => config,
-        Some(Err(_)) => return None,
-        None => row?.clone(),
-    };
-    let server_type = non_empty_str(config.email_server_type.as_deref()).unwrap_or("Custom SMTP");
-    match server_type {
-        "Sendgrid" => return Some("SendGrid".to_string()),
-        "Amazon SES" => {
-            return Some(match non_empty_str(config.amazon_ses_region.as_deref()) {
-                Some(region) => format!("Amazon SES ({})", region.to_lowercase()),
-                None => "Amazon SES".to_string(),
-            })
-        }
-        "Mailgun" | "Postmark" | "Resend" => return Some(server_type.to_string()),
-        _ => {}
+    match email_config_from_env(env) {
+        Some(Ok(config)) => config.sent_through(),
+        Some(Err(_)) => None,
+        None => row?.sent_through(),
     }
-    if non_empty_str(config.smtp_transport_type.as_deref())
-        .is_some_and(|transport| transport.eq_ignore_ascii_case("Microsoft Graph"))
-    {
-        return Some("Microsoft Graph".to_string());
-    }
-    non_empty_str(config.smtp_host.as_deref()).map(str::to_string)
 }
 
 /// Says in `config` where the server's SMS and calls stand: what takes them, what is missing
@@ -116,12 +97,12 @@ fn say_sms_and_calls(config: &mut GlobalConfigState, telephony: &ServerTelephony
     config.sms_set_up_problem = telephony.set_up_problem(false);
     config.call_set_up_problem = telephony.set_up_problem(true);
     let health = config.server_sending_health.as_ref();
-    // Set up, and not refused before it ever sent.
+    // Set up, and not failing before it ever sent.
     let can_send = |channel: &str, problem: Option<&str>| {
-        let entry = health.and_then(|health| health.get(channel));
+        let entry = health.and_then(|health| health.get(channel)?.as_object());
         let said = |field: &str| non_empty_str(entry?.get(field)?.as_str());
         let has_worked = said("lastWorkedAt").or_else(|| said("lastSucceededAt"));
-        problem.is_none() && (has_worked.is_some() || said("failingSince").is_none())
+        problem.is_none() && (has_worked.is_some() || !is_channel_failing(entry))
     };
     config.twilio_configured = can_send("sms", config.sms_set_up_problem.as_deref())
         || can_send("call", config.call_set_up_problem.as_deref());
@@ -1061,18 +1042,25 @@ mod tests {
             assert_eq!(shown.twilio_configured, sends.contains(&true), "{name}");
         }
 
-        // One that was refused ever since it was set up is offered to nobody.
+        // One that fails ever since it was set up is offered to nobody.
         let gateway = json!({
             "callAndSmsProvider": "Gateway",
             "callAndSmsGatewayUrl": "https://gateway.example.com/hook",
         });
         save_server_telephony(&pool, &gateway).await?;
         let refused = json!({ "failingSince": "2026-12-18T10:00:00Z" });
+        let credentials_refused = json!({ "credentialsProblem": "HTTP 401" });
+        let not_delivered = json!({ "deliveryFailingSince": "2026-12-18T10:00:00Z" });
         let refused_lately = json!({
             "failingSince": "2026-12-18T10:00:00Z", "lastWorkedAt": "2026-12-18T09:00:00Z",
         });
         let store = PgCoreStore::new(pool.clone()).with_env(&EnvSource::new());
-        for (calls, is_offered) in [(&refused, false), (&refused_lately, true)] {
+        for (calls, is_offered) in [
+            (&refused, false),
+            (&credentials_refused, false),
+            (&not_delivered, false),
+            (&refused_lately, true),
+        ] {
             sqlx::query(r#"UPDATE "GlobalConfig" SET "serverSendingHealth" = $2 WHERE "_id" = $1"#)
                 .bind(Uuid::nil())
                 .bind(json!({ "sms": refused, "call": calls }))

@@ -1532,7 +1532,7 @@ export const INSTALLATION_HEALTH_WORDS: Readonly<
     title: translationKey("ClickHouse"),
     guide: ONEUPTIME_HEALTH_GUIDES.clickhouse,
     words: translationKey(
-      "ClickHouse does not answer, so logs, metrics, traces and monitor results are not saved.",
+      "ClickHouse does not answer, so logs, metrics, traces and monitor results are not saved. Checks, incidents and paging go on without it.",
     ),
     fix: translationKey(
       "Check that ClickHouse is running, and read its log for the reason.",
@@ -1542,7 +1542,7 @@ export const INSTALLATION_HEALTH_WORDS: Readonly<
     title: translationKey("Valkey"),
     guide: ONEUPTIME_HEALTH_GUIDES.valkey,
     words: translationKey(
-      "Valkey does not answer, so nobody can sign in, and open pages no longer update by themselves.",
+      "Valkey does not answer, so nobody can sign in, and open pages no longer update by themselves. Checks, incidents and paging go on without it.",
     ),
     fix: translationKey(
       "Check that Valkey is running, and read its log for the reason.",
@@ -4740,6 +4740,11 @@ export interface InstallationHealthAnswer {
    * left out on a server that sends none, and from one older than this.
    */
   selfHeartbeat?: InstallationHealthSelfHeartbeat | null | undefined;
+  /*
+   * The server runs without Valkey (its answer's `valkey.configured` is
+   * false) and keeps its cache itself: no check of a Valkey is listed.
+   */
+  isWithoutValkey?: boolean | undefined;
   /*
    * The scheduled doctor's last report from the host and from the cluster
    * (#12820), for the card's line above what each saw: when it came, how
@@ -11033,6 +11038,9 @@ export default class InstallationHealthUtil {
         : {}),
       ...(HostChecksUtil.readLines(value["hostChecks"]).length > 0
         ? { hostChecks: HostChecksUtil.readLines(value["hostChecks"]) }
+        : {}),
+      ...(isObject(value["valkey"]) && value["valkey"]["configured"] === false
+        ? { isWithoutValkey: true }
         : {}),
       addressProof: readText(value["addressProof"], 200),
       checkedAt: readText(value["checkedAt"], 100) || "",

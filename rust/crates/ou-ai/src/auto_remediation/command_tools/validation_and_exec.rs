@@ -1,4 +1,4 @@
-//! Command parsing, target refresh, OpenStack reach inspection, and execution persistence.
+//! Command parsing, target refresh, and execution persistence.
 
 use super::super::agent_job::{self, HandOverError, Ran};
 use super::super::breakers::{
@@ -33,9 +33,6 @@ use ou_kubectl_policy::kubectl_write_scope::{
     get_refusal as get_kubectl_write_scope_refusal, KubectlWriteScopeInput,
 };
 use ou_model_hooks::js;
-use ou_resource_policy::openstack::{
-    get_openstack_dry_run_command, get_openstack_live_scope_refusal, OpenStackLiveTarget,
-};
 use ou_resource_policy::{
     evaluate_command as evaluate_resource_command,
     evaluate_for_auto_execution as evaluate_resource_auto_execution, get_write_scope_refusal,
@@ -216,7 +213,8 @@ impl RemediationCommandToolkit {
         }
 
         let bypasses = cluster.mode == TargetRemediationMode::BypassApproval;
-        let unattended_refusal = if cluster.mode.runs_round_unattended() {
+        let round = self.config.suggestion.round();
+        let unattended_refusal = if cluster.mode.lets_round_run_unattended(round) {
             ou_kubectl_policy::refusal_unattended(&common.command_raw, &cluster.allowlist, bypasses)
         } else {
             Some("Cluster mode requires approval.".to_string())
@@ -351,7 +349,8 @@ impl RemediationCommandToolkit {
         );
 
         let bypasses = resource.mode == TargetRemediationMode::BypassApproval;
-        let auto_verdict = if resource.mode.runs_round_unattended() {
+        let round = self.config.suggestion.round();
+        let auto_verdict = if resource.mode.lets_round_run_unattended(round) {
             evaluate_resource_auto_execution(
                 policy_kind,
                 &common.command_raw,
@@ -504,18 +503,21 @@ impl RemediationCommandToolkit {
         }
     }
 
-    pub(super) async fn enrich_proposed_command(&self, cmd: &mut PlanCommand) {
+    /// Keeps on a command that is proposed what the person who approves it is shown: who
+    /// declares what a kubectl command changes, and what a change to an OpenStack cloud
+    /// touches. `Err` says why it is not proposed.
+    pub(super) async fn enrich_proposed_command(
+        &self,
+        cmd: &mut PlanCommand,
+    ) -> Result<(), String> {
         if cmd.step_type == CommandStepType::Kubectl {
             if let Some(insp) =
                 git_ops_inspector::inspect(&self.config.pool, &self.config.suggestion, cmd).await
             {
                 cmd.git_ops = insp.git_ops;
             }
-        } else if cmd.step_type == CommandStepType::ResourceCommand
-            && cmd.resource_type == Some(AiResourceType::OpenStackCloud)
-        {
-            let _ = self.inspect_openstack_reach(cmd, false).await;
         }
+        self.inspect_openstack_reach(cmd).await
     }
 
     /// Re-reads the live cluster or resource status before executing a command, revoking the
@@ -525,6 +527,7 @@ impl RemediationCommandToolkit {
         cmd: &mut PlanCommand,
     ) -> Result<(), String> {
         let project_id = self.config.suggestion.project_id;
+        let round = self.config.suggestion.round();
         match cmd.step_type {
             CommandStepType::Kubectl => {
                 let cluster_id = cmd
@@ -580,16 +583,14 @@ impl RemediationCommandToolkit {
                     return Err(refusal);
                 }
                 let bypasses = live.remediation_mode == TargetRemediationMode::BypassApproval;
-                let unattended_refusal = if live.remediation_mode.runs_round_unattended() {
-                    ou_kubectl_policy::refusal_unattended(
+                let runs_on_its_own = live.remediation_mode.lets_round_run_unattended(round)
+                    && ou_kubectl_policy::refusal_unattended(
                         &cmd.command,
                         &live.kubectl_allowlist,
                         bypasses,
                     )
-                } else {
-                    Some("Cluster AI remediation mode is now RequireApproval.".to_string())
-                };
-                cmd.policy_verdict = if unattended_refusal.is_none() {
+                    .is_none();
+                cmd.policy_verdict = if runs_on_its_own {
                     PolicyVerdict::AutoApproved
                 } else {
                     PolicyVerdict::RequiresApproval
@@ -664,7 +665,7 @@ impl RemediationCommandToolkit {
                     return Err(refusal);
                 }
                 let bypasses = live.ai_remediation_mode == TargetRemediationMode::BypassApproval;
-                let verdict = if live.ai_remediation_mode.runs_round_unattended() {
+                let verdict = if live.ai_remediation_mode.lets_round_run_unattended(round) {
                     evaluate_resource_auto_execution(
                         policy_kind,
                         &cmd.command,
@@ -723,150 +724,24 @@ impl RemediationCommandToolkit {
         }
     }
 
-    /// Best-effort OpenStack reach dry-run check before a write (`inspectOpenStackReach`).
-    /// Returns `Some(refusal)` if running unattended must be stopped.
-    pub(super) async fn inspect_openstack_reach(
+    /// The slot a cluster's or a resource's unattended fixes are counted in, or why the change
+    /// waits for a person instead.
+    async fn hold_slot(
         &self,
-        cmd: &mut PlanCommand,
-        for_unattended: bool,
-    ) -> Option<String> {
-        let dry_run_text = get_openstack_dry_run_command(&cmd.command)?;
-        let kind = cmd.resource_type?;
-        let resource_id = cmd
-            .resource_id
-            .as_deref()
-            .and_then(|s| Uuid::parse_str(s).ok())?;
-        let posture = {
-            let state = self.state.lock().await;
-            state
-                .resources
-                .get(&(kind, resource_id))
-                .and_then(|r| r.posture.clone())
+        namespace: &str,
+        key: &str,
+    ) -> Result<TargetSlotLock, (RunToolOutcome, bool)> {
+        let why = match TargetSlotLock::acquire(&self.config.pool, namespace, key).await {
+            Ok(Some(lock)) => return Ok(lock),
+            Ok(None) => "another change to the same target is still being handed over".to_string(),
+            Err(error) => error.to_string(),
         };
-
-        // Run the dry-run read command through the OpenStack AI agent.
-        let step = format!("ai-openstack-reach-{}", cmd.sequence);
-        let dry_cmd = PlanCommand {
-            command: dry_run_text.clone(),
-            timeout_in_ms: 30_000,
-            resource_command_tier: Some(CommandTier::Read),
-            ..cmd.clone()
-        };
-        let mut conn = match self.config.pool.acquire().await {
-            Ok(c) => c,
-            Err(_) => {
-                return for_unattended.then(|| {
-                    "Could not check OpenStack reach before running unattended; recorded for approval.".to_string()
-                });
-            }
-        };
-        let job_id = match agent_job::hand_over(
-            &mut conn,
-            &self.config.suggestion,
-            &dry_cmd,
-            &dry_run_text,
-            &step,
-            Utc::now(),
-        )
-        .await
-        {
-            Ok(id) => id,
-            Err(err) => {
-                return for_unattended.then(|| {
-                    format!(
-                        "Could not run OpenStack reach dry-run ({err}); recorded for human approval."
-                    )
-                });
-            }
-        };
-        drop(conn);
-        let job = match wait_with_heartbeat(
-            &self.config.pool,
-            self.config.run_id,
-            HEARTBEAT_TOUCH_EVERY,
-            job_id,
-            &dry_cmd,
-        )
-        .await
-        {
-            Ok(j) => j,
-            Err(_) => {
-                return for_unattended.then(|| {
-                    "OpenStack reach dry-run did not complete; recorded for human approval."
-                        .to_string()
-                });
-            }
-        };
-        if !job.succeeded() {
-            return for_unattended.then(|| {
-                format!(
-                    "OpenStack reach dry-run failed ({}); recorded for human approval.",
-                    job.error_message
-                        .as_deref()
-                        .unwrap_or("agent reported failure")
-                )
-            });
-        }
-        let output = job.output.as_deref().unwrap_or_default();
-        let parsed: Option<Value> = serde_json::from_str(output.trim()).ok();
-        if let Some(reach_json) = parsed.filter(Value::is_object) {
-            cmd.reach = Some(reach_json.clone());
-            // Check live scope against targets reported in the dry-run payload, if present.
-            if let (Some(posture), Some(targets_val)) = (
-                posture.as_ref(),
-                reach_json.get("targets").and_then(Value::as_array),
-            ) {
-                let mut live_targets = Vec::new();
-                for t in targets_val {
-                    let target_name = t
-                        .get("target")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| {
-                            let kind_str = t.get("kind").and_then(Value::as_str)?;
-                            let id_str = t.get("id").and_then(Value::as_str)?;
-                            Some(format!("{kind_str}:{id_str}"))
-                        });
-                    if let Some(target_name) = target_name {
-                        let hosts = t
-                            .get("hosts")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        live_targets.push(OpenStackLiveTarget {
-                            target: target_name,
-                            project_id: t
-                                .get("projectId")
-                                .and_then(Value::as_str)
-                                .map(str::to_string),
-                            hosts,
-                        });
-                    }
-                }
-                if !live_targets.is_empty() {
-                    if let Some(refusal) = get_openstack_live_scope_refusal(
-                        &cmd.command,
-                        &live_targets,
-                        &posture.protected_targets,
-                        &posture.write_targets,
-                    ) {
-                        return Some(refusal);
-                    }
-                }
-            }
-            if for_unattended && reach_json.get("incomplete").and_then(Value::as_bool) == Some(true)
-            {
-                return Some(
-                    "OpenStack reach dry-run reported an incomplete target list; refusing unattended execution and recording for human approval.".to_string(),
-                );
-            }
-        }
-        None
+        Err((
+            tool_error(format!(
+                "Could not check the hourly limit on unattended AI fixes: {why}; recorded for human approval instead."
+            )),
+            true,
+        ))
     }
 
     async fn acquire_target_slot_and_check_guards(
@@ -892,18 +767,9 @@ impl RemediationCommandToolkit {
                         false,
                     ));
                 };
-                let mut lock = TargetSlotLock::acquire(
-                    &self.config.pool,
-                    "AutoRemediationClusterSlot",
-                    &cluster_id.to_string(),
-                )
-                .await
-                .map_err(|e| {
-                    (
-                        tool_error(format!("Could not acquire cluster execution lock: {e}")),
-                        false,
-                    )
-                })?;
+                let mut lock = self
+                    .hold_slot("AutoRemediationClusterSlot", &cluster_id.to_string())
+                    .await?;
                 match get_cluster_breaker_state_conn(
                     lock.conn_mut(),
                     Some(project_id),
@@ -975,17 +841,7 @@ impl RemediationCommandToolkit {
                     ));
                 };
                 let key = format!("{}:{resource_id}", kind.as_str());
-                let mut lock =
-                    TargetSlotLock::acquire(&self.config.pool, "AutoRemediationResourceSlot", &key)
-                        .await
-                        .map_err(|e| {
-                            (
-                                tool_error(format!(
-                                    "Could not acquire resource execution lock: {e}"
-                                )),
-                                false,
-                            )
-                        })?;
+                let mut lock = self.hold_slot("AutoRemediationResourceSlot", &key).await?;
                 match get_resource_breaker_state_conn(
                     lock.conn_mut(),
                     Some(project_id),
@@ -1100,7 +956,7 @@ impl RemediationCommandToolkit {
         mut cmd: PlanCommand,
         gitops_inspection: Option<git_ops_inspector::Inspection>,
     ) -> RunToolOutcome {
-        // Acquire advisory lock for cluster or resource target to serialize breaker + hold + enqueue.
+        // Acquire the slot of the cluster or resource target to serialize breaker + hold + enqueue.
         let mut slot_lock = match self.acquire_target_slot_and_check_guards(&cmd).await {
             Ok(lock) => lock,
             Err((outcome, needs_approval)) => {

@@ -7,27 +7,38 @@
 //! [`redis_semaphore`] holds Node's `Semaphore` locks and permit pools (redis-semaphore's
 //! `Mutex` and `Semaphore`), on Valkey as Node keeps them, or in the process.
 
+mod copies;
 mod local_backend;
 mod outage;
+mod own_keys;
+mod scripts;
 #[cfg(feature = "testing")]
 pub mod testing;
 #[cfg(test)]
 mod tests;
 mod valkey_backend;
 
+pub use copies::{CopiedKey, CopiedValue};
+/// What a script answers, as Valkey gives it.
+pub use fred::types::Value as ScriptAnswer;
 pub use local_backend::*;
 pub use outage::LockWhileAwayToo;
+pub use own_keys::{OwnKeys, StreamEntry};
+pub use scripts::{CacheScript, CacheStructures, ScriptInput};
 pub use valkey_backend::*;
 
 mod failed_sign_ins;
 mod paced_attempts;
+mod sent_lines;
 
 pub use failed_sign_ins::{FailedSignInBound, FailedSignInCount};
 pub use paced_attempts::{AttemptPace, PacedAttempt};
+pub use sent_lines::keep_sent_lines;
 
 use async_trait::async_trait;
 use ou_config::{ConfigError, ConfigWarning, EnvSource};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -452,6 +463,26 @@ pub trait CacheBackend: Send + Sync {
     async fn set(&self, key: &str, value: String, ttl: Duration) -> Result<(), CacheError>;
     /// Deletes `key`.
     async fn delete(&self, key: &str) -> Result<(), CacheError>;
+    /// The value at each of `keys`, in their order; none where no value is.
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<String>>, CacheError> {
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            values.push(self.get(key).await?);
+        }
+        Ok(values)
+    }
+    /// Runs `script` on `keys` with `args`: several reads and changes in one step. Every cache
+    /// a server has runs scripts; a test's own need not.
+    async fn run_script(
+        &self,
+        _script: &CacheScript,
+        _keys: Vec<String>,
+        _args: Vec<String>,
+    ) -> Result<ScriptAnswer, CacheError> {
+        Err(CacheError::Backend(
+            "this cache runs no scripts".to_string(),
+        ))
+    }
     /// The keys that start with `prefix`, for who clears a kind of value and does not know whose
     /// there are. Every cache a server has answers; a test's own need not.
     async fn keys_starting_with(&self, _prefix: &str) -> Result<Vec<String>, CacheError> {
@@ -462,6 +493,75 @@ pub trait CacheBackend: Send + Sync {
     /// Valkey's own (an integer, a set) as Node does: `None` for any other backend.
     fn as_valkey(&self) -> Option<&ValkeyCacheBackend> {
         None
+    }
+    /// Where the set at `key` is, when it must outlive the process of a server without Valkey.
+    fn kept_set(&self, _key: &str) -> Option<&dyn KeptSets> {
+        None
+    }
+}
+
+/// Whether `key` is one of `namespace`: the namespace, `-` or `:`, and a name.
+pub fn is_in_namespace(key: &str, namespace: &str) -> bool {
+    key.strip_prefix(namespace)
+        .is_some_and(|name| name.starts_with(['-', ':']))
+}
+
+/// The sets a server without Valkey keeps outside its process, of which each member has a time of
+/// its own.
+#[async_trait]
+pub trait KeptSets: Send + Sync {
+    /// Adds `members` to the set at `key`, each for `ttl` from now on.
+    async fn add_members(
+        &self,
+        key: &str,
+        members: &[String],
+        ttl: Duration,
+    ) -> Result<(), CacheError>;
+    async fn has_member(&self, key: &str, member: &str) -> Result<bool, CacheError>;
+    /// Takes `members` out of the set at `key`.
+    async fn remove_members(&self, key: &str, members: &[String]) -> Result<(), CacheError>;
+    async fn members(&self, key: &str) -> Result<Vec<String>, CacheError>;
+}
+
+/// A shared cache is one too, so what takes a cache takes it as a server hands it around.
+#[deny(clippy::missing_trait_methods)]
+#[async_trait]
+impl<T: CacheBackend + ?Sized> CacheBackend for Arc<T> {
+    async fn get(&self, key: &str) -> Result<Option<String>, CacheError> {
+        (**self).get(key).await
+    }
+
+    async fn set(&self, key: &str, value: String, ttl: Duration) -> Result<(), CacheError> {
+        (**self).set(key, value, ttl).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), CacheError> {
+        (**self).delete(key).await
+    }
+
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<String>>, CacheError> {
+        (**self).get_many(keys).await
+    }
+
+    async fn run_script(
+        &self,
+        script: &CacheScript,
+        keys: Vec<String>,
+        args: Vec<String>,
+    ) -> Result<ScriptAnswer, CacheError> {
+        (**self).run_script(script, keys, args).await
+    }
+
+    async fn keys_starting_with(&self, prefix: &str) -> Result<Vec<String>, CacheError> {
+        (**self).keys_starting_with(prefix).await
+    }
+
+    fn as_valkey(&self) -> Option<&ValkeyCacheBackend> {
+        (**self).as_valkey()
+    }
+
+    fn kept_set(&self, key: &str) -> Option<&dyn KeptSets> {
+        (**self).kept_set(key)
     }
 }
 

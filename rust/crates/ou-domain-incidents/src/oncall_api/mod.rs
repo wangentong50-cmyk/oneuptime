@@ -32,25 +32,32 @@
 //! - `HolidayCalendarAPI`: `POST /holiday-calendar/:id/read-now`
 
 mod keypad_ladder_holidays;
+mod on_call_time;
 mod pass_on_readiness;
+mod schedule_reach;
 mod schedules;
+mod setup_reminder;
 mod test_page;
+mod test_page_preview;
 mod timeline;
 
 pub use keypad_ladder_holidays::mobile_oncall_contract_routes;
 use keypad_ladder_holidays::*;
 use pass_on_readiness::*;
+use schedule_reach::CallerReach;
 use schedules::*;
+use setup_reminder::readiness_send_setup_reminder;
 use test_page::*;
+use test_page_preview::{test_page_preview, TestPreview};
 use timeline::*;
 
 use crate::call_keypad::{answer_keypad_press, KeypadPress};
 use crate::custom_channel_actions;
 use crate::escalation::{
-    pass_on_result_sentence, ExecutionLogRecord, ExecutionLogTimelineRecord,
-    OnCallDutyPolicyStatus, PassOnOutcome, PassOnRefusal, StartExecutionRequest,
-    TriggeredRecordKind, UserNotificationExecutionStatus, UserOnCallLogRecord,
-    UserOnCallLogTimelineRecord, PAGE_SCHEDULED_MESSAGE, SENDING_NOTIFICATION_TO_USER_MESSAGE,
+    ExecutionLogRecord, ExecutionLogTimelineRecord, OnCallDutyPolicyStatus, PassOnOutcome,
+    PassOnReader, PassOnRefusal, PassOnWords, StartExecutionRequest, TriggeredRecordKind,
+    UserNotificationExecutionStatus, UserOnCallLogRecord, UserOnCallLogTimelineRecord,
+    PAGE_SCHEDULED_MESSAGE, SENDING_NOTIFICATION_TO_USER_MESSAGE,
 };
 use crate::fire_drill::{
     build_who_is_told_from_monitor, failure_to_preview, failure_to_start, fire_drill_event,
@@ -59,7 +66,10 @@ use crate::fire_drill::{
     ON_CALL_FIRE_DRILL_EVENT_KEY_MISSING_MESSAGE, ON_CALL_FIRE_DRILL_NOT_ALLOWED_MESSAGE,
 };
 use crate::hooks::user_overrides;
-use crate::incidents_api::{is_uuid_text, TableAccess, MONITOR_READ};
+use crate::incidents_api::{
+    find_readable_ids_via_pg, is_uuid_text, monitor_who_is_told, read_monitor_as_caller,
+    TableAccess, MONITOR_READ,
+};
 use crate::link_pages::{
     handle_acknowledge_post, handle_pass_on_post, render_acknowledge_page, render_pass_on_page,
 };
@@ -71,7 +81,7 @@ use crate::schedule_layers_save::{
 };
 use crate::schedule_math::{
     group_events_into_timeline_shifts, schedule_on_call_hours, ScheduleLayersSaveUtil,
-    ScheduleResolution, SimulationCaps, TimelineShift, UserOverrideRecord, UtcInterval,
+    ScheduleResolution, TimelineShift, UserOverrideRecord, UtcInterval,
 };
 use crate::state::{
     assert_authenticated_project_member, assert_authenticated_project_principal,
@@ -102,20 +112,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use uuid::Uuid;
-
-/// Who may read the project's on-call time logs: the read permissions of
-/// `OnCallDutyPolicyTimeLog` (`Models/DatabaseModels/OnCallDutyPolicyTimeLog.ts`), which
-/// `OnCallDutyPolicyTimeLogAPI.ts` asks with `assertCanReadTable`.
-pub(super) const TIME_LOG_READ_PERMS: &[&str] = &[
-    "ProjectOwner",
-    "ProjectAdmin",
-    "ProjectMember",
-    "Viewer",
-    "OnCallAdmin",
-    "OnCallMember",
-    "OnCallViewer",
-    "ReadOnCallDutyPolicyTimeLog",
-];
 
 /// Who may act on another member: send them a test page or a setup reminder
 /// (`OnCallTestPageService.ts`, `ON_CALL_TEST_PAGE_FOR_MEMBER_PERMISSIONS`, which is
@@ -229,12 +225,6 @@ pub(super) const HOLIDAY_READ_TOO_SOON: &str =
 /// `HOLIDAY_CALENDAR_NO_LINK_MESSAGE`.
 pub(super) const HOLIDAY_CALENDAR_NO_LINK: &str =
     "This calendar has no link to read. Add one, or type its holidays in.";
-/// Setup reminder quiet window: 24 hours (`OnCallSetupReminderService.REMINDER_WINDOW_IN_SECONDS`).
-pub(super) const SETUP_REMINDER_COOLDOWN_SECS: i64 = 24 * 60 * 60;
-/// Valkey namespace for setup-reminder throttling (`REMINDER_THROTTLE_NAMESPACE`).
-pub(super) const SETUP_REMINDER_THROTTLE_NAMESPACE: &str = "oncall-setup-reminder";
-/// Max recipients in one batch setup-reminder request (`SETUP_REMINDER_MAX_RECIPIENTS`).
-pub(super) const SETUP_REMINDER_MAX_RECIPIENTS: usize = 250;
 /// Short TTL for cached on-call readiness answers (seconds).
 pub(super) const READINESS_CACHE_TTL_SECS: i64 = 10;
 /// Default page size for paged readiness summaries (`READINESS_PAGE_SIZE_DEFAULT`).
@@ -262,7 +252,7 @@ pub fn router() -> Router<Arc<IncidentsDomainState>> {
         // OnCallDutyPolicyTimeLogAPI
         .route(
             "/on-call-duty-policy-time-log/minutes-by-user",
-            post(time_log_minutes_by_user),
+            post(on_call_time::time_log_minutes_by_user),
         )
         // OnCallDutyPolicyUserOverrideAPI
         .route(
@@ -452,7 +442,11 @@ pub(super) async fn current_on_duty_escalation_policies(
     let mut on_duty: Vec<Value> = Vec::new();
 
     for project_id in &project_ids {
-        let policies = state.oncall_store.list_policies(project_id).await?;
+        // Nobody is on call for an archived policy: it pages nobody.
+        let policies = state
+            .oncall_store
+            .list_policies_in_service(project_id)
+            .await?;
         let teams: HashMap<String, TeamRecord> = state
             .oncall_store
             .list_teams(project_id)
@@ -479,13 +473,7 @@ pub(super) async fn current_on_duty_escalation_policies(
         let mut active_schedule_ids: HashSet<String> = HashSet::new();
         for (sched_key, sched) in &schedules {
             let layers = state.escalation_engine.build_layer_inputs(sched).await?;
-            let current = ScheduleResolution::resolve_current_user(
-                &layers,
-                &overrides,
-                None,
-                now,
-                SimulationCaps::default(),
-            );
+            let current = ScheduleResolution::current_on_call_user(&layers, &overrides, None, now);
             if current
                 .as_deref()
                 .is_some_and(|u| u.eq_ignore_ascii_case(&user_id))
@@ -557,12 +545,11 @@ pub(super) async fn current_on_duty_escalation_policies(
                                 .await
                                 .ok()
                                 .and_then(|layers| {
-                                    ScheduleResolution::resolve_current_user(
+                                    ScheduleResolution::current_on_call_user(
                                         &layers,
                                         &overrides,
                                         Some(&pol.id),
                                         now,
-                                        SimulationCaps::default(),
                                     )
                                 })
                                 .is_some_and(|u| u.eq_ignore_ascii_case(&user_id));
@@ -613,142 +600,6 @@ pub(super) async fn current_on_duty_escalation_policies(
         "onCallDutyPolicies": on_duty,
         "evaluatedAt": now,
     })))
-}
-
-// ============================================================================
-// 3. OnCallDutyPolicyTimeLogAPI (`minutes-by-user`)
-// ============================================================================
-
-/// The range `readOnCallTimeByUserRequest` reads: when it starts and when it ends, each a
-/// moment in ISO 8601. Read here as RFC 3339, which Node's reader takes too; it also takes a
-/// time without seconds, or an offset without its colon, which are refused here.
-///
-/// `onCallDutyPolicyId`, which Node has no word for and so never sends, counts only that
-/// policy's logs: a filter of this port's own callers, kept for them.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct MinutesByUserRequest {
-    #[serde(default)]
-    starts_at: Option<serde_json::Value>,
-    #[serde(default)]
-    ends_at: Option<serde_json::Value>,
-    #[serde(default)]
-    on_call_duty_policy_id: Option<String>,
-}
-
-/// A moment of the range, as `readOnCallTimeByUserRequest` reads one: none when it is not
-/// a date with its time and offset.
-pub(super) fn range_moment(value: Option<&serde_json::Value>) -> Option<DateTime<Utc>> {
-    let text = value?.as_str()?;
-    DateTime::parse_from_rfc3339(text)
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
-}
-
-pub(super) async fn time_log_minutes_by_user(
-    State(state): State<Arc<IncidentsDomainState>>,
-    headers: HeaderMap,
-    Json(body): Json<MinutesByUserRequest>,
-) -> Result<Response, DomainError> {
-    let props = resolve_auth(&state, &headers).await?;
-    let (project_id, _) = assert_authenticated_project_member(&props)?;
-    if !holds_any_permission(&props, &project_id, TIME_LOG_READ_PERMS) {
-        return Err(DomainError::NotAuthorized(
-            "You do not have permission to read this project's on-call time logs.".to_string(),
-        ));
-    }
-    let (Some(starts_at), Some(ends_at)) = (
-        range_moment(body.starts_at.as_ref()),
-        range_moment(body.ends_at.as_ref()),
-    ) else {
-        return Err(DomainError::BadData(
-            "The request must say when the range starts and when it ends, as dates.".to_string(),
-        ));
-    };
-
-    let policy_filter = match body.on_call_duty_policy_id.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => Some(parse_uuid(raw, "Invalid policy ID.")?),
-        _ => None,
-    };
-
-    // The logs `OnCallTimeByUserQuery` reads: of a person, started before the range ends,
-    // and ended after it starts or still going on.
-    let logs: Vec<_> = state
-        .oncall_store
-        .list_time_logs(&project_id)
-        .await?
-        .into_iter()
-        .filter(|l| {
-            policy_filter.as_deref().is_none_or(|pid| {
-                l.on_call_duty_policy_id
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(pid))
-            }) && !l.user_id.is_empty()
-                && l.starts_at < ends_at
-                && l.ends_at.is_none_or(|end| end > starts_at)
-        })
-        .collect();
-    let stints: Vec<(String, DateTime<Utc>, Option<DateTime<Utc>>)> = logs
-        .iter()
-        .map(|l| (l.user_id.clone(), l.starts_at, l.ends_at))
-        .collect();
-    let minutes_map =
-        ScheduleResolution::minutes_by_user(&stints, starts_at, ends_at, state.clock.now());
-
-    // Everybody with a log is listed, as the page listed them (`OnCallTimeByUserTally`): it
-    // read the stints the earliest start first, then by id, and listed each person as it
-    // first met them.
-    let mut stints_in_order: Vec<((i64, String), String)> = logs
-        .iter()
-        .map(|l| {
-            let at = (l.starts_at.timestamp_millis(), l.id.to_lowercase());
-            (at, l.user_id.to_lowercase())
-        })
-        .collect();
-    stints_in_order.sort();
-    let mut listed: HashSet<String> = HashSet::new();
-
-    // Resolve User name, email and profilePictureId (`OnCallDutyPolicyTimeLogAPI.ts`, #14416, #14397).
-    let ordered_user_ids: Vec<String> = stints_in_order
-        .into_iter()
-        .filter_map(|(_, user_id)| listed.insert(user_id.clone()).then_some(user_id))
-        .collect();
-    let profiles = state
-        .oncall_store
-        .resolve_user_profiles(&project_id, &ordered_user_ids)
-        .await
-        .unwrap_or_default();
-
-    let users: Vec<serde_json::Value> = ordered_user_ids
-        .into_iter()
-        .map(|user_id| {
-            let mut user_obj = serde_json::Map::new();
-            user_obj.insert("_id".to_string(), json!(user_id));
-            if let Some(profile) = profiles.get(&user_id) {
-                if let Some(ref name) = profile.name {
-                    if !name.trim().is_empty() {
-                        user_obj.insert("name".to_string(), json!(name));
-                    }
-                }
-                if let Some(ref email) = profile.email {
-                    if !email.trim().is_empty() {
-                        user_obj.insert("email".to_string(), json!(email));
-                    }
-                }
-                if let Some(ref pic) = profile.profile_picture_id {
-                    if !pic.trim().is_empty() {
-                        user_obj.insert("profilePictureId".to_string(), json!(pic));
-                    }
-                }
-            }
-            json!({
-                "userId": user_id,
-                "minutes": minutes_map.get(&user_id).copied().unwrap_or(0),
-                "user": Value::Object(user_obj),
-            })
-        })
-        .collect();
-    Ok(json_no_cache(&json!({ "users": users })))
 }
 
 // ============================================================================

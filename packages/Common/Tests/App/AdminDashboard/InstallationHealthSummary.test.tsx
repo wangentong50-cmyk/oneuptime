@@ -603,6 +603,35 @@ describe("the card", () => {
     expect(screen.queryAllByRole("listitem")).toHaveLength(0);
   });
 
+  test("a healthy server that runs without Valkey says so too, and the tiles know that it has none", async () => {
+    const told: Array<InstallationHealthFindingsState> = [];
+    respond({
+      findings: [],
+      checked: ["postgres", "clickhouse"],
+      unchecked: [],
+      valkey: { configured: false, reachable: false },
+      version: {},
+      checkedAt: EARLIER,
+    });
+
+    await renderIn(
+      "en",
+      <InstallationHealthSummary
+        onFindings={(state: InstallationHealthFindingsState): void => {
+          told.push(state);
+        }}
+      />,
+    );
+
+    expect(
+      screen.getByTestId("installation-health-all-right"),
+    ).toHaveTextContent("Everything looks right.");
+    expect(told[told.length - 1]).toMatchObject({
+      kind: "answer",
+      isWithoutValkey: true,
+    });
+  });
+
   test("worst first, each with its words and its fix", async () => {
     respond(answerOf(busyFacts()));
 
@@ -632,7 +661,7 @@ describe("the card", () => {
     expect(
       within(rows[0]!).getByTestId("installation-health-finding-words"),
     ).toHaveTextContent(
-      "Valkey does not answer, so nobody can sign in, and open pages no longer update by themselves.",
+      "Valkey does not answer, so nobody can sign in, and open pages no longer update by themselves. Checks, incidents and paging go on without it.",
     );
     expect(rows[0]).toHaveTextContent(
       "Check that Valkey is running, and read its log for the reason.",

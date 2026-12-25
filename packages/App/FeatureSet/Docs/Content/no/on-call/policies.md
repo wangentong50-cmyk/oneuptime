@@ -36,7 +36,7 @@ En policy tilkaller ingen før noe kjører den. Hver hendelse, hvert varsel og h
 | --- | --- | --- |
 | Selve posten | Feltet **Vaktpolicy** når en hendelse eller et varsel opprettes, en hendelsesmal, eller den sammenslåtte delen **Vakt** i kriteriene til en monitor | [Opprette en hendelse](/docs/incidents/declaring-incidents) |
 | Vaktregler | **Hendelser → Regler → Vaktregler** og **Varsler → Regler → Vaktregler** legger til policyene fra hver regel som passer | [Vaktregler for hendelser](/docs/incidents/settings#vaktregler-for-hendelser) |
-| Grupperingsregler | En grupperingsregel kjører policyene sine når den åpner en episode | [Varselepisoder og grupperingsregler](/docs/alerts/episodes) |
+| Grupperingsregler | En grupperingsregel kjører policyene sine når den åpner eller gjenåpner en episode | [Varselepisoder og grupperingsregler](/docs/alerts/episodes) |
 | Manuelt | **Kjør vaktpolicy**, i menyen **Handlinger** i en feed, eller på en melding i Slack eller Microsoft Teams | [Hendelsens feed](/docs/incidents/notes-owners-and-feed#hendelsens-feed) |
 | Chat og arbeidsflyter | `/oneuptime page` i Slack eller Microsoft Teams, og steget **Page an On-Call Policy** i en arbeidsflyt | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Hver rad viser hva som startet kjøringen, når, **Status** og hvem som bekrefte
 Arkivering tar en policy ut av drift og beholder alt: åpne **Innstillinger** for policyen og klikk på **Arkiver** på arkivkortet, eller velg policyer i listen og velg **Arkiver**.
 
 - En arkivert policy tilkaller ingen. Hendelser og varsler som bruker den, hopper over den, og en kjøring som fortsatt eskalerer, stopper ved neste steg.
+- Ingen har vakt for den. Personene den tilkalte, får ingen meldinger om vaktene sine for den, **Vakt → Beredskap** utelater alle som ingen annen policy tilkaller, og [vakttiden](/docs/on-call/readiness#brukerens-vakttid) deres for den slutter. Alt dette starter igjen når den fjernes fra arkivet.
 - Regler, maler, budsjetter og monitorkriterier som har den, beholder den. Den kan ikke legges til andre før den er fjernet fra arkivet.
 - Den forlater listen **Vaktpolicyer** og flyttes til **Vakt → Avansert → Arkiverte policyer**, der **Fjern fra arkivet** setter den i drift igjen. Den beholder navnet sitt: den som oppretter en ny policy med det navnet, blir bedt om å fjerne denne fra arkivet i stedet.
 

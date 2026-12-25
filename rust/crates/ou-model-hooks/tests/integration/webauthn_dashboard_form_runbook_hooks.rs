@@ -7,8 +7,8 @@ use ou_cache::LocalCacheBackend;
 use ou_crypto::ENCRYPTED_VALUE_PREFIX;
 use ou_db_pg::service::{
     CountByGroupExecRequest, CountByGroupResult, CountExecRequest, DeleteExecRequest,
-    FindExecRequest, InsertExecRequest, LockListExecRequest, LockedList, PgExecutor,
-    UpdateExecRequest,
+    FindExecRequest, InsertExecRequest, InsertExecResult, LockListExecRequest, LockedList,
+    PgExecutor, UpdateExecRequest,
 };
 use ou_db_pg::{
     CreateBy, DbError, DeleteBy, InteractionProps, PgHookRegistry, PgRow, PgService,
@@ -893,21 +893,28 @@ async fn form_share_key_minting_defaults_validation_and_branding_images() -> Tes
     );
 
     // 4. Update shareKey validates UUID format; valid UUID succeeds.
-    let bad_key_upd = h
-        .service
-        .update_by(
-            tbl,
-            UpdateBy::by_id(
-                form_id,
-                row(json!({ "shareKey": "not-a-uuid" })),
-                props.clone(),
-            ),
-        )
-        .await;
-    assert_eq!(
-        bad_key_upd.err(),
-        Some(DbError::BadData(FORM_SHARE_KEY_MESSAGE.to_string()))
-    );
+    let no_uuid = "Invalid ID for \"shareKey\" in the data: \"not-a-uuid\". An ID is a UUID, such as \"550e8400-e29b-41d4-a716-446655440000\".";
+    for (share_key, refusal) in [
+        (json!("not-a-uuid"), no_uuid),
+        (json!(""), FORM_SHARE_KEY_MESSAGE),
+        (Value::Null, FORM_SHARE_KEY_MESSAGE),
+    ] {
+        let bad_key_upd = h
+            .service
+            .update_by(
+                tbl,
+                UpdateBy::by_id(
+                    form_id,
+                    row(json!({ "shareKey": share_key })),
+                    props.clone(),
+                ),
+            )
+            .await;
+        assert_eq!(
+            bad_key_upd.err(),
+            Some(DbError::BadData(refusal.to_string()))
+        );
+    }
     let new_share_key = Uuid::new_v4().to_string();
     assert_eq!(
         h.service
@@ -1277,7 +1284,7 @@ impl PgExecutor for NoPoolExecutor {
         self.0.count_by_group(req).await
     }
 
-    async fn insert(&self, req: &InsertExecRequest) -> Result<PgRow, DbError> {
+    async fn insert(&self, req: &InsertExecRequest) -> Result<InsertExecResult, DbError> {
         self.0.insert(req).await
     }
 

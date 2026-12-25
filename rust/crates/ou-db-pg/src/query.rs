@@ -14,11 +14,13 @@
 //! - `RetiredColumns` query/select/sort handling and soft-delete `"deletedAt" IS NULL` default
 
 use crate::criteria_switch;
+use crate::empty_values::falls_back_to_its_default;
 use crate::metadata::{
     find_column, find_relation, is_count_by_group_column, is_retired_column, list_order_spec,
     target_table_of, ListOrderSpec,
 };
 use crate::props::{DbError, InteractionProps};
+use crate::typed_values::refused_value;
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use ou_schema_ir::PgRelationDescriptor;
@@ -33,9 +35,9 @@ mod no_such_field;
 mod values;
 mod where_clause;
 
-use values::bind_column_array;
 #[cfg(test)]
 use values::value_to_plain_string;
+use values::{bind_column_array, bind_compared_value};
 pub use values::{
     bind_column_value, decode_buffer_object, decode_bytea_value, decode_pg_bytea_hex,
     encode_bytea_wire, unwrap_typed_wire_scalar, written_boolean,
@@ -45,6 +47,8 @@ pub use where_clause::{
 };
 #[cfg(test)]
 use where_clause::{compile_owned_by, compile_relation_filter, m2m_join_table, m2o_join_column};
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) use where_clause::{extract_wildcard_patterns, searched_text};
 use where_clause::{parse_uuid_list, relation_target};
 
 /// Example UUID cited in malformed UUID validation errors.
@@ -254,12 +258,14 @@ pub fn quote_ident(name: &str) -> Result<String, DbError> {
     Ok(format!("\"{name}\""))
 }
 
-/// Validates a PostgreSQL UUID string, returning `400 BadData` on syntax error.
+/// Validates a PostgreSQL UUID string, returning `400 BadData` on syntax error (Node's
+/// `ObjectID.validateUUID`).
 pub fn validate_uuid(raw: &str) -> Result<Uuid, DbError> {
     let trimmed = raw.trim();
     Uuid::parse_str(trimmed).map_err(|_| {
         DbError::BadData(format!(
-            "Invalid UUID \"{trimmed}\". Expected a UUID such as {EXAMPLE_UUID}."
+            "Invalid ID format: \"{}\". Expected a valid UUID (e.g., \"{EXAMPLE_UUID}\").",
+            refused_value(trimmed)
         ))
     })
 }
@@ -909,7 +915,14 @@ pub fn compile_sort_for(
 
     let mut items = Vec::new();
     if cleaned.is_empty() {
-        if let Some(spec) = list_order_spec(table.table_name) {
+        if table.table_name == "Label" {
+            items.push(SortItem {
+                relations: Vec::new(),
+                column: "name".to_string(),
+                direction: SortDirection::Asc,
+                nulls: None,
+            });
+        } else if let Some(spec) = list_order_spec(table.table_name) {
             // A movable list in its order: every one holds its order column.
             items.extend(find_column(table, spec.column).map(|_| SortItem {
                 relations: Vec::new(),
@@ -952,6 +965,9 @@ pub fn compile_sort_for(
             push_sort_items(table, table, &[], col_name, dir_val, props, &mut items)?;
         }
     }
+    if table.table_name == "Label" {
+        sort_names_naturally(&mut items);
+    }
 
     // `_id` last, so that rows the sort ties keep one order (every table holds `_id`).
     if !items
@@ -973,6 +989,23 @@ pub fn compile_sort_for(
         parts.push(format!("{expr} {}{nulls}", item.direction.as_sql()));
     }
     Ok((items, parts.join(", ")))
+}
+
+/// Puts labels sorted by name in the order people read names in, "Env 2" before "Env 10": by the
+/// key written with each name, before the name itself (Node's `getLabelListSort`).
+fn sort_names_naturally(items: &mut Vec<SortItem>) {
+    const KEY: &str = "nameSortKey";
+    let own = |column: &str| {
+        let is_own = move |item: &SortItem| item.relations.is_empty() && item.column == column;
+        items.iter().position(is_own)
+    };
+    if let (Some(name), None) = (own("name"), own(KEY)) {
+        let by_key = SortItem {
+            column: KEY.to_string(),
+            ..items[name].clone()
+        };
+        items.insert(name, by_key);
+    }
 }
 
 /// Strategy chosen by `PagedFind` planner to avoid row multiplication and redundant queries.
@@ -1207,7 +1240,8 @@ pub fn compile_count_by_group(
     })
 }
 
-/// Compiles a parameterized `INSERT INTO "Table" (...) VALUES ($1, ...) RETURNING "_id"`.
+/// Compiles a parameterized `INSERT` of `row` that hands back what `row` does not name: what the
+/// database fills in, and what is worked out from the record on every read.
 pub fn compile_insert(
     table: &PgTableDescriptor,
     row: &Map<String, Value>,
@@ -1235,10 +1269,18 @@ pub fn compile_insert(
         )));
     }
 
+    let mut handed_back = vec![quote_ident("_id")?];
+    for col in table.columns() {
+        if is_virtual_column(table.table_name, col.name) || !row.contains_key(col.name) {
+            handed_back.push(select_column_sql(table.table_name, col.name, "t0")?);
+        }
+    }
+
     let sql = format!(
-        "INSERT INTO {q_table} ({}) VALUES ({}) RETURNING \"_id\"",
+        "INSERT INTO {q_table} AS t0 ({}) VALUES ({}) RETURNING {}",
         cols.join(", "),
-        placeholders.join(", ")
+        placeholders.join(", "),
+        handed_back.join(", ")
     );
     Ok(CompiledSql {
         sql,
@@ -1291,6 +1333,10 @@ pub fn compile_update_with_row_sql(
             continue;
         }
         let qcol = quote_ident(col.name)?;
+        if falls_back_to_its_default(col) && unwrap_typed_wire_scalar(val)?.is_null() {
+            sets.push(format!("{qcol} = DEFAULT"));
+            continue;
+        }
         let p = bind_column_value(col, val, &mut binder)?;
         sets.push(format!("{qcol} = {p}"));
     }
@@ -1561,6 +1607,61 @@ mod tests {
         assert!(s4.contains("FALSE"));
         assert!(s4.contains("TRUE"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_takes_a_number_by_its_digits_and_no_space_around_a_text(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let incident = find_pg_table("Incident").ok_or("Incident")?;
+        let bound = |tag: &str, value: &Value| {
+            let filter = match tag {
+                "MultiSearch" => json!({
+                    "_search": { "_type": tag, "value": value, "fields": ["title"] }
+                }),
+                _ => json!({ "title": { "_type": tag, "value": value } }),
+            };
+            let mut binder = ParamBinder::new();
+            let root = InteractionProps::root();
+            compile_branches_where(incident, "t0", &[branch(filter)], &root, false, &mut binder)?;
+            Ok::<_, DbError>(binder.into_params())
+        };
+        for (tag, pattern) in [
+            ("Search", "%104822%"),
+            ("NotContains", "%104822%"),
+            ("StartsWith", "104822%"),
+            ("EndsWith", "%104822"),
+            ("MultiSearch", "%104822%"),
+        ] {
+            let pattern = [SqlParam::Text(pattern.to_string())];
+            for value in [
+                json!(104822),
+                json!(104822.0),
+                json!("104822"),
+                json!(" 104822\n"),
+                json!({ "_type": "Name", "value": "104822 " }),
+            ] {
+                assert_eq!(bound(tag, &value)?, pattern, "{tag} {value}");
+            }
+            for value in [json!(true), json!([104822]), json!({ "name": "104822" })] {
+                let refused = bound(tag, &value).err();
+                let refused = refused.ok_or_else(|| format!("{tag} takes {value}"))?;
+                assert_eq!(refused.http_status(), 400);
+                assert_eq!(
+                    refused.to_string(),
+                    format!("{tag} takes a text or a number as its value.")
+                );
+            }
+        }
+        for tag in ["Wildcard", "NotWildcard"] {
+            for value in [json!(" web-* "), json!([" web-*\t"])] {
+                assert_eq!(
+                    bound(tag, &value)?,
+                    [SqlParam::Text("web-%".to_string())],
+                    "{tag} {value}"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2382,7 +2483,7 @@ mod tests {
 
         for bad_q in [
             json!({"isVisibleOnStatusPage": "maybe"}),
-            json!({"isVisibleOnStatusPage": [1]}),
+            json!({"isVisibleOnStatusPage": ["maybe"]}),
             json!({"incidentNumber": "not-an-int"}),
             json!({"declaredAt": "not-a-date"}),
             json!({"declaredAt": 12345}),
@@ -2599,7 +2700,7 @@ mod tests {
         // A plain object under the key is no filter: a column no table holds.
         for key in ["owners", "linkedTo", "filterGroups"] {
             let plain = json!({key: {"groups": [{"title": "x"}], "me": true}});
-            let refused = format!("Unknown query column '{key}' on 'Incident'.");
+            let refused = format!("Invalid column on Incident - {key}. Column does not exist.");
             assert_eq!(where_sql(incident, plain, &props), bad(&refused));
         }
 
@@ -2784,16 +2885,16 @@ mod tests {
             ]
         );
         let mut b = ParamBinder::new();
-        let refused = |name: &str, kind: &str| {
-            bad::<String>(&format!("Invalid {kind} value for column '{name}'."))
-        };
         assert_eq!(
             bind_column_value(integer, &json!(true), &mut b),
-            refused(integer.name, "integer")
+            bad(&format!("{} must be a whole number.", integer.name))
         );
         assert_eq!(
             bind_column_value(decimal, &json!(true), &mut b),
-            refused(decimal.name, "numeric")
+            bad(&format!(
+                "Invalid numeric value for column '{}'.",
+                decimal.name
+            ))
         );
         Ok(())
     }
@@ -3186,8 +3287,13 @@ mod tests {
             .as_object()
             .ok_or("obj")?,
         )?;
-        assert!(!ins.sql.contains("inventoryStatus"));
-        assert!(!ins.sql.contains("placementCluster"));
+        // Worked out from the record, and handed back like the columns the row does not name.
+        let (written, handed_back) = ins.sql.split_once(" RETURNING ").ok_or("nothing back")?;
+        assert!(!written.contains("inventoryStatus"), "{written}");
+        assert!(!written.contains("placementCluster"), "{written}");
+        assert!(handed_back.contains(") AS \"inventoryStatus\""));
+        assert!(handed_back.contains("t0.\"createdAt\""));
+        assert!(!handed_back.contains("t0.\"entityKey\""));
 
         let upd = compile_update(
             inv,

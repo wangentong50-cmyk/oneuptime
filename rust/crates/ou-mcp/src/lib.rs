@@ -7,8 +7,7 @@
 //! - `catalog`: Dynamic MCP tool generator driven directly by `ou-schema-ir`
 //!   (`PgTableDescriptor::enable_mcp` + `ChTableDescriptor::enable_mcp`), all 18 toolsets + aliases
 //!   with the default `core` budget (`<= 60` tools, `< 64 KiB`), `MCP_READ_ONLY` /
-//!   `MCP_ALLOW_DESTRUCTIVE` / `AlwaysAskWrites` enforcement, and 10-attempt restricted-column strip
-//!   retries.
+//!   `MCP_ALLOW_DESTRUCTIVE` / `AlwaysAskWrites` enforcement.
 //! - `server`: Stateless Streamable HTTP JSON-RPC 2.0 server (`POST/GET/DELETE /mcp`),
 //!   `TransportNegotiation` (protocol version, `Accept`, `Content-Type`, anti-zip-bomb gzip),
 //!   lazy `RequestGate`, audit log emission, live closed-loop SSE events (`/mcp/events`), and
@@ -16,6 +15,7 @@
 
 pub mod ai_outcomes;
 pub mod always_ask;
+pub mod api_calls;
 pub mod api_client;
 pub mod authorization;
 mod caller;
@@ -27,15 +27,22 @@ pub mod data_security_tools;
 pub mod data_table_tools;
 pub mod docs_tools;
 pub mod event_broadcaster;
+mod helper_tools;
 pub mod oauth;
 pub mod pg_store;
 pub mod public_status_page_tools;
+mod record_tools;
+mod resource_description;
 mod sdk_schema;
 pub mod server;
 pub mod setup_health_tool;
 pub mod setup_tools;
 pub mod telemetry_tools;
+mod tool_answers;
+mod tool_inputs;
 mod toolbox;
+mod toolsets;
+mod whoami;
 pub mod workflow_runs;
 pub mod workflow_tools;
 
@@ -47,7 +54,7 @@ pub use always_ask::{
     asks_in_every_mode_refusal, find_always_ask_changes, ASKS_IN_EVERY_MODE_REFUSAL_PREFIX,
     ASKS_IN_EVERY_MODE_SUGGESTION,
 };
-pub use api_client::{McpApiClient, McpApiResponse};
+pub use api_client::{McpApiClient, McpApiResponse, RouterApiClient};
 pub use authorization::{
     authorization_location, error_redirect, redirect_display_target, success_redirect,
     with_parameters, AuthorizationDisplayErrorCode, AuthorizationRefusal,
@@ -57,15 +64,10 @@ pub use authorization::{
 #[cfg(any(test, feature = "testkit"))]
 pub use catalog::InMemoryMcpBackend;
 pub use catalog::{
-    execute_read_with_column_retry, extract_create_data, extract_owners_on_create,
-    extract_update_data, find_closest_tool_names, normalize_toolset_name, not_run_message,
-    parse_toolsets_param, sanitize_tool_suffix, takes_owners_on_create, unknown_toolsets_message,
-    waits_on, BackendReadError, McpCatalog, McpOperation, McpToolAccess, McpToolBackend,
-    McpToolDescriptor, ToolAnnotations, ToolCallRefusal, ToolExecutionContext, WaitsOn,
-    WritePolicy, AVAILABLE_TOOLSETS, CALL_READ_TOOL_NAME, CORE_TOOLSET_MAX_BYTES,
-    CORE_TOOLSET_MAX_TOOLS, CORE_TOOL_NAMES, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT,
-    MAX_SELECT_COLUMN_RETRIES, NOT_OFFERED_YET_SUGGESTION, OWNER_TEAMS_ON_CREATE_KEY,
-    OWNER_USERS_ON_CREATE_KEY, RETIRED_LEGACY_TOOL_ALIASES, TABLES_TAKING_OWNERS_ON_CREATE,
+    find_closest_tool_names, not_run_message, tool_name_form, waits_on, McpCatalog, McpOperation,
+    McpToolAccess, McpToolBackend, McpToolDescriptor, ToolAnnotations, ToolCallRefusal,
+    ToolExecutionContext, WaitsOn, WritePolicy, CALL_READ_TOOL_NAME, LIST_DEFAULT_LIMIT,
+    LIST_MAX_LIMIT, NOT_OFFERED_YET_SUGGESTION, RETIRED_LEGACY_TOOL_ALIASES,
 };
 pub use closed_loop_events::{
     format_sse_comment, format_sse_event, format_sse_retry, matches_mcp_event_filter,
@@ -155,6 +157,11 @@ pub use server::{
 pub use server::{InMemoryApiKeyVerifier, InMemoryMcpAuditStore};
 pub use setup_health_tool::{is_setup_health_tool, GET_SETUP_HEALTH_TOOL_NAME};
 pub use setup_tools::{is_setup_tool, SETUP_TOOL_NAMES};
+pub use toolbox::SharedToolReads;
+pub use toolsets::{
+    normalize_toolset_name, parse_toolsets_param, unknown_toolsets_message, AVAILABLE_TOOLSETS,
+    CORE_TOOLSET_MAX_BYTES, CORE_TOOLSET_MAX_TOOLS, CORE_TOOL_NAMES,
+};
 pub use workflow_runs::{McpWorkflowRuns, WorkflowRunAsk, WorkflowRunRefusal};
 
 /// Builds the complete `ou-mcp` Axum router combining Streamable HTTP JSON-RPC 2.0,

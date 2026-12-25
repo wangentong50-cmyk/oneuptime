@@ -446,7 +446,7 @@ async fn a_gone_browser_subscription_is_to_be_removed() -> TestResult {
     .await;
     assert!(matches!(
         refused,
-        Err(MessagingError::Provider { provider, status_code: 413, message })
+        Err(MessagingError::Provider { provider, status_code: 413, tries: 1, message })
             if provider == "WebPush" && message == "Payload Too Large"
     ));
     Ok(())
@@ -504,7 +504,7 @@ async fn web_push_is_refused_before_sending_what_cannot_be_sent() -> TestResult 
         false,
     )
     .await;
-    assert!(matches!(unreachable, Err(MessagingError::Transport(_))));
+    assert!(matches!(unreachable, Err(MessagingError::NotReached(_))));
     Ok(())
 }
 
@@ -593,7 +593,7 @@ async fn unified_push_answers_are_read_as_web_pushs() -> TestResult {
             "normal",
         )
         .await,
-        Err(MessagingError::Transport(_))
+        Err(MessagingError::NotReached(_))
     ));
     let mut broken = subscription_at(gone.base.clone());
     broken.auth = "short".to_owned();

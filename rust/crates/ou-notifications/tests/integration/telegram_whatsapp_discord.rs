@@ -4,7 +4,7 @@
 use crate::support::{hang_up_server, refused_url, Answer, FakeServer, TestResult};
 use ou_http_kit::sign_oneuptime_webhook;
 use ou_markdown::{utf16_len, MAX_DISCORD_MESSAGE_LENGTH, TRUNCATED_TEXT_NOTE};
-use ou_notifications::messaging_push::NeverReachedRetry;
+use ou_notifications::tries::{Failure, Tries};
 use ou_notifications::{
     is_valid_discord_webhook_url, is_valid_telegram_secret_token, scrub_telegram_bot_token,
     send_discord_webhook, verify_whatsapp_signature, MessagingError, TelegramClient,
@@ -23,30 +23,22 @@ fn provider_error(error: &MessagingError) -> Option<(&str, u16, &str)> {
             provider,
             status_code,
             message,
+            ..
         } => Some((provider.as_str(), *status_code, message.as_str())),
         _ => None,
     }
 }
 
-fn quick_retry() -> NeverReachedRetry {
-    NeverReachedRetry {
-        delays: [Duration::from_millis(1), Duration::from_millis(1)],
-        budget: Duration::from_secs(10),
-    }
-}
-
-fn late_retry() -> NeverReachedRetry {
-    NeverReachedRetry {
-        delays: [Duration::from_millis(400), Duration::from_millis(400)],
-        budget: Duration::from_secs(10),
-    }
-}
+/// How soon a test sends a message again, and how soon one does that waits for a server to start.
+const AT_ONCE: Duration = Duration::from_millis(1);
+const A_MOMENT_LATER: Duration = Duration::from_millis(400);
 
 // ---------------------------------------------------------------- Telegram
 
 async fn telegram_answering(answer: Answer) -> std::io::Result<(FakeServer, TelegramClient)> {
     let server = FakeServer::start(vec![answer]).await?;
-    let client = TelegramClient::new(format!("{}/", server.base));
+    let mut client = TelegramClient::new(format!("{}/", server.base));
+    client.tries.first_wait = AT_ONCE;
     Ok((server, client))
 }
 
@@ -181,7 +173,7 @@ async fn telegram_words_never_carry_the_bot_token() -> TestResult {
 async fn telegram_message_that_never_reached_it_is_sent_again() -> TestResult {
     let refused = refused_url().await?;
     let mut client = TelegramClient::new(refused.to_string());
-    client.never_reached_retry = late_retry();
+    client.tries.first_wait = A_MOMENT_LATER;
     let late_telegram = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
         refused.start_server(vec![Answer::json(
@@ -198,13 +190,13 @@ async fn telegram_message_that_never_reached_it_is_sent_again() -> TestResult {
 async fn unreachable_telegram_error_never_carries_the_bot_token() -> TestResult {
     let refused = refused_url().await?;
     let mut client = TelegramClient::new(refused.to_string());
-    client.never_reached_retry = quick_retry();
+    client.tries.first_wait = AT_ONCE;
     let error = client
         .send_message(BOT_TOKEN, "42", "hi", None)
         .await
         .err()
         .ok_or("unreachable")?;
-    assert!(matches!(&error, MessagingError::Transport(m) if !m.contains("AAH-secret")));
+    assert!(matches!(&error, MessagingError::NotReached(m) if !m.contains("AAH-secret")));
     assert!(error.to_string().contains("bot[REDACTED]"));
     Ok(())
 }
@@ -213,7 +205,7 @@ async fn unreachable_telegram_error_never_carries_the_bot_token() -> TestResult 
 async fn telegram_message_it_may_have_taken_is_not_sent_again() -> TestResult {
     let (base, connections) = hang_up_server().await?;
     let mut client = TelegramClient::new(base);
-    client.never_reached_retry = quick_retry();
+    client.tries.first_wait = AT_ONCE;
     assert!(client
         .send_message(BOT_TOKEN, "42", "hi", None)
         .await
@@ -223,17 +215,19 @@ async fn telegram_message_it_may_have_taken_is_not_sent_again() -> TestResult {
 }
 
 #[test]
-fn telegram_is_api_telegram_org_and_retries_as_node_does() {
+fn telegram_is_api_telegram_org_and_asked_again_for_half_a_minute() {
     let client = TelegramClient::default();
     assert_eq!(client.base_url, "https://api.telegram.org");
-    assert_eq!(client.never_reached_retry, NeverReachedRetry::default());
-    assert_eq!(
-        NeverReachedRetry::default(),
-        NeverReachedRetry {
-            delays: [Duration::from_secs(1), Duration::from_secs(2)],
-            budget: Duration::from_secs(10),
-        }
-    );
+    let tries = Tries {
+        most: 3,
+        first_wait: Duration::from_secs(1),
+        grows: 2,
+        longest_wait: Duration::from_secs(15),
+        begins_within: Duration::from_secs(30),
+        again_after: Failure::Failed,
+    };
+    assert_eq!(client.tries, tries);
+    assert_eq!(WhatsAppClient::default().tries, tries);
 }
 
 #[test]
@@ -267,7 +261,7 @@ fn bot_token_is_scrubbed_in_both_its_forms() {
 
 fn whatsapp(base: &str) -> WhatsAppClient {
     let mut client = WhatsAppClient::new(format!("{base}/"));
-    client.never_reached_retry = quick_retry();
+    client.tries.first_wait = AT_ONCE;
     client
 }
 
@@ -387,7 +381,7 @@ async fn whatsapp_refusal_is_a_provider_error_with_metas_answer() -> TestResult 
 async fn whatsapp_message_that_never_reached_meta_is_sent_again() -> TestResult {
     let refused = refused_url().await?;
     let mut client = WhatsAppClient::new(refused.to_string());
-    client.never_reached_retry = late_retry();
+    client.tries.first_wait = A_MOMENT_LATER;
     let late_meta = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
         refused.start_server(vec![Answer::json(
@@ -410,7 +404,7 @@ async fn unreachable_meta_is_a_transport_error() -> TestResult {
         .await
         .err()
         .ok_or("unreachable")?;
-    assert!(matches!(error, MessagingError::Transport(_)));
+    assert!(matches!(error, MessagingError::NotReached(_)));
     Ok(())
 }
 
@@ -489,6 +483,6 @@ async fn discord_url_is_checked_before_anything_is_sent() -> TestResult {
     assert!(matches!(error, MessagingError::Validation(_)));
     assert_eq!(server.hits(), 0);
     let unreachable = send_discord_webhook(&refused_url().await?, "hi", false).await;
-    assert!(matches!(unreachable, Err(MessagingError::Transport(_))));
+    assert!(matches!(unreachable, Err(MessagingError::NotReached(_))));
     Ok(())
 }

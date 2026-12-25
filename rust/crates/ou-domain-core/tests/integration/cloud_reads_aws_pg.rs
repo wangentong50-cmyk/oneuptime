@@ -16,6 +16,7 @@
 //!   unit checked in the same call and kept; one added for the instance alone is read on the
 //!   series its listing found, with no listing of its own.
 
+use super::many_cloud_resources;
 use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::State;
@@ -23,17 +24,15 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use fred::interfaces::KeysInterface;
-use ou_cache::{LocalCacheBackend, ValkeyCacheBackend};
+use ou_cache::LocalCacheBackend;
 use ou_db_pg::{testing::fresh_pool, PgHookRegistry, PgService, PgServiceConfig, SqlxPgExecutor};
 use ou_domain_core::cloud_savings::aws::AwsKeys;
 use ou_domain_core::cloud_savings::clouds::Clouds;
 use ou_domain_core::infra_jobs::connection_reads::{read_single_cloud_connection, CloudReading};
 use ou_model_hooks::{register_model_hooks, ModelHookDeps};
 use ou_telemetry::cloud_stream_readings::{
-    note_delivery as note_stream_readings_delivery, streamed_readings_period_key,
-    streamed_readings_sources_key, to_streamed_reading_minute, StreamedReadingSource,
-    ValkeyStreamReadingsStore,
+    note_delivery as note_stream_readings_delivery, to_streamed_reading_minute,
+    StreamedReadingSource,
 };
 use ou_telemetry::discovery::cloud_monitored::MonitoredResource;
 use ou_testkit::or_skip;
@@ -872,7 +871,8 @@ async fn a_metric_added_for_the_instance_alone_is_read_on_its_series_without_a_l
 async fn health_of(w: &World) -> Result<(Value, Option<DateTime<Utc>>, Option<String>), AnyError> {
     let row = sqlx::query(
         r#"SELECT "cloudReadings", "cloudReadingsAt", "healthSeverity" FROM "CloudResource"
-           WHERE "projectId" = $1 AND "cloudConnectionId" = $2 AND "cloudResourceKind" = 'resource'"#,
+           WHERE "projectId" = $1 AND "cloudConnectionId" = $2 AND "cloudResourceKind" = 'resource'
+             AND "isArchived" = FALSE"#,
     )
     .bind(w.project_id)
     .bind(w.connection_id)
@@ -884,6 +884,25 @@ async fn health_of(w: &World) -> Result<(Value, Option<DateTime<Utc>>, Option<St
         row.try_get("cloudReadingsAt")?,
         row.try_get("healthSeverity")?,
     ))
+}
+
+/// An autoscaling group makes new instances for years: the ones that are gone hide none of the
+/// ones there now (#17561).
+#[tokio::test]
+async fn an_instance_has_its_readings_however_many_went_before_it() -> TestResult {
+    let (_db, pool) = or_skip!(fresh_pool().await?);
+    let now = time("2026-12-18T10:07:30Z");
+    let w = world(pool, now).await?;
+    many_cloud_resources::add(&w.pool, w.connection_id, ACCOUNT, 10_000, true).await?;
+    *w.fake.status_check.lock() = Some(1.0);
+    w.read(now).await?;
+    let (readings, at, severity) = health_of(&w).await?;
+    assert_eq!(
+        readings["aws/ec2/statuscheckfailed"]["value"], 1,
+        "{readings}"
+    );
+    assert_eq!((at, severity.as_deref()), (Some(now), Some("critical")));
+    Ok(())
 }
 
 #[tokio::test]
@@ -951,34 +970,14 @@ async fn an_instance_keeps_its_readings_and_failing_status_checks_are_critical()
     Ok(())
 }
 
-async fn world_with_valkey(
-    pool: PgPool,
-    now: DateTime<Utc>,
-    valkey: Arc<ValkeyCacheBackend>,
-) -> Result<World, AnyError> {
-    let mut w = world(pool, now).await?;
-    w.reading.deps = w.reading.deps.with_valkey(valkey);
-    Ok(w)
-}
-
+/// What the stream delivered is not asked of CloudWatch once more, on a server without Valkey
+/// too (#17583).
 #[tokio::test]
-async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_judges_health_from_valkey(
+async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_judges_health_from_it(
 ) -> TestResult {
     let (_db, pool) = or_skip!(fresh_pool().await?);
-    let valkey_url = match std::env::var("OU_TEST_VALKEY_URL") {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ => {
-            if std::env::var("OU_TEST_REQUIRE_SERVICES").is_ok() {
-                return Err(
-                    "OU_TEST_VALKEY_URL must be set when OU_TEST_REQUIRE_SERVICES=1".into(),
-                );
-            }
-            return Ok(());
-        }
-    };
-    let valkey = Arc::new(ValkeyCacheBackend::connect(&valkey_url).await?);
     let now = time("2026-12-18T10:12:00Z");
-    let w = world_with_valkey(pool, now, Arc::clone(&valkey)).await?;
+    let w = world(pool, now).await?;
 
     // Mark connection as actively streaming AWS/EC2 with template 2 + everyMetric: true,
     // and add an extra AWS/EC2 metric (which must ALSO be skipped because everyMetric is true).
@@ -1019,7 +1018,7 @@ async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_j
     .execute(&w.pool)
     .await?;
 
-    // Seed real Valkey CloudStreamReadings for the settled 10:00..10:05 period + fresh source.
+    // What the stream delivered for the settled 10:00..10:05 period, and a fresh source.
     let period_ms = time("2026-12-18T10:00:00Z").timestamp_millis();
     let ec2 = MonitoredResource::of(
         "amazonaws.com/AWS/EC2/CPUUtilization",
@@ -1059,11 +1058,9 @@ async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_j
             minutes.push(m);
         }
     }
-    let valkey_store = ValkeyStreamReadingsStore::new(valkey.client().clone());
-    let conn_str = w.connection_id.to_string();
     note_stream_readings_delivery(
-        &valkey_store,
-        &conn_str,
+        w.reading.deps.cache.as_ref(),
+        &w.connection_id.to_string(),
         &minutes,
         &[StreamedReadingSource {
             account_id: ACCOUNT.to_string(),
@@ -1074,28 +1071,18 @@ async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_j
     .await;
 
     let pulled = w.read(now).await?;
-
-    // Clean up our Valkey keys before assertions.
-    let _: i64 = valkey
-        .client()
-        .del(vec![
-            streamed_readings_period_key(&conn_str, period_ms),
-            streamed_readings_sources_key(&conn_str),
-        ])
-        .await?;
-
     assert_eq!(pulled.last_error, None, "{:?}", pulled.summary);
     // Zero GetMetricData calls (every EC2 key metric + added metric is left to the stream)!
     assert!(
         w.fake
             .calls_of("GraniteServiceVersion20100801.GetMetricData")
             .is_empty(),
-        "expected no GetMetricData calls while stream + Valkey readings are fresh"
+        "expected no GetMetricData calls while the stream's readings are fresh"
     );
     // Zero duplicate payloads written to TelemetryImporter!
     assert!(w.ingest.imported.lock().is_empty());
     assert_eq!(pulled.summary["pointsWritten"], 0);
-    // No streamed-health fallback warning (readings were fresh in Valkey).
+    // No streamed-health fallback warning (the readings were fresh).
     let warnings: Vec<&str> = pulled.summary["warnings"]
         .as_array()
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
@@ -1108,7 +1095,7 @@ async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_j
     );
     // Cursor 300 still advanced so a stream that later goes quiet does not backfill hours.
     assert!(pulled.state["cursors"]["300"].is_string());
-    // Resource health & readings were judged directly from Valkey's settled 5-minute period!
+    // Resource health & readings were judged directly from the stream's settled 5-minute period!
     let (readings, at, severity) = health_of(&w).await?;
     assert_eq!(
         readings["aws/ec2/cpuutilization"]["value"], 42.5,
@@ -1127,23 +1114,11 @@ async fn a_streaming_aws_account_leaves_streamed_key_metrics_to_its_stream_and_j
 async fn a_streaming_aws_account_with_stale_streamed_readings_reads_health_from_cloudwatch_without_writing_duplicates(
 ) -> TestResult {
     let (_db, pool) = or_skip!(fresh_pool().await?);
-    let valkey_url = match std::env::var("OU_TEST_VALKEY_URL") {
-        Ok(url) if !url.trim().is_empty() => url,
-        _ => {
-            if std::env::var("OU_TEST_REQUIRE_SERVICES").is_ok() {
-                return Err(
-                    "OU_TEST_VALKEY_URL must be set when OU_TEST_REQUIRE_SERVICES=1".into(),
-                );
-            }
-            return Ok(());
-        }
-    };
-    let valkey = Arc::new(ValkeyCacheBackend::connect(&valkey_url).await?);
     let now = time("2026-12-18T10:12:00Z");
-    let w = world_with_valkey(pool, now, Arc::clone(&valkey)).await?;
+    let w = world(pool, now).await?;
     *w.fake.status_check.lock() = Some(1.0);
 
-    // Active AWS/EC2 stream of template 2 (no Valkey readings seeded -> stale/absent).
+    // Active AWS/EC2 stream of template 2 that delivered no readings lately.
     sqlx::query(
         r#"UPDATE "CloudConnection"
            SET "streamKeyCreatedAt" = $2,

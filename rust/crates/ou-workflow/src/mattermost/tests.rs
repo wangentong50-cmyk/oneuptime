@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 use super::*;
+use crate::step_log::StepLog;
 use crate::test_step_context::{StaticDns, StepHarness, TEST_HOST};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -183,7 +184,7 @@ async fn run(harness: &mut StepHarness, args: Value) -> Result<(String, Value), 
     };
     let outcome =
         run_mattermost_send_message(&settings(args), &sender, &mut harness.context()).await?;
-    Ok((outcome.execute_port, outcome.return_values))
+    Ok((outcome.execute_port, outcome.return_values.into()))
 }
 
 /// What the Error output says of a message sent with `args`, which the log says too.
@@ -465,7 +466,7 @@ async fn a_message_is_posted_as_mattermost_takes_it() -> TestResult {
         ),
     ];
     for (args, _, line) in &messages {
-        harness.logs.clear();
+        harness.logs = StepLog::default();
         let ran = run(&mut harness, args.clone()).await?;
         assert_eq!(ran, ("success".to_string(), json!({})));
         assert_eq!(harness.logs, vec![line.to_string()]);
@@ -813,6 +814,7 @@ fn a_failed_connection_is_told_by_its_code() {
         ("DEPTH_ZERO_SELF_SIGNED_CERT", untrusted("DEPTH_ZERO_SELF_SIGNED_CERT")),
         ("UNABLE_TO_VERIFY_LEAF_SIGNATURE", untrusted("UNABLE_TO_VERIFY_LEAF_SIGNATURE")),
         ("EPROTO", "Could not make a TLS connection to the Mattermost server. If it does not use TLS, Mattermost Incoming Webhook URL starts with http://.".to_string()),
+        ("ERR_SSL_WRONG_VERSION_NUMBER", "Could not make a TLS connection to the Mattermost server. If it does not use TLS, Mattermost Incoming Webhook URL starts with http://.".to_string()),
         ("HPE_INVALID_CONSTANT", "Could not reach the Mattermost server (HPE_INVALID_CONSTANT).".to_string()),
         ("", "Could not reach the Mattermost server.".to_string()),
     ];
@@ -907,7 +909,7 @@ async fn nothing_the_step_says_gives_the_webhook_away() -> TestResult {
     assert!(returned
         .iter()
         .any(|said| said.contains("Cannot POST [webhook URL]")));
-    for said in returned.iter().chain(&harness.logs) {
+    for said in returned.iter().chain(harness.logs.iter()) {
         assert!(!said.contains(HOOK_ID), "{said}");
     }
     Ok(())

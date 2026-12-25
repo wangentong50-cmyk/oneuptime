@@ -3,10 +3,9 @@
 
 use super::{
     DispatchChannel, DispatchTargetMethod, ExecutionMetaRow, LiveNotificationDispatcher,
-    LoadedPageRow, PageContent, UserPushRow, GLOBAL_CONFIG_ID, PAGE_RULE_TYPES,
+    LoadedPageRow, PageContent, RuleScope, UserPushRow, GLOBAL_CONFIG_ID, PAGE_RULE_TYPES,
 };
 use ou_db_pg::enterprise_features::custom_channels_are_active;
-use ou_i18n::{to_supported_language, DEFAULT_LANGUAGE};
 use ou_notifications::custom_channel::{
     CustomChannelConfig, MqttChannelConfig, DEFAULT_MQTT_CLIENT_ID_PREFIX, DEFAULT_MQTT_QOS,
     DEFAULT_MQTT_TOPIC_TEMPLATE,
@@ -15,7 +14,6 @@ use ou_notifications::rules::{
     choose_fallback_methods, is_method_eligible_for_delivery, FallbackChannelPolicy,
     NotificationChannel, UserNotificationMethod, UserRuleEvaluationPolicy, WorkspacePlatform,
 };
-use ou_notifications::voice_sms::{get_call_voice_for_language, get_spoken_call_voice};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
@@ -193,6 +191,12 @@ fn apply_record_content_row(row: &PgRow, content: &mut PageContent) {
         .ok()
         .flatten()
         .unwrap_or_default();
+    content.number = row.try_get::<Option<i32>, _>("plainNumber").ok().flatten();
+    content.number_with_prefix = row
+        .try_get::<Option<String>, _>("prefixedNumber")
+        .ok()
+        .flatten()
+        .filter(|number| !number.is_empty());
     content.record_description = row
         .try_get::<Option<String>, _>("description")
         .ok()
@@ -481,6 +485,7 @@ impl LiveNotificationDispatcher {
             let row = sqlx::query(
                 r#"SELECT i."title", i."description", i."rootCause",
                           COALESCE(NULLIF(BTRIM(i."incidentNumberWithPrefix"), ''), '#' || i."incidentNumber"::text) AS "num",
+                          i."incidentNumber" AS "plainNumber", i."incidentNumberWithPrefix" AS "prefixedNumber",
                           s."name" AS "sevName", s."color" AS "sevColor",
                           st."name" AS "stName", st."color" AS "stColor"
                    FROM "Incident" i
@@ -494,30 +499,16 @@ impl LiveNotificationDispatcher {
             if let Some(row) = row {
                 apply_record_content_row(&row, content);
             }
-            let monitors: Vec<String> = sqlx::query_scalar(
-                r#"SELECT m."name"
-                   FROM "IncidentMonitor" im
-                   JOIN "Monitor" m ON m."_id" = im."monitorId" AND m."deletedAt" IS NULL
-                   WHERE im."incidentId" = $1
-                   ORDER BY m."name" ASC"#,
-            )
-            .bind(inc_id)
-            .fetch_all(&self.pool)
-            .await?;
-            if !monitors.is_empty() {
-                content.resources_affected = monitors.join(", ");
-            }
         } else if let Some(alert_id) = page.alert_id {
             let row = sqlx::query(
                 r#"SELECT a."title", a."description", a."rootCause",
                           COALESCE(NULLIF(BTRIM(a."alertNumberWithPrefix"), ''), '#' || a."alertNumber"::text) AS "num",
+                          a."alertNumber" AS "plainNumber", a."alertNumberWithPrefix" AS "prefixedNumber",
                           s."name" AS "sevName", s."color" AS "sevColor",
-                          st."name" AS "stName", st."color" AS "stColor",
-                          m."name" AS "monName"
+                          st."name" AS "stName", st."color" AS "stColor"
                    FROM "Alert" a
                    LEFT JOIN "AlertSeverity" s ON s."_id" = a."alertSeverityId" AND s."deletedAt" IS NULL
                    LEFT JOIN "AlertState" st ON st."_id" = a."currentAlertStateId" AND st."deletedAt" IS NULL
-                   LEFT JOIN "Monitor" m ON m."_id" = a."monitorId" AND m."deletedAt" IS NULL
                    WHERE a."_id" = $1 AND a."deletedAt" IS NULL"#,
             )
             .bind(alert_id)
@@ -525,16 +516,12 @@ impl LiveNotificationDispatcher {
             .await?;
             if let Some(row) = row {
                 apply_record_content_row(&row, content);
-                content.resources_affected = row
-                    .try_get::<Option<String>, _>("monName")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
             }
         } else if let Some(ep_id) = page.incident_episode_id {
             let row = sqlx::query(
                 r#"SELECT e."title", e."description", e."rootCause",
                           COALESCE(NULLIF(BTRIM(e."episodeNumberWithPrefix"), ''), '#' || e."episodeNumber"::text) AS "num",
+                          e."episodeNumber" AS "plainNumber", e."episodeNumberWithPrefix" AS "prefixedNumber",
                           s."name" AS "sevName", s."color" AS "sevColor",
                           st."name" AS "stName", st."color" AS "stColor"
                    FROM "IncidentEpisode" e
@@ -552,6 +539,7 @@ impl LiveNotificationDispatcher {
             let row = sqlx::query(
                 r#"SELECT e."title", e."description", e."rootCause",
                           COALESCE(NULLIF(BTRIM(e."episodeNumberWithPrefix"), ''), '#' || e."episodeNumber"::text) AS "num",
+                          e."episodeNumber" AS "plainNumber", e."episodeNumberWithPrefix" AS "prefixedNumber",
                           s."name" AS "sevName", s."color" AS "sevColor",
                           st."name" AS "stName", st."color" AS "stColor"
                    FROM "AlertEpisode" e
@@ -574,58 +562,14 @@ impl LiveNotificationDispatcher {
         page: &LoadedPageRow,
         message: &str,
     ) -> Result<PageContent, sqlx::Error> {
-        let project_row: Option<(String, Option<String>)> = sqlx::query_as(
-            r#"SELECT "name", "callVoice" FROM "Project"
+        let project_name: Option<String> = sqlx::query_scalar(
+            r#"SELECT "name" FROM "Project"
                WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
         )
         .bind(page.project_id)
         .fetch_optional(&self.pool)
         .await?;
-        let (project_name, project_call_voice) =
-            project_row.unwrap_or_else(|| ("OneUptime".to_string(), None));
-
-        let user_lang_raw: Option<String> = sqlx::query_scalar(
-            r#"SELECT "language" FROM "User"
-               WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(page.user_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .flatten();
-        let user_language = user_lang_raw
-            .as_deref()
-            .and_then(to_supported_language)
-            .unwrap_or(DEFAULT_LANGUAGE)
-            .to_string();
-
-        let gc_voice_row: Option<(Option<String>, bool)> = sqlx::query_as(
-            r#"SELECT "twilioCallVoice", COALESCE("letProjectsChooseCallVoice", TRUE)
-               FROM "GlobalConfig"
-               WHERE "_id" = $1 AND "deletedAt" IS NULL"#,
-        )
-        .bind(GLOBAL_CONFIG_ID)
-        .fetch_optional(&self.pool)
-        .await?;
-        let (global_call_voice, let_projects_choose) = gc_voice_row.unwrap_or((None, true));
-        let chosen_voice = if let_projects_choose {
-            project_call_voice
-                .as_deref()
-                .and_then(|v| get_spoken_call_voice(Some(v)))
-                .or_else(|| {
-                    global_call_voice
-                        .as_deref()
-                        .and_then(|v| get_spoken_call_voice(Some(v)))
-                })
-        } else {
-            global_call_voice
-                .as_deref()
-                .and_then(|v| get_spoken_call_voice(Some(v)))
-        }
-        .and_then(|chosen| {
-            get_call_voice_for_language(Some(chosen), Some(&user_language))
-                .or(Some(chosen))
-                .map(|c| c.value.to_string())
-        });
+        let project_name = project_name.unwrap_or_else(|| "OneUptime".to_string());
 
         let exec_meta: Option<ExecutionMetaRow> = sqlx::query_as(
             r#"SELECT "pageAgainNumber", "pageMessage", COALESCE("isObserverPage", FALSE), "triggeredByUserId"
@@ -654,9 +598,9 @@ impl LiveNotificationDispatcher {
 
         let mut content = PageContent {
             project_name,
-            user_language,
-            call_voice: chosen_voice,
             record_number: String::new(),
+            number: None,
+            number_with_prefix: None,
             record_title: message.to_string(),
             record_description: String::new(),
             root_cause: String::new(),
@@ -664,7 +608,6 @@ impl LiveNotificationDispatcher {
             severity_color: "#6b7280".to_string(),
             state_name: String::new(),
             state_color: "#6b7280".to_string(),
-            resources_affected: String::new(),
             page_again_number,
             page_message: page_message.filter(|s| !s.trim().is_empty()),
             is_observer_page,
@@ -792,7 +735,7 @@ impl LiveNotificationDispatcher {
     pub(super) async fn resolve_rule_scope(
         &self,
         page: &LoadedPageRow,
-    ) -> Result<(Vec<&'static str>, bool, Option<Uuid>), sqlx::Error> {
+    ) -> Result<RuleScope, sqlx::Error> {
         if let Some(inc_id) = page.incident_id {
             let sev: Option<Uuid> = sqlx::query_scalar(
                 r#"SELECT "incidentSeverityId" FROM "Incident"

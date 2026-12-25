@@ -20,23 +20,30 @@ use ou_ai::code_task::telemetry::TelemetryReads;
 use ou_ai::code_task::{CodeTaskApiState, RepositoryReaders};
 use ou_ai::code_webhooks::ProductNameSource;
 use ou_ai::ProjectLlm;
+use ou_analytics_api::in_process::AnalyticsReads;
+use ou_analytics_api::AnalyticsApiState;
 use ou_auth::crypto_tokens::TokenSigningKey;
 use ou_base_api::{AuthResolver, PgAuthResolver};
 use ou_billing::BillingProvider;
 use ou_config::{AppConfig, EnvSource};
+use ou_db_pg::server_products::ServerProducts;
 use ou_domain_incidents::ai_tool_reads::IncidentsAiToolReader;
 use ou_domain_incidents::call_keypad::DomainKeypadAnswers;
 use ou_domain_incidents::on_call_duty::DomainOnCallDuty;
 use ou_domain_incidents::policy_runs::run_starter::RunTeller;
+use ou_domain_platform::data_security::actions::ask_ai::AskAiButtons;
 use ou_domain_platform::state::PlatformDomainState;
 use ou_domain_platform::status_page_subscribers::NewSubscriberMessages;
+use ou_mcp::SharedToolReads;
 use ou_model_hooks::record_entries::RecordFeeds;
 use ou_model_hooks::{DashboardUrl, ScheduleRosterRefresher};
+use ou_notifications::on_call_pages::OnCallPages;
+use ou_notifications::InstallationBrand;
 use ou_telemetry::inventory;
 
 use super::ai_and_analytics::{
-    build_ai_core, code_fix_readiness, code_host_commits, code_task_api_state, repository_readers,
-    telemetry_reads, AiCore,
+    analytics_state, build_ai_core, code_fix_readiness, code_host_commits, code_task_api_state,
+    repository_readers, telemetry_reads, AiCore,
 };
 use super::{code_hosts_block_private_addresses, github_app, Composition, Context, WiredParts};
 use crate::database::AppDatabase;
@@ -196,6 +203,7 @@ impl SharedWiring {
     /// the inventories read. Nothing here waits for a datastore.
     pub(crate) fn build(parts: WiringParts<'_>) -> Self {
         set_white_label_gate(parts.edition);
+        set_installation_brand(parts.edition);
         configure_inventories(parts.env, parts.datastores);
 
         let ai = build_ai_core(parts);
@@ -206,7 +214,8 @@ impl SharedWiring {
             parts.datastores.postgres.clone(),
             parts.database.emitters().realtime,
         );
-        let telemetry_reads = telemetry_reads(parts);
+        let analytics = analytics_state(parts, parts.resolver());
+        let telemetry_reads = telemetry_reads(Arc::clone(&analytics));
         let code_tasks = code_task_api_state(
             parts,
             &ai,
@@ -215,8 +224,12 @@ impl SharedWiring {
             Arc::clone(&telemetry_reads),
         );
         let incidents = crate::incidents::build_state(parts, Arc::clone(&ai.ai_service));
-        let (platform, platform_wiring) =
-            crate::platform::build_state(parts, project_llm, Arc::clone(&code_tasks));
+        let (platform, platform_wiring) = crate::platform::build_state(
+            parts,
+            project_llm,
+            Arc::clone(&code_tasks),
+            incidents.public_note_approvals(),
+        );
         let mut wiring = Self {
             ai,
             code_fix_readiness,
@@ -231,7 +244,9 @@ impl SharedWiring {
             report: Vec::new(),
         };
         wiring.report = wiring.hand_to_model_hooks(parts);
-        wiring.report.extend(wiring.hand_to_ai_tools(parts));
+        wiring
+            .report
+            .extend(wiring.hand_to_ai_tools(parts, &analytics));
         wiring
     }
 
@@ -279,6 +294,10 @@ impl SharedWiring {
             Arc::clone(&self.incidents.state.oncall_store),
             Arc::clone(&self.incidents.state.clock),
         )));
+        // Somebody who pages people from a chat pages them as any other page does.
+        database
+            .on_call_pages()
+            .fill(Arc::clone(&self.incidents.on_call_pages) as Arc<dyn OnCallPages>);
         // A deleted call takes back through it what was posted of its transcript.
         database.set_call_transcripts(self.incidents.call_transcripts.clone());
         // A status page subscriber the team creates is sent its confirmation or welcome, as a
@@ -301,8 +320,13 @@ impl SharedWiring {
     }
 
     /// Installs what OneUptime AI's tools reach outside `ou-ai`, in the chat, over MCP and in
-    /// the investigations and runbook steps the background jobs run.
-    fn hand_to_ai_tools(&self, parts: WiringParts<'_>) -> WiredParts {
+    /// the investigations and runbook steps the background jobs run. The telemetry they share
+    /// with the MCP server is read with `analytics`.
+    fn hand_to_ai_tools(
+        &self,
+        parts: WiringParts<'_>,
+        analytics: &AnalyticsApiState,
+    ) -> WiredParts {
         crate::cloud_live_reads::install_from_env(parts.env, parts.datastores);
         ou_ai::change_code::install_code_host_commits(Arc::clone(&self.code_commits));
         ou_ai::code_reads::install_repository_readers(Arc::new(self.repository_readers.clone()));
@@ -313,13 +337,20 @@ impl SharedWiring {
         ou_ai::incidents_tool_reads::install_incidents_tool_reader(Arc::new(
             IncidentsAiToolReader::new(Arc::clone(&self.incidents.state)),
         ));
-        crate::ai_startup_backends::install_ai_toolbox_backends_with_data_security(
+        ou_ai::data_security_actions::install_data_security_buttons(Arc::new(AskAiButtons::new(
+            Arc::clone(&self.platform),
+        )));
+        // What is wrong with the setting is said where the server's own switch reads it.
+        let products =
+            ServerProducts::from_env(parts.database.service(), parts.env, &mut Vec::new());
+        let telemetry = AnalyticsReads::of(analytics, &parts.datastores.postgres);
+        ou_ai::shared_tool_reads::install_shared_tool_reader(Arc::new(
+            SharedToolReads::of(products).with_telemetry(telemetry),
+        ));
+        crate::ai_startup_backends::install_ai_toolbox_backends(
             &parts.files.app(),
             parts.datastores.postgres.clone(),
             parts.database.service(),
-            Some(parts.datastores.clickhouse.clone()),
-            Some(Arc::clone(&self.code_tasks)),
-            parts.env,
             parts.blocks_private_addresses(),
             github_app(parts.env).map(Arc::new),
         );
@@ -353,12 +384,12 @@ impl SharedWiring {
                 ou_ai::toolbox::installed_code_write_backend().is_some(),
             ),
             (
-                "responds_on_data_stores",
-                ou_ai::toolbox::installed_data_store_response_backend().is_some(),
+                "presses_data_security_buttons",
+                ou_ai::data_security_actions::data_security_buttons().is_some(),
             ),
             (
-                "decides_data_security_proposals",
-                ou_ai::toolbox::installed_data_security_proposal_backend().is_some(),
+                "shares_mcp_reads",
+                ou_ai::shared_tool_reads::installed_shared_tool_reader().is_some(),
             ),
         ]
     }
@@ -373,6 +404,25 @@ fn set_white_label_gate(edition: &Edition) {
         module
             .as_ref()
             .is_some_and(|module| module.is_white_label_allowed())
+    }));
+}
+
+/// Has the text messages, calls and push messages, the chat apps and the pages a message links to
+/// name the installation as its license allows it to. The Enterprise module is asked each time;
+/// the Community Edition has none, and goes by OneUptime's name.
+fn set_installation_brand(edition: &Edition) {
+    let module = edition.module().map(Arc::clone);
+    ou_notifications::set_installation_brand(Arc::new(move || {
+        let branding = module
+            .as_ref()
+            .and_then(|module| module.held_product_branding())
+            .unwrap_or_default()
+            .sanitized();
+        InstallationBrand {
+            product_name: branding.product_name,
+            logo_url: branding.logo_url,
+            icon_url: branding.favicon_url,
+        }
     }));
 }
 

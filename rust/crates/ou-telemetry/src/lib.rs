@@ -14,6 +14,7 @@ pub mod aws_stream_stack;
 pub mod batch_meter;
 pub mod billable;
 pub mod billing_admission;
+pub mod budget_ceiling;
 pub mod budget_gate;
 pub mod cache_generations;
 mod change_detection;
@@ -27,6 +28,7 @@ pub mod database_engine_readings;
 pub mod database_servers;
 pub mod database_workloads;
 pub mod decode_budget;
+pub mod decode_share;
 pub mod decompress;
 pub mod discovery;
 pub mod drop_filter_drops;
@@ -64,6 +66,7 @@ pub mod profile_frames;
 pub mod project_retention;
 pub mod replay_footage;
 pub mod resource_attributes;
+pub mod resource_entities;
 pub mod retention_edition;
 pub mod scrub_built_in_patterns;
 pub mod scrub_json_keys;
@@ -117,24 +120,21 @@ pub use budget_gate::{
     budget_active_set_key, budget_day_key, budget_rate_key, compute_budget_day,
     forget_project_attribution, forget_project_budgets, AdmissionMode, BudgetDay,
     InstanceBudgetSettings, PgValkeyBudgetGate, ProjectBudgetOverrides, StoredLimitPair,
-    StoredSignalLimits, BUDGET_ACTIVE_SET_KEY_PREFIX, BUDGET_DAY_KEY_PREFIX, BUDGET_LUA_SCRIPT,
-    BUDGET_RATE_KEY_PREFIX, BUDGET_RECONCILE_LUA_SCRIPT, BUDGET_SETTINGS_TTL,
-    BUDGET_TOTAL_SIGNAL_SLUG, GLOBAL_CONFIG_ID, PROJECT_BUDGET_COLUMNS,
+    StoredSignalLimits, BUDGET_ACTIVE_SET_KEY_PREFIX, BUDGET_DAY_KEY_PREFIX,
+    BUDGET_RATE_KEY_PREFIX, BUDGET_SETTINGS_TTL, BUDGET_TOTAL_SIGNAL_SLUG, GLOBAL_CONFIG_ID,
+    PROJECT_BUDGET_COLUMNS,
 };
 pub use cache_generations::CacheGenerations;
 pub use change_detection::OwnChanges;
 pub use correlation::{
-    canonicalize_entity_value, entity_key, escape_identity_token, extract_resource_entity_keys,
-    key_for_database_endpoint, key_for_database_server_row, key_for_message_queue,
-    key_for_openstack_resource, DatabaseCallEntityKeys, EntityType, MessagingEntityKeys,
-    OpenStackTraceEntityKeys,
+    canonicalize_entity_value, entity_key, escape_identity_token, key_for_database_endpoint,
+    key_for_database_server_row, key_for_message_queue, key_for_openstack_resource,
+    DatabaseCallEntityKeys, EntityType, MessagingEntityKeys, OpenStackTraceEntityKeys,
 };
 pub use decode_budget::{
-    estimate_initial_decode_bytes, telemetry_decode_max_inflight_bytes, DecodeByteLease,
-    TelemetryDecodeBudgetTimeoutError, TelemetryDecodeByteBudget,
-    DEFAULT_COMPRESSED_DECODE_ESTIMATE_BYTES, DEFAULT_DECODE_BUDGET_TIMEOUT,
-    DEFAULT_TELEMETRY_DECODE_MAX_INFLIGHT_BYTES, PROTOBUF_DECODED_BYTES_PER_BODY_BYTE,
-    TELEMETRY_DECODE_MAX_INFLIGHT_BYTES_ENV,
+    telemetry_decode_max_inflight_bytes, DecodeByteLease, TelemetryDecodeBudgetTimeoutError,
+    TelemetryDecodeByteBudget, DEFAULT_DECODE_BUDGET_TIMEOUT,
+    DEFAULT_TELEMETRY_DECODE_MAX_INFLIGHT_BYTES, TELEMETRY_DECODE_MAX_INFLIGHT_BYTES_ENV,
 };
 pub use decompress::{
     build_raw_zstd_frame, check_content_length_header, check_wire_length, decompress_payload,
@@ -230,11 +230,9 @@ pub use service_resolution::{
     SERVICE_ENTITY_TYPE, UNKNOWN_ENTITY_TYPE,
 };
 pub use span_repair::{
-    apply_obi_span_semantics, apply_span_repairs, build_session_trace_state_member,
-    is_obi_node_inspector_span, is_obi_span, normalize_obi_receiving_side_messaging_span_kind,
-    parse_session_trace_state, repair_openstack_span, ParsedSessionTraceState, SessionTraceState,
-    MAX_TRACE_STATE_LENGTH, MAX_TRACE_STATE_MEMBERS, OSLO_MESSAGING_SCOPE_NAME,
-    OSLO_MIDDLEWARE_SCOPE_NAME, OSPROFILER_DRIVER_SCOPE_NAME, SESSION_TRACE_STATE_KEY,
+    apply_span_repairs, build_session_trace_state_member, parse_session_trace_state,
+    repair_request, ParsedSessionTraceState, SessionTraceState, MAX_TRACE_STATE_LENGTH,
+    MAX_TRACE_STATE_MEMBERS, SESSION_TRACE_STATE_KEY,
 };
 pub use special_logs::{
     any_value_to_otlp_json, apply_special_log_parsers, is_genai_json_text_attribute,

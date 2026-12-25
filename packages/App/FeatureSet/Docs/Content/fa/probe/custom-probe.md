@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## به‌روزرسانی پراب
 
 پراب نسخهٔ ایمیجی را اجرا می‌کند که از آن راه‌اندازی شده است. برای به‌روزرسانی آن، آن را با همان شناسه و کلید پراب از ایمیج نسخه‌ای که OneUptime اجرا می‌کند، یعنی `oneuptime/probe:{{PROBE_IMAGE_TAG}}`، دوباره راه‌اندازی کنید. ایمیج `oneuptime/probe:release` همیشه تازه‌ترین نسخه است، که ممکن است از یک OneUptime خودمیزبان تازه‌تر باشد.
@@ -636,7 +647,7 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 
 درون یک کانتینر، یک پورت فقط با شبکهٔ میزبان یا وقتی منتشرش کنید از ماشین‌های دیگر در دسترس است.
 
-گیرندهٔ syslog در هر دقیقه حداکثر `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` پیام را ارسال می‌کند، به‌طور پیش‌فرض `600`. پس از آن همچنان پیام‌هایی را که به‌صورت رویداد شبکه می‌خواند ارسال می‌کند، تا همان اندازهٔ دیگر، بقیه را دور می‌ریزد و در لاگ می‌نویسد چند پیام را دور ریخته است.
+گیرندهٔ syslog در هر دقیقه حداکثر `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` پیام را ارسال می‌کند، به‌طور پیش‌فرض `600`. پس از آن همچنان پیام‌های دستگاهی را که کمتر از یک‌دهم آن را فرستاده ارسال می‌کند، تا همان اندازهٔ دیگر، و پیام‌هایی را که به‌صورت رویداد شبکه می‌خواند، باز تا همان اندازهٔ دیگر. بقیه را دور می‌ریزد و در لاگ می‌نویسد چند پیام را دور ریخته و کدام نشانی بیشترین را فرستاده است.
 
 تا وقتی OneUptime در دسترس نیست، و همچنین وقتی پراب پیش از OneUptime شروع به کار می‌کند، پراب تله‌های SNMP، پیام‌های syslog و رکوردهای جریانی را که می‌رسند نگه می‌دارد و همین که OneUptime پاسخ دهد آن‌ها را می‌فرستد، قدیمی‌ترین‌ها اول. تا ۲٬۰۰۰ تله، ۵٬۰۰۰ پیام و ۱۵٬۰۰۰ رکورد جریان نگه می‌دارد، و اگر بزرگ باشند کمتر؛ پس از آن قدیمی‌ترین‌ها را دور می‌ریزد و در لاگ می‌نویسد چند تا. این‌ها فقط در حافظهٔ پراب هستند، پس با راه‌اندازی دوبارهٔ پراب از دست می‌روند.
 
@@ -653,11 +664,11 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 :::steps
 #### بلوک محیطی چاپ‌شده هنگام راه‌اندازی را بخوانید
 
-هر پراب هنگام راه‌اندازی یک بلوک JSON چاپ می‌کند که نشانی OneUptime مورد استفاده، مهلت درخواست‌ها، تنظیمات پراکسی، حل‌کننده‌های DNS به‌ارث‌رسیده، نسخهٔ Node و سیستم‌عامل، و خاموش بودن یا نبودن اعتبارسنجی TLS را در بر دارد. صفحهٔ پراب آن را زیر **تنظیمات راه‌اندازی** نشان می‌دهد. هر بار که مشکلی را گزارش می‌کنید این بلوک را هم بفرستید.
+هر پراب هنگام راه‌اندازی تنظیمات خود را در خطی که با `Settings of this probe` آغاز می‌شود چاپ می‌کند: نشانی OneUptime مورد استفاده، مهلت درخواست‌ها، تنظیمات پراکسی، حل‌کننده‌های DNS به‌ارث‌رسیده، نسخهٔ پراب و سیستم‌عاملی که روی آن اجرا می‌شود. صفحهٔ پراب آن‌ها را زیر **تنظیمات راه‌اندازی** نشان می‌دهد. هر بار که مشکلی را گزارش می‌کنید آن‌ها را هم بفرستید.
 
 #### گزارش شکست را پیدا کنید
 
-هر درخواست ناموفق به OneUptime بلوکی شامل `stalledAt` و `whatThisMeans` ثبت می‌کند. `stalledAt` مرحله‌ای است که درخواست هرگز از آن نگذشت:
+هر درخواست ناموفق به OneUptime خطی با `stalledAt` و معنای آن ثبت می‌کند. `stalledAt` مرحله‌ای است که درخواست هرگز از آن نگذشت:
 
 | `stalledAt` | چه معنایی دارد |
 | --- | --- |
@@ -668,8 +679,6 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 | `WaitingForServerResponse` | درخواست رسید و کارساز هیچ چیز برنگرداند. **شبکهٔ پراب سالم است**: کارساز OneUptime، متعادل‌کننده بار و پراکسی معکوسش را بررسی کنید. |
 | `ResponseBody` | کارساز پاسخ دادن را آغاز کرد و در میانه متوقف شد. |
 | `Unknown` | پراب نتوانست بفهمد درخواست کجا متوقف شد. پس از آن، خودآزمایی اتصال را در پایین بخوانید. |
-
-همین بلوک `deadlineOverrunInMs` را هم گزارش می‌کند. اگر مهلتی ۴۵۰۰۰ میلی‌ثانیه‌ای در زمان واقعی بسیار بیشتر از ۴۵۰۰۰ میلی‌ثانیه طول کشید، خود فرایند پراب مسدود بوده است: پیش از بررسی شبکه، `probeProcess.eventLoopMaxDriftInMs` را در بلوک بررسی کنید.
 
 #### خودآزمایی اتصال را بخوانید
 

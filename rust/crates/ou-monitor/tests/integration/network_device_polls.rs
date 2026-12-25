@@ -5,11 +5,18 @@ use crate::complete_monitoring::{
     build_evaluator_and_store, seed_monitor, seed_probe_row, seed_project_fixture,
     single_criteria_steps, steps_of_template, SeededProject,
 };
+use crate::metric_list::list_of_metrics;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use ou_cache::LocalCacheBackend;
 use ou_db_ch::testing::fresh_clickhouse_tables;
 use ou_db_ch::ClickHouseClient;
 use ou_db_pg::testing::fresh_pool;
+use ou_db_pg::{
+    find_table, InteractionProps, PgHookRegistry, PgRow, PgService, PgServiceConfig, SqlxPgExecutor,
+};
+use ou_domain_core::network_import::details::iso;
+use ou_domain_core::network_naming::plan_existing;
+use ou_domain_core::network_parity::register_network_hooks;
 use ou_domain_core::InMemoryCoreStore;
 use ou_monitor::criteria_types::monitor_type;
 use ou_monitor::evaluator::PgMonitorEvaluator;
@@ -29,6 +36,18 @@ type TestResult = Result<(), TestError>;
 /// `polls`: what the probe of release 18.8.0 reports in each case, and `monitor`: the criteria
 /// the dashboard gives a new Network Device monitor.
 const NODE_PROBE: &str = include_str!("../fixtures/node_probe_device_polls.json");
+
+/// Devices, with what the probe of release 18.8.0 reports of each and reads of it in a scan.
+const NODE_DEVICES: &str = include_str!("../fixtures/node_device_identity.json");
+
+/// Devices by what they answer that they are, each with the health template of its maker that
+/// Node gives it, or none.
+const NODE_HEALTH_DEVICES: &str =
+    include_str!("../../../ou-network-events/tests/fixtures/node_vendor_health_devices.json");
+
+/// The templates, as the server keeps them.
+const HEALTH_TEMPLATES: &str =
+    include_str!("../../../ou-network-events/src/vendor_health_templates.json");
 
 /// A project with a probe that polls its network devices.
 struct Network {
@@ -124,6 +143,24 @@ impl Network {
         .await?;
         assert!(judged.inventory_updated, "{report}");
         Ok(())
+    }
+
+    /// A poll that `device` answers with this system group of its own.
+    async fn answered(&self, device: Uuid, system_info: Value) -> TestResult {
+        let mut report = self.node["polls"]["SNMP and ping answer"].clone();
+        report["snmpResponse"]["systemInfo"] = system_info;
+        self.reported(device, report, Utc::now()).await
+    }
+
+    /// The OIDs and the tables of its own that `device` is polled for.
+    async fn own_lists(&self, device: Uuid) -> Result<Value, sqlx::Error> {
+        sqlx::query_scalar(
+            r#"SELECT jsonb_build_object('oids', "snmpOids", 'tables', "snmpTables")
+               FROM "NetworkDevice" WHERE "_id" = $1"#,
+        )
+        .bind(device)
+        .fetch_one(&self.pool)
+        .await
     }
 
     /// Gives `device` these SNMP tables of its own.
@@ -558,5 +595,413 @@ async fn a_table_that_a_poll_did_not_read_is_kept_and_not_judged() -> TestResult
         let opened = network.opened(monitor).await?.len();
         assert_eq!(opened, usize::from(is_judged), "{case}");
     }
+    Ok(())
+}
+
+/// Issue #17346: the Metrics page and every metric picker offer what a poll stored.
+#[tokio::test]
+async fn the_metrics_of_a_poll_are_in_the_projects_list() -> TestResult {
+    let Some(network) = Network::open().await? else {
+        return Ok(());
+    };
+    let device = network.device().await?;
+    network.polled(device, "SNMP and ping answer").await?;
+    let sql = format!(
+        "SELECT DISTINCT name FROM MetricItemV3 WHERE primaryEntityId = '{device}' ORDER BY name"
+    );
+    let stored: Vec<Value> = network.clickhouse.query_json_rows(&sql).await?;
+    let list = list_of_metrics(&network.pool, network.seeded.project_id).await?;
+    let listed: Vec<Value> = list
+        .iter()
+        .map(|metric| json!({ "name": metric.0 }))
+        .collect();
+    assert_eq!(listed, stored);
+    let round_trip = (
+        "oneuptime.monitor.ping.round.trip.time".to_string(),
+        "Ping round-trip time to this network device".to_string(),
+        "ms".to_string(),
+    );
+    assert!(list.contains(&round_trip), "{list:?}");
+    Ok(())
+}
+
+/// Issue #17423: what a device says of its hardware is in its record, and so are the address its
+/// name leads to and the MAC address of its first port, with who read them and when.
+#[tokio::test]
+async fn a_poll_records_the_hardware_and_the_addresses_of_its_device() -> TestResult {
+    let Some(network) = Network::open().await? else {
+        return Ok(());
+    };
+    let recorded: serde_json::Map<String, Value> = serde_json::from_str(NODE_DEVICES)?;
+    let first = Utc::now() - ChronoDuration::hours(3);
+    let mut stack = None;
+    for (name, recorded) in recorded.iter().filter(|(_, it)| it.is_object()) {
+        let device = network.device().await?;
+        stack = stack.or((name == "a stack of two switches").then_some(device));
+        sqlx::query(r#"UPDATE "NetworkDevice" SET "hostname" = 'localhost' WHERE "_id" = $1"#)
+            .bind(device)
+            .execute(&network.pool)
+            .await?;
+        // Each poll of an hour finds the same address, and only the last dates it again.
+        for (minute, dated) in [(0, 0), (30, 0), (59, 0), (61, 61)] {
+            let at = |minute| iso(first + ChronoDuration::minutes(minute));
+            let received = first + ChronoDuration::minutes(minute);
+            network
+                .reported(device, recorded["report"].clone(), received)
+                .await?;
+            let kept: Value = sqlx::query_scalar(
+                r#"SELECT to_jsonb(d) FROM (
+                     SELECT "vendor" AS "manufacturer", "deviceModel" AS "model", "serialNumber",
+                            "firmwareVersion", "softwareVersion", "discoveredDetails"
+                     FROM "NetworkDevice" WHERE "_id" = $1) d"#,
+            )
+            .bind(device)
+            .fetch_one(&network.pool)
+            .await?;
+            let said = &recorded["report"]["snmpResponse"]["entityInfo"];
+            for field in [
+                "manufacturer",
+                "model",
+                "serialNumber",
+                "firmwareVersion",
+                "softwareVersion",
+            ] {
+                // A maker that the device does not name is known by its system object ID.
+                if field != "manufacturer" || !said[field].is_null() {
+                    assert_eq!(kept[field], said[field], "{name}: {field}");
+                }
+            }
+            assert_eq!(
+                kept["discoveredDetails"],
+                json!({
+                    "ownMacAddress": {
+                        "value": recorded["scan"]["scannedMacAddress"], "method": "snmp",
+                        "readBy": { "type": "probe", "id": network.probe }, "readAt": at(0),
+                    },
+                    "ipAddress": {
+                        "value": "127.0.0.1", "method": "dns",
+                        "readBy": { "type": "probe", "id": network.probe, "name": "Office" },
+                        "readAt": at(dated),
+                    },
+                }),
+                "{name} after {minute} minutes"
+            );
+        }
+    }
+
+    // A rule that names devices by their MAC address has a name for it now.
+    let project = network.seeded.project_id;
+    sqlx::query(
+        r#"INSERT INTO "NetworkDeviceNamingRule"
+             ("_id", "version", "projectId", "name", "namePattern", "isEnabled")
+           VALUES (gen_random_uuid(), 1, $1, 'By MAC address', 'sw-{mac}', TRUE)"#,
+    )
+    .bind(project)
+    .execute(&network.pool)
+    .await?;
+    let stack = stack.ok_or("the stack")?;
+    let plan = plan_existing(&network.pool, project, Some(&[stack])).await?;
+    assert_eq!(plan["items"][0]["name"], "sw-001B54C27A01", "{plan}");
+    Ok(())
+}
+
+/// Issue #17424: a device that takes the health template of its maker by itself has it after its
+/// first poll, or after the first one since the switch was turned on.
+#[tokio::test]
+async fn a_poll_gives_a_device_the_health_template_of_its_maker() -> TestResult {
+    let Some(network) = Network::open().await? else {
+        return Ok(());
+    };
+    let devices: Vec<Value> = serde_json::from_str(NODE_HEALTH_DEVICES)?;
+    let catalog: Value = serde_json::from_str(HEALTH_TEMPLATES)?;
+    let templates = catalog["templates"].as_array().ok_or("no templates")?;
+    for said in &devices {
+        let device = network.device().await?;
+        network.answered(device, said.clone()).await?;
+        let nothing = json!({ "oids": null, "tables": null });
+        assert_eq!(network.own_lists(device).await?, nothing, "{said}");
+        sqlx::query(
+            r#"UPDATE "NetworkDevice"
+               SET "autoApplyVendorHealthTemplate" = TRUE, "nextPollAt" = '2100-01-01'
+               WHERE "_id" = $1"#,
+        )
+        .bind(device)
+        .execute(&network.pool)
+        .await?;
+        network.answered(device, said.clone()).await?;
+
+        let template = templates
+            .iter()
+            .find(|template| template["id"] == said["templateId"]);
+        let given = template.map_or(nothing, |template| {
+            let list = |name: &str| match template[name].as_array().map(Vec::is_empty) {
+                Some(false) => template[name].clone(),
+                _ => Value::Null,
+            };
+            json!({ "oids": list("oids"), "tables": list("tables") })
+        });
+        assert_eq!(network.own_lists(device).await?, given, "{said}");
+        // It is asked for them at once, and not only when its next poll was due.
+        let is_due: bool = sqlx::query_scalar(
+            r#"SELECT "nextPollAt" <= now() FROM "NetworkDevice" WHERE "_id" = $1"#,
+        )
+        .bind(device)
+        .fetch_one(&network.pool)
+        .await?;
+        assert_eq!(is_due, template.is_some(), "{said}");
+    }
+    Ok(())
+}
+
+/// Issue #17424: a poll never edits a list that somebody made, and leaves a device to the OID
+/// Collection Template that it uses.
+#[tokio::test]
+async fn a_poll_leaves_the_lists_of_a_device_that_has_its_own() -> TestResult {
+    let Some(network) = Network::open().await? else {
+        return Ok(());
+    };
+    let collection: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "NetworkDeviceOidTemplate" ("projectId", "name", "slug", "version")
+           VALUES ($1, 'Firewalls', 'firewalls', 1) RETURNING "_id""#,
+    )
+    .bind(network.seeded.project_id)
+    .fetch_one(&network.pool)
+    .await?;
+    let sophos = json!({ "sysObjectId": "1.3.6.1.4.1.2604.5", "sysDescr": "Sophos Firewall" });
+    let oids = json!([{ "oid": "1.3.6.1.4.1.99999.1.0", "name": "Sessions" }]);
+    let tables = json!([{ "key": "own", "name": "Own", "kind": "Generic",
+                          "columns": [{ "oid": "1.3.6.1.4.1.99999.2.1", "name": "State" }] }]);
+    let (none, empty) = (Value::Null, json!([]));
+    // Its switch, its template, its lists, and whether a poll fills each of them.
+    for (is_on, collection, own_oids, own_tables, fills_oids, fills_tables) in [
+        (true, None, &none, &none, true, true),
+        (true, None, &empty, &empty, true, true),
+        (true, None, &oids, &tables, false, false),
+        // What was given the OIDs of its maker before its tables were known.
+        (true, None, &oids, &none, false, true),
+        (true, None, &none, &tables, true, false),
+        (false, None, &none, &none, false, false),
+        (true, Some(collection), &none, &none, false, false),
+    ] {
+        let device = network.device().await?;
+        sqlx::query(
+            r#"UPDATE "NetworkDevice"
+               SET "autoApplyVendorHealthTemplate" = $2, "oidTemplateId" = $3,
+                   "snmpOids" = $4, "snmpTables" = $5
+               WHERE "_id" = $1"#,
+        )
+        .bind(device)
+        .bind(is_on)
+        .bind(collection)
+        .bind(own_oids)
+        .bind(own_tables)
+        .execute(&network.pool)
+        .await?;
+        let before = network.own_lists(device).await?;
+        network.answered(device, sophos.clone()).await?;
+        let after = network.own_lists(device).await?;
+        let case = format!("{is_on} {collection:?} {before}");
+        for (list, is_filled, given) in [("oids", fills_oids, 7), ("tables", fills_tables, 2)] {
+            if is_filled {
+                let len = after[list].as_array().map(Vec::len);
+                assert_eq!(len, Some(given), "{list}: {case}");
+            } else {
+                assert_eq!(after[list], before[list], "{list}: {case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Issue #17424: the name that a poll reads of a device puts it in its site, and the alert
+/// policy of that site watches it. A person's choice holds until the device is renamed.
+#[tokio::test]
+async fn a_device_is_put_in_its_site_by_the_name_its_poll_reads() -> TestResult {
+    let Some(network) = Network::open().await? else {
+        return Ok(());
+    };
+    let (pool, seeded) = (&network.pool, &network.seeded);
+    let mut sites = Vec::new();
+    for (site, pattern) in [
+        ("Berlin", Some("ber-*")),
+        ("Hamburg", Some("ham-*")),
+        ("Lab", None),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            r#"INSERT INTO "NetworkSite" ("projectId", "name", "slug", "version")
+               VALUES ($1, $2, $2, 1) RETURNING "_id""#,
+        )
+        .bind(seeded.project_id)
+        .bind(site)
+        .fetch_one(pool)
+        .await?;
+        sites.push(id);
+        if let Some(pattern) = pattern {
+            sqlx::query(
+                r#"INSERT INTO "NetworkSiteAssignmentRule"
+                     ("projectId", "siteId", "hostnamePattern", "version")
+                   VALUES ($1, $2, $3, 1)"#,
+            )
+            .bind(seeded.project_id)
+            .bind(id)
+            .bind(pattern)
+            .execute(pool)
+            .await?;
+        }
+    }
+    let [berlin, hamburg, lab] = sites[..] else {
+        return Err("three sites".into());
+    };
+    let mut health = network.node["monitor"].clone();
+    health["config"] = json!({ "oids": [] });
+    let steps = steps_of_template(seeded, "networkDeviceMonitor", &health)?;
+    let template: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "MonitorTemplate"
+             ("projectId", "templateName", "slug", "monitorType", "monitorName", "monitorSteps", "version")
+           VALUES ($1, 'Health', 'health', 'Network Device', 'Health', $2, 1) RETURNING "_id""#,
+    )
+    .bind(seeded.project_id)
+    .bind(steps)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        r#"INSERT INTO "NetworkAlertPolicy"
+             ("projectId", "name", "isEnabled", "monitorTemplateId", "scope", "version")
+           VALUES ($1, 'Berlin', TRUE, $2, $3, 1)"#,
+    )
+    .bind(seeded.project_id)
+    .bind(template)
+    .bind(json!({ "siteIds": [berlin] }))
+    .execute(pool)
+    .await?;
+
+    let device = network.device().await?;
+    let mut hooks = PgHookRegistry::new();
+    register_network_hooks(&mut hooks)?;
+    let config = PgServiceConfig {
+        hooks,
+        ..PgServiceConfig::default()
+    };
+    let executor = Arc::new(SqlxPgExecutor::new(pool.clone(), None));
+    let by_hand = PgService::new(executor, config);
+    let devices = find_table("NetworkDevice").ok_or("no such table")?;
+    // The name its poll reads, where a person moved the device just before, and where it is then.
+    for (name, moved_to, site) in [
+        ("core-sw-01", None, None),
+        ("ber-sw-01", None, Some(berlin)),
+        ("ber-sw-01", Some(lab), Some(lab)),
+        ("BER-SW-01", None, Some(lab)),
+        ("ham-sw-01", None, Some(hamburg)),
+        ("ber-sw-01", None, Some(berlin)),
+    ] {
+        if let Some(site) = moved_to {
+            let data = PgRow::from_iter([("siteId".to_string(), json!(site))]);
+            let root = InteractionProps::root();
+            by_hand
+                .update_one_by_id(devices, device, data, None, &root)
+                .await?;
+        }
+        network.answered(device, json!({ "sysName": name })).await?;
+        let kept: (Option<Uuid>, Option<String>) =
+            sqlx::query_as(r#"SELECT "siteId", "sysName" FROM "NetworkDevice" WHERE "_id" = $1"#)
+                .bind(device)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(kept, (site, Some(name.to_string())), "{name} {moved_to:?}");
+        let watched: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM "Monitor"
+               WHERE "autoProvisionedNetworkDeviceId" = $1 AND "deletedAt" IS NULL
+                 AND "disableActiveMonitoring" IS NOT TRUE"#,
+        )
+        .bind(device)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(
+            watched,
+            i64::from(site == Some(berlin)),
+            "{name} at {site:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Issue #17589: a monitor can watch several devices, each in a step of its own. The poll of a
+/// device is judged by its own step, under whose id the monitor keeps what was read.
+#[tokio::test]
+async fn each_step_of_a_monitor_judges_the_polls_of_its_own_device() -> TestResult {
+    let Some(network) = Network::open().await? else {
+        return Ok(());
+    };
+    let slower_than = |device: Uuid, step: &str, limit: u32| {
+        let filter = json!({ "checkOn": "ICMP Response Time (in ms)", "filterType": "Greater Than",
+                             "value": limit });
+        let config = json!({ "networkDeviceId": device, "oids": [] });
+        let config = Some(("networkDeviceMonitor", config));
+        let title = format!("{step} is slow");
+        let mut steps = single_criteria_steps(step, step, &network.seeded, json!([filter]), config);
+        let criteria = "/value/monitorStepsInstanceArray/0/value/monitorCriteria/value/\
+                        monitorCriteriaInstanceArray/0/value/incidents/0/title";
+        if let Some(of_the_step) = steps.pointer_mut(criteria) {
+            *of_the_step = json!(title);
+        }
+        steps
+    };
+    let (berlin, paris) = (network.device().await?, network.device().await?);
+    let mut steps = slower_than(berlin, "Berlin", 10);
+    let of_paris = slower_than(paris, "Paris", 100);
+    let of_paris = of_paris["value"]["monitorStepsInstanceArray"][0].clone();
+    steps["value"]["monitorStepsInstanceArray"][1] = of_paris;
+    let monitor = network.monitor(steps).await?;
+    sqlx::query(
+        r#"INSERT INTO "MonitorProbe" ("version", "projectId", "monitorId", "probeId", "isEnabled")
+           VALUES (1, $1, $2, $3, TRUE)"#,
+    )
+    .bind(network.seeded.project_id)
+    .bind(monitor)
+    .bind(network.probe)
+    .execute(&network.pool)
+    .await?;
+
+    for (device, milliseconds, open) in [
+        (berlin, 50, vec!["Berlin is slow"]),
+        (paris, 5, vec!["Berlin is slow"]),
+        (paris, 50, vec!["Berlin is slow"]),
+        (paris, 150, vec!["Berlin is slow", "Paris is slow"]),
+        (berlin, 5, vec!["Paris is slow"]),
+    ] {
+        let ping = json!({ "isOnline": true, "avgRttMs": milliseconds, "packetLossPercent": 0 });
+        network.reported(device, pinged(&ping), Utc::now()).await?;
+        let titles: Vec<String> = sqlx::query_scalar(
+            r#"SELECT i."title" FROM "Incident" i
+               JOIN "IncidentState" s ON s."_id" = i."currentIncidentStateId"
+               WHERE NOT s."isResolvedState" ORDER BY i."title""#,
+        )
+        .fetch_all(&network.pool)
+        .await?;
+        assert_eq!(titles, open, "{milliseconds} ms");
+    }
+    let last_results: Vec<String> = sqlx::query_scalar(
+        r#"SELECT jsonb_object_keys("lastMonitoringLog") FROM "MonitorProbe" WHERE "monitorId" = $1
+           ORDER BY 1"#,
+    )
+    .bind(monitor)
+    .fetch_all(&network.pool)
+    .await?;
+    assert_eq!(last_results, ["Berlin", "Paris"]);
+
+    // A step from before steps had ids.
+    let mut steps = slower_than(paris, "Old", 100);
+    if let Some(step) = steps
+        .pointer_mut("/value/monitorStepsInstanceArray/0/value")
+        .and_then(Value::as_object_mut)
+    {
+        step.remove("id");
+    }
+    let old = network.monitor(steps).await?;
+    let ping = json!({ "isOnline": true, "avgRttMs": 150, "packetLossPercent": 0 });
+    network.reported(paris, pinged(&ping), Utc::now()).await?;
+    let opened = network.opened(old).await?;
+    let titles: Vec<&str> = opened.iter().map(|(title, _)| title.as_str()).collect();
+    assert_eq!(titles, ["Old is slow"]);
     Ok(())
 }

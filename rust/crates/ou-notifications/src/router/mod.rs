@@ -1,9 +1,10 @@
 use crate::email::MailTransport;
 use crate::email_service::MailService;
 use crate::messaging_push::{
-    ExpoPushClient, TelegramClient, WhatsAppClient, WhatsAppSendsOnTheirWay,
+    ExpoPushClient, TelegramClient, WhatsAppClient, WhatsAppSendsOnTheirWay, WEBHOOK_RETRY_DELAYS,
 };
 use crate::project_messaging::ProjectSendChecks;
+use crate::server_test_sends::SmsDeliveryWait;
 use crate::slack::SlackClient;
 use crate::teams::{BotFrameworkTokenVerifier, MicrosoftTeamsClient};
 use crate::telegram_updates::DEFAULT_VERIFICATION_CODE_EXPIRY_MINUTES;
@@ -52,18 +53,21 @@ mod email_handlers;
 pub mod incoming_call;
 mod message_senders;
 mod messaging_handlers;
+mod project_choice;
 pub mod project_test_sends;
 mod provider_reports;
 mod push_relay;
 mod seen_deliveries;
 mod send_checks;
-mod slack_handlers;
+pub(crate) mod slack_handlers;
 mod sms_call_handlers;
 pub mod stores;
+mod taken_messages;
 mod teams_handlers;
 pub mod twilio_callbacks;
 pub mod user_routes;
 mod whatsapp_admin;
+mod whatsapp_reports;
 mod workspace_common;
 
 pub use admin_email::{
@@ -77,7 +81,7 @@ pub use alt_callbacks::{
     parse_custom_provider_config, parse_telephony_provider_kind,
     project_call_sms_config_to_alternative_config, provider_kind_db_name,
     verify_sinch_voice_callback_signature, verify_telnyx_webhook_signature,
-    verify_vonage_webhook_jwt, AltProviderCallbackSecrets, SinchVoiceAppSecret, FALLBACK_PLIVO_XML,
+    verify_vonage_webhook_jwt, AltProviderCallbackSecrets, SinchVoiceAppSecret,
 };
 pub use call_keypad::{
     ask_again_twiml, keypad_answer_text, read_wrong_key_count, say_twiml,
@@ -85,18 +89,19 @@ pub use call_keypad::{
     CallKeypadHandler, CallKeypadPrompt, InMemoryKeypadReplayGuard, KeypadPressRequest,
     KeypadPressResponse, KeypadReplayGuard, PgCallKeypadHandler, StandaloneCallKeypadHandler,
     VerifiedKeypadToken, CALL_NOT_ACKNOWLEDGED_SENTENCE, CALL_WRONG_KEY_ASKS,
-    CALL_WRONG_KEY_SENTENCE, KEYPAD_ACKNOWLEDGED_STATUS_MESSAGE, KEYPAD_PASSED_ON_STATUS_MESSAGE,
-    KEYPAD_TOKEN_EXPIRES_IN_SECONDS, KEYPAD_TOKEN_PURPOSE,
+    CALL_WRONG_KEY_SENTENCE, KEYPAD_ACKNOWLEDGED_STATUS_MESSAGE, KEYPAD_TOKEN_EXPIRES_IN_SECONDS,
+    KEYPAD_TOKEN_PURPOSE,
 };
 pub use email_handlers::is_valid_aws_sns_cert_url;
 pub use incoming_call::{
     generate_greeting_and_dial_twiml, generate_hangup_twiml, incoming_call_policy_repeats_allowed,
-    incoming_call_ring_seconds, IncomingCallEscalationRuleRecord, IncomingCallLogItemPatch,
-    IncomingCallLogItemRecord, IncomingCallLogPatch, IncomingCallLogRecord,
-    IncomingCallPolicyRecord, IncomingCallResponder, IncomingCallStore, NewIncomingCallLog,
-    NewIncomingCallLogItem, PgIncomingCallStore, DEFAULT_INCOMING_CALL_GREETING_MESSAGE,
-    DEFAULT_INCOMING_CALL_NO_ANSWER_MESSAGE, DEFAULT_INCOMING_CALL_NO_ONE_AVAILABLE_MESSAGE,
-    INCOMING_CALL_NEXT_ENGINEER_MESSAGE, INCOMING_CALL_POLICY_OFF_MESSAGE,
+    incoming_call_ring_seconds, GreetingSpeech, IncomingCallEscalationRuleRecord,
+    IncomingCallLogItemPatch, IncomingCallLogItemRecord, IncomingCallLogPatch,
+    IncomingCallLogRecord, IncomingCallPolicyRecord, IncomingCallResponder, IncomingCallStore,
+    NewIncomingCallLog, NewIncomingCallLogItem, PgIncomingCallStore,
+    DEFAULT_INCOMING_CALL_GREETING_MESSAGE, DEFAULT_INCOMING_CALL_NO_ANSWER_MESSAGE,
+    DEFAULT_INCOMING_CALL_NO_ONE_AVAILABLE_MESSAGE, INCOMING_CALL_NEXT_ENGINEER_MESSAGE,
+    INCOMING_CALL_POLICY_OFF_MESSAGE,
 };
 pub use push_relay::{
     read_push_relay_server_enabled, PushRelayRateLimits, RelayRateLimiter, RelayRouteRateLimit,
@@ -110,11 +115,10 @@ pub use stores::{
     UserPushDeviceRecord, WorkspaceAuthTokenRecord,
 };
 pub use twilio_callbacks::{
-    TwilioStatusCallback, TwilioStatusCallbackChecks, TwilioStatusCallbackRequest,
+    TwilioSigner, TwilioStatusCallback, TwilioStatusCallbackChecks, TwilioStatusCallbackRequest,
 };
 pub use workspace_common::{
-    add_chat_record_note, assert_may_add_chat_record_note, execute_chat_record_move,
-    is_chat_record_move_action, CHAT_AI_NOT_AVAILABLE,
+    add_chat_record_note, assert_may_add_chat_record_note, CHAT_AI_NOT_AVAILABLE,
 };
 
 use callback_gateway_handlers::{
@@ -174,6 +178,8 @@ pub struct NotificationRouterState {
     /// The address that stands in for a provider's own when it is asked with a project's account,
     /// in tests: Twilio's, and for the phone numbers of incoming calls every provider's.
     pub twilio_api_base_url_override: Option<String>,
+    /// How long the server's test SMS waits for Twilio to say how it ended.
+    pub sms_delivery_wait: SmsDeliveryWait,
     pub keypad_signing_secret: String,
     /// Pluggable on-call keypad press handler (`#13925`).
     pub keypad_handler: Option<Arc<dyn call_keypad::CallKeypadHandler>>,
@@ -191,9 +197,9 @@ pub struct NotificationRouterState {
     /// The incidents domain's on-call duty, once the server fills it: whom an incoming call to
     /// an on-call schedule rings.
     pub on_call_duty: crate::on_call_duty::OnCallDutyRelay,
-    /// Relays on-call run endings written directly by notification keypad stores into
-    /// `ou-domain-incidents`' record feed (`OnCallDutyPolicyExecutionLogService.addRunStatusToFeed`).
-    pub run_feed: ou_db_pg::on_call_run_feed::OnCallRunFeedRelay,
+    /// The incidents domain's pages, once the server fills it: what "page @nawaz" in a chat
+    /// pages people with.
+    pub on_call_pages: crate::on_call_pages::OnCallPagesRelay,
     /// Optional AWS account root ARN for `GET /smtp-config/aws-role-setup`.
     pub server_aws_trusted_principal_arn: Option<String>,
     pub gateway_client: Option<Arc<CallAndSmsGatewayClient>>,
@@ -234,8 +240,6 @@ pub struct NotificationRouterState {
     pub expo_send_timeout: Duration,
     /// How long the relay waits for Expo's receipts (`EXPO_PUSH_RECEIPTS_REQUEST_TIMEOUT_MS`).
     pub expo_receipts_timeout: Duration,
-    /// The waits before asking Expo again after its `429`, as `expo-server-sdk` waits.
-    pub expo_rate_limit_waits: [Duration; 2],
     /// Checks the cluster-key header of every route only OneUptime's own services call
     /// (`ONEUPTIME_SECRET`). By default a key nobody holds, so those routes refuse every
     /// request until the server is given its own.
@@ -273,6 +277,10 @@ pub struct NotificationRouterState {
     /// product's own decision, as the member who pressed. Without it a press is answered that it
     /// could not be checked.
     pub playbook_approvals: Option<Arc<dyn crate::playbook_approval::PlaybookApprovalPresses>>,
+    /// What decides a press of a public note's Approve or Reject: what its page decides with.
+    /// Without it a press is answered to try again.
+    pub public_note_approvals:
+        Option<Arc<dyn crate::public_note_approval::PublicNoteApprovalPresses>>,
     /// What decides a press of a proposed AI fix's Review and approve, Approve and run, or
     /// Dismiss in Slack and Microsoft Teams (`WorkspaceRemediationActions`, `#15545`).
     pub remediation_approvals:
@@ -287,6 +295,9 @@ pub struct NotificationRouterState {
     pub cache: Option<Arc<dyn CacheBackend>>,
     /// The messages Microsoft Teams delivered, each answered once.
     pub seen_teams_messages: SeenDeliveries,
+    /// The people and channels in Slack that were said hello to, and the messages that were
+    /// answered.
+    pub seen_slack_events: SeenDeliveries,
     /// The calls Azure said were answered, each spoken to once.
     pub answered_azure_calls: SeenDeliveries,
     pub email_event_secrets: EmailEventSecrets,
@@ -339,6 +350,10 @@ impl std::fmt::Debug for NotificationRouterState {
             .field("has_token_signing_key", &self.token_signing_key.is_some())
             .field("has_playbook_approvals", &self.playbook_approvals.is_some())
             .field(
+                "has_public_note_approvals",
+                &self.public_note_approvals.is_some(),
+            )
+            .field(
                 "has_remediation_approvals",
                 &self.remediation_approvals.is_some(),
             )
@@ -353,8 +368,15 @@ impl std::fmt::Debug for NotificationRouterState {
 
 #[cfg(any(test, feature = "testkit"))]
 impl Default for NotificationRouterState {
+    /// A state for tests. Its test SMS does not wait to hear how it ended.
     fn default() -> Self {
-        Self::with_whatsapp_statuses(Arc::new(InMemoryWhatsAppStatusStore::new()))
+        Self {
+            sms_delivery_wait: SmsDeliveryWait {
+                for_at_most: Duration::ZERO,
+                ..SmsDeliveryWait::default()
+            },
+            ..Self::with_whatsapp_statuses(Arc::new(InMemoryWhatsAppStatusStore::new()))
+        }
     }
 }
 
@@ -375,6 +397,7 @@ impl NotificationRouterState {
             twilio_public_base_url: "https://oneuptime.local".to_owned(),
             twilio_status_callback_checks: None,
             twilio_api_base_url_override: None,
+            sms_delivery_wait: SmsDeliveryWait::default(),
             // A secret nobody holds: keypad tokens are accepted only once the server is
             // given its own, never with one anyone can read here.
             keypad_signing_secret: format!(
@@ -388,7 +411,7 @@ impl NotificationRouterState {
             data_store: None,
             keypad_answers: crate::on_call_answers::OnCallKeypadAnswersRelay::default(),
             on_call_duty: crate::on_call_duty::OnCallDutyRelay::default(),
-            run_feed: ou_db_pg::on_call_run_feed::OnCallRunFeedRelay::default(),
+            on_call_pages: crate::on_call_pages::OnCallPagesRelay::default(),
             server_aws_trusted_principal_arn: None,
             gateway_client: None,
             alternative_dispatcher: Arc::new(AlternativeTelephonyDispatcher::new()),
@@ -411,7 +434,6 @@ impl NotificationRouterState {
             client_ip_resolver: ClientIpResolver::default(),
             expo_send_timeout: Duration::from_secs(30),
             expo_receipts_timeout: Duration::from_secs(30),
-            expo_rate_limit_waits: [Duration::from_secs(1), Duration::from_secs(2)],
             cluster_key: Arc::new(ClusterKeyAuthorization::new(
                 None,
                 format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
@@ -434,16 +456,18 @@ impl NotificationRouterState {
             bot_verifier: None,
             token_signing_key: None,
             playbook_approvals: None,
+            public_note_approvals: None,
             remediation_approvals: None,
             chat_ai: None,
             product_name: None,
             cache: None,
             seen_teams_messages: SeenDeliveries::default(),
+            seen_slack_events: SeenDeliveries::default(),
             answered_azure_calls: SeenDeliveries::default(),
             email_event_secrets: EmailEventSecrets::default(),
             seen_email_events: SeenDeliveries::default(),
             webhook_ssrf_policy: crate::custom_channel::webhook_ssrf_policy_from_process_env(),
-            webhook_retry_delays: [Duration::from_secs(1), Duration::from_secs(2)],
+            webhook_retry_delays: WEBHOOK_RETRY_DELAYS,
             server_aws_identity: crate::server_aws_identity::ServerAwsIdentityCheck::default(),
             project_sends: None,
             server_products: None,
@@ -528,8 +552,7 @@ impl NotificationRouterState {
     ) -> Self {
         let data_store: Arc<dyn stores::NotificationDataStore> = Arc::new(
             stores::PgNotificationDataStore::new(pool.clone(), Arc::clone(&service))
-                .with_keypad_answers(self.keypad_answers.clone())
-                .with_run_feed(self.run_feed.clone()),
+                .with_keypad_answers(self.keypad_answers.clone()),
         );
         let incoming_store: Arc<dyn incoming_call::IncomingCallStore> = Arc::new(
             incoming_call::PgIncomingCallStore::new(pool.clone(), Arc::clone(&data_store))
@@ -546,8 +569,7 @@ impl NotificationRouterState {
         };
         let keypad: Arc<dyn call_keypad::CallKeypadHandler> = Arc::new(
             call_keypad::PgCallKeypadHandler::new(pool, Arc::clone(&data_store), replay_guard)
-                .with_keypad_answers(self.keypad_answers.clone())
-                .with_run_feed(self.run_feed.clone()),
+                .with_keypad_answers(self.keypad_answers.clone()),
         );
         if self.user_emails.is_none() {
             self.user_emails = Some(Arc::new(PgUserEmails::new(Arc::clone(&service))));

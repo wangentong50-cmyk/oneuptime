@@ -14,6 +14,7 @@ use ou_db_pg::{
 };
 use ou_domain_core::monitor_status_hooks::register_monitor_status_hooks;
 use ou_domain_incidents::hooks::{register_model_hooks, IncidentsHookDeps};
+use ou_domain_incidents::policy_runs::run_starter::RunStarterRelay;
 use ou_model_hooks::{
     register_model_hooks as register_base_model_hooks, DashboardUrl, ModelHookDeps,
 };
@@ -481,7 +482,7 @@ impl Acme {
 }
 
 /// The service every record is created through, with the hooks the server gives it.
-fn service_on(pool: &PgPool) -> TestResult<Arc<PgService>> {
+pub(super) fn service_on(pool: &PgPool) -> TestResult<Arc<PgService>> {
     let mut hooks = PgHookRegistry::new();
     register_base_model_hooks(
         &mut hooks,
@@ -523,7 +524,7 @@ impl Server {
         let queue = Arc::new(PgQueueBackend::new(pool.clone()));
         queue.ensure_schema().await?;
         let service = service_on(&pool)?;
-        let worker = worker(&pool, &service, queue).await?;
+        let worker = worker(&pool, &service, queue, RunStarterRelay::default()).await?;
         // What a project did for the first time is noted behind the create: a stop may take that
         // along, and it is noted when it is done again.
         let tables: Vec<String> = sqlx::query_scalar(
@@ -984,6 +985,8 @@ fn an_alert_is_finished_wherever_its_server_stopped() -> TestResult {
             "AlertOwnerRule",
             "AlertReminderRule",
             "AlertGroupingRule",
+            // The first the server does once the episode is written.
+            "AlertEpisodeStateTimeline",
             "AlertEpisodeLabelRule",
             "AlertOnCallRule",
             "AlertIncidentRule",

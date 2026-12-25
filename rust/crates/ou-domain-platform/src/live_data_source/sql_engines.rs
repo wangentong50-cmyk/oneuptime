@@ -8,10 +8,11 @@ use bytes::Bytes;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use futures::TryStreamExt as _;
 use ou_database_agent::statements::SqlReadOnlyDialect;
-use ou_http_kit::client::{send_pinned_request_direct, RetryConfig};
+use ou_http_kit::client::{HttpClientError, PinnedRequest, RetryConfig};
+use ou_http_kit::{connect_to_one_of, CertificateCheck, TlsOptions};
 use serde_json::{Map, Value};
 use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow, MySqlSslMode};
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow, PgSslMode};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgRow};
 use sqlx::{Column as _, ConnectOptions as _, Connection as _, Executor as _, Row, TypeInfo as _};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -33,6 +34,7 @@ pub(super) struct PinnedHttpRequest<'a> {
     pub(super) body: Option<Bytes>,
     pub(super) timeout: Duration,
     pub(super) include_default_auth: bool,
+    pub(super) certificate_check: CertificateCheck,
 }
 
 impl LiveDataSourceExecutor {
@@ -54,6 +56,7 @@ impl LiveDataSourceExecutor {
                 body,
                 timeout,
                 include_default_auth: true,
+                certificate_check: CertificateCheck::of_process(),
             },
         )
         .await
@@ -71,6 +74,7 @@ impl LiveDataSourceExecutor {
             body,
             timeout,
             include_default_auth,
+            certificate_check,
         } = req;
         let (_parsed_url, resolved_ips) = resolve_and_validate_url(url, &self.ssrf_policy).await?;
         let mut headers = if include_default_auth {
@@ -89,21 +93,22 @@ impl LiveDataSourceExecutor {
             max_attempts: 1,
             ..RetryConfig::default()
         };
-        let resp = tokio::time::timeout(
-            timeout,
-            send_pinned_request_direct(
-                &self.ssrf_policy,
-                &retry,
-                method,
-                url,
-                resolved_ips,
-                headers,
-                body,
-            ),
-        )
-        .await
-        .map_err(|_| "Request to data source timed out.".to_string())?
-        .map_err(|err| format!("Data source request failed: {err}"))?;
+        let request = PinnedRequest {
+            method,
+            url,
+            resolved_ips,
+            headers,
+            body,
+            certificate_check,
+            tls_options: TlsOptions::default(),
+        };
+        let resp = tokio::time::timeout(timeout, request.send(&self.ssrf_policy, &retry))
+            .await
+            .map_err(|_| "Request to data source timed out.".to_string())?
+            .map_err(|err| {
+                let err = HttpClientError::from(err);
+                format!("Data source request failed: {err}")
+            })?;
         Ok((resp.status.as_u16(), resp.body))
     }
 
@@ -503,6 +508,15 @@ impl LiveDataSourceExecutor {
         Ok(format!("{scheme}://{host}:{port}"))
     }
 
+    /// Always checked, unless the data source's options switch that off, as Node's connector had
+    /// it.
+    fn clickhouse_certificate_check(source: &DataSourceRecord) -> CertificateCheck {
+        match option_bool(source.additional_options.as_ref(), "sslRejectUnauthorized") {
+            Some(false) => CertificateCheck::Skipped,
+            _ => CertificateCheck::Required,
+        }
+    }
+
     pub(super) fn clickhouse_auth_headers(
         &self,
         source: &DataSourceRecord,
@@ -543,6 +557,7 @@ impl LiveDataSourceExecutor {
                     body: Some(Bytes::from_static(b"SELECT 1")),
                     timeout: self.connect_timeout,
                     include_default_auth: false,
+                    certificate_check: Self::clickhouse_certificate_check(source),
                 },
             )
             .await?;
@@ -595,6 +610,7 @@ impl LiveDataSourceExecutor {
                     body: Some(Bytes::from(query_body)),
                     timeout: self.query_timeout,
                     include_default_auth: false,
+                    certificate_check: Self::clickhouse_certificate_check(source),
                 },
             )
             .await?;
@@ -648,13 +664,6 @@ impl LiveDataSourceExecutor {
                 ("default_transaction_read_only", "on"),
                 ("statement_timeout", "30000"),
             ]);
-        // A checked certificate may be signed by one of the public CAs or, as Node trusted
-        // them, by a certificate of the file NODE_EXTRA_CA_CERTS names.
-        if matches!(ssl_mode, PgSslMode::VerifyFull) {
-            if let Some(pem) = ou_http_kit::process_extra_certificates_pem() {
-                opts = opts.ssl_root_cert_from_pem(pem);
-            }
-        }
         if let Some(ref db) = source.database_name {
             if !db.trim().is_empty() {
                 opts = opts.database(db.trim());
@@ -670,26 +679,16 @@ impl LiveDataSourceExecutor {
                 opts = opts.password(pass);
             }
         }
-        let timeout = self.connect_timeout;
-        first_answering(&ips, |ip| {
-            let opts = opts.clone().hostaddr(ip);
-            async move {
-                tokio::time::timeout(timeout, ou_postgres_relay::connect(&opts))
-                    .await
-                    .map_err(|_| sqlx::Error::PoolTimedOut)?
-            }
-        })
-        .await
-        .map_err(|err| {
-            if matches!(err, sqlx::Error::PoolTimedOut) {
-                "Connection to PostgreSQL timed out.".to_string()
-            } else {
+        let connecting = ou_postgres_relay::connect_at(&opts, &ips);
+        tokio::time::timeout(self.connect_timeout, connecting)
+            .await
+            .map_err(|_| "Connection to PostgreSQL timed out.".to_string())?
+            .map_err(|err| {
                 format!(
                     "Could not connect to PostgreSQL data source: {}",
                     sanitize_sql_error(&err.to_string(), source)
                 )
-            }
-        })
+            })
     }
 
     pub(super) async fn test_postgres(&self, source: &DataSourceRecord) -> Result<(), String> {
@@ -1013,10 +1012,8 @@ impl LiveDataSourceExecutor {
             })?;
         let port = source.database_port.unwrap_or(1433);
         let ips = resolve_and_validate_host(host, port, &self.ssrf_policy).await?;
-        let validated_ip = ips
-            .first()
-            .copied()
-            .ok_or_else(|| "Could not resolve host for Microsoft SQL Server.".to_string())?;
+        let with_port = |ip| SocketAddr::new(ip, port);
+        let addresses: Vec<SocketAddr> = ips.into_iter().map(with_port).collect();
 
         let ssl_enabled = source
             .additional_options
@@ -1054,9 +1051,8 @@ impl LiveDataSourceExecutor {
             tds.trust_cert();
         }
 
-        let addr = SocketAddr::new(validated_ip, port);
         let open_fut = async {
-            let tcp = TcpStream::connect(addr)
+            let tcp = connect_to_one_of(&addresses)
                 .await
                 .map_err(|err| format!("Could not reach Microsoft SQL Server: {err}"))?;
             let _ = tcp.set_nodelay(true);
@@ -1220,11 +1216,6 @@ pub(crate) fn build_mysql_connect_options(
         .timezone(None)
         .set_names(false)
         .statement_cache_capacity(0);
-    if matches!(ssl_mode, MySqlSslMode::VerifyIdentity) {
-        if let Some(pem) = ou_http_kit::process_extra_certificates_pem() {
-            opts = opts.ssl_ca_from_pem(pem);
-        }
-    }
     if let Some(db) = database.map(str::trim).filter(|s| !s.is_empty()) {
         opts = opts.database(db);
     }
@@ -1442,6 +1433,8 @@ mod tests {
     use axum::Router;
     use chrono::TimeZone as _;
     use ou_http_kit::SsrfPolicy;
+    use ou_testkit::{FreshMySql, MySqlLogin};
+    use ou_tls::testing::{Certificate, Server, Speaks, Wanted};
     use serde_json::json;
     use tokio::net::TcpListener;
 
@@ -1646,6 +1639,60 @@ mod tests {
         );
 
         server.abort();
+        Ok(())
+    }
+
+    /// It remembers nobody's login yet, and speaks no TLS.
+    #[tokio::test]
+    async fn a_mysql_that_has_just_started_can_be_charted() -> TestResult {
+        let end = Utc::now();
+        let start = end - chrono::Duration::hours(1);
+        for account in [MySqlLogin::CachingSha2, MySqlLogin::Sha256] {
+            let database = FreshMySql::start(MySqlLogin::CachingSha2, account, None).await?;
+            let source = DataSourceRecord {
+                database_host: Some("127.0.0.1".to_string()),
+                database_port: Some(database.port()),
+                username: Some(FreshMySql::USER.to_string()),
+                password: Some(FreshMySql::PASSWORD.to_string()),
+                ..base_source("MySQL", "")
+            };
+            let exec = permissive_executor(15_000);
+            exec.test_connection(&source).await?;
+            let request = query_req("SELECT 1 AS answer", "Table", start, end);
+            let table = exec.query_mysql(&source, &request).await?;
+            assert_eq!(table.result["rows"], json!([{ "answer": "1" }]));
+            assert_eq!(database.signed_in(), 2);
+        }
+        Ok(())
+    }
+
+    /// A ClickHouse data source says itself whether its certificate is checked: it is, unless its
+    /// option `sslRejectUnauthorized` is `false`.
+    #[tokio::test]
+    async fn a_clickhouse_data_source_says_whether_its_certificate_is_checked() -> TestResult {
+        let certificate = Certificate::self_signed(Wanted::default()).map_err(|e| e.to_string())?;
+        let context = Speaks::Tls13.server(&certificate, None);
+        let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n1\n";
+        let server = Server::answering(context.map_err(|e| e.to_string())?, answer).await;
+        let server = server.map_err(|e| e.to_string())?;
+        let mut source = base_source("ClickHouse", "");
+        source.database_host = Some("127.0.0.1".to_string());
+        source.database_port = Some(server.port());
+        for (options, is_taken) in [
+            (
+                json!({ "sslEnabled": true, "sslRejectUnauthorized": false }),
+                true,
+            ),
+            (
+                json!({ "sslEnabled": true, "sslRejectUnauthorized": true }),
+                false,
+            ),
+            (json!({ "sslEnabled": true }), false),
+        ] {
+            source.additional_options = Some(options.clone());
+            let answered = permissive_executor(10_000).test_clickhouse(&source).await;
+            assert_eq!(answered.is_ok(), is_taken, "{options}: {answered:?}");
+        }
         Ok(())
     }
 

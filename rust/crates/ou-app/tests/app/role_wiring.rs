@@ -2,7 +2,7 @@
 //! web, worker, critical worker, ingest and telemetry writer containers - holds in each of them
 //! what the one process that does everything holds (#16891): what the models' hooks reach out
 //! with, what OneUptime AI's tools read and write with, the inventories' settings, and the rule
-//! for the installation's own name in emails.
+//! for the installation's own name in what it sends.
 //!
 //! Each test composes one role. What a process installs once stays for its life, so a test sees
 //! only what its own role put in place: nextest runs every test in a process of its own.
@@ -18,7 +18,9 @@ use ou_app::features::{Composition, Started};
 use ou_app::licensing::EnterpriseLicensing;
 use ou_app::{edition, AppFiles, Datastores};
 use ou_db_pg::{find_table, InteractionProps};
+use ou_frontend_host::spa::ProductBranding;
 use ou_notifications::email_store::{EmailStore, PgEmailStore};
+use ou_notifications::{installation_brand, InstallationBrand};
 use ou_runtime::StartupGate;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
@@ -29,7 +31,7 @@ use crate::hooks_and_backends::StaticLic;
 use crate::support::{config, image, on_a_stack_of_its_own, Services, TestResult, LIMIT};
 
 /// What every process holds, by the names its start-up log gives them.
-const SHARED_PARTS: [&str; 19] = [
+const SHARED_PARTS: &[&str] = &[
     "asks_project_ai_from_hooks",
     "tells_schedule_changes",
     "works_out_schedule_rosters",
@@ -47,8 +49,8 @@ const SHARED_PARTS: [&str; 19] = [
     "reads_setup_health",
     "reads_docs",
     "writes_code",
-    "responds_on_data_stores",
-    "decides_data_security_proposals",
+    "presses_data_security_buttons",
+    "shares_mcp_reads",
 ];
 
 /// An Enterprise module whose license lets the installation show its own name while it is on.
@@ -69,6 +71,15 @@ impl EnterpriseModule for License {
 
     fn is_white_label_allowed(&self) -> bool {
         self.lets_white_label.load(Ordering::SeqCst)
+    }
+
+    fn held_product_branding(&self) -> Option<ProductBranding> {
+        self.is_white_label_allowed().then(|| ProductBranding {
+            product_name: Some("Acme Ops".to_owned()),
+            logo_url: Some("/api/branding/logo".to_owned()),
+            favicon_url: Some("/api/branding/favicon".to_owned()),
+            ..ProductBranding::default()
+        })
     }
 
     fn licensing(&self, _: &EnterpriseContext<'_>) -> Option<Arc<dyn EnterpriseLicensing>> {
@@ -139,7 +150,8 @@ impl RoleProcess {
             .find(|wired| wired.router.starts_with("ou_app::features::shared_wiring"))
             .ok_or("the shared parts are not in the report")?;
         let missing: Vec<&str> = SHARED_PARTS
-            .into_iter()
+            .iter()
+            .copied()
             .chain(wired.parts.iter().map(|(name, _)| *name))
             .filter(|part| wired.has(part) != Some(true))
             .collect();
@@ -155,13 +167,24 @@ impl RoleProcess {
             "{role}"
         );
 
-        // Any role sends emails: each asks the license before it shows the installation's name.
+        // Any role sends messages: each asks the license before it shows the installation's name.
         let emails = PgEmailStore::new(database.service());
-        assert!(!emails.is_white_label_active(), "{role}");
-        self.license.lets_white_label.store(true, Ordering::SeqCst);
-        assert!(emails.is_white_label_active(), "{role}");
-        self.license.lets_white_label.store(false, Ordering::SeqCst);
-        assert!(!emails.is_white_label_active(), "{role}");
+        let of_its_own = InstallationBrand {
+            product_name: Some("Acme Ops".to_owned()),
+            logo_url: Some("/api/branding/logo".to_owned()),
+            icon_url: Some("/api/branding/favicon".to_owned()),
+        };
+        for (is_allowed, brand) in [
+            (false, InstallationBrand::default()),
+            (true, of_its_own),
+            (false, InstallationBrand::default()),
+        ] {
+            self.license
+                .lets_white_label
+                .store(is_allowed, Ordering::SeqCst);
+            assert_eq!(emails.is_white_label_active(), is_allowed, "{role}");
+            assert_eq!(installation_brand(), brand, "{role}");
+        }
         Ok(())
     }
 

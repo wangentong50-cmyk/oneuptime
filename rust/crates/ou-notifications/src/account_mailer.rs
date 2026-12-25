@@ -11,14 +11,15 @@
 use async_trait::async_trait;
 use ou_auth::account_mail::{
     AccountMail, AccountMailError, AccountMailKind, AccountMailer, AccountSecurityEvent,
-    AccountSecurityMail, EmailAddressChanger, ExtendedAccountMail, ExtendedAccountMailKind,
-    PRODUCT_NAME,
+    AccountSecurityMail, BackupCodeUse, EmailAddressChanger, ExtendedAccountMail,
+    ExtendedAccountMailKind, PRODUCT_NAME,
 };
+use ou_auth::account_mail::{PageAddressChangedMail, StatusPageEmailDelivery};
 use ou_auth::request_origin::RequestOriginEmailVars;
+use ou_db_pg::private_user_invitations::PrivateUserAddressChanger;
 use ou_i18n::ServerTranslator;
 use serde_json::{json, Map, Value};
 
-use crate::email_log::EmailAbout;
 use crate::email_service::{
     EmailSendError, EmailSendOptions, MailService, OutgoingEmail, EMAIL_SERVER_NOT_FOUND_MESSAGE,
 };
@@ -67,23 +68,6 @@ impl NotificationAccountMailer {
         let link = mail.link.as_deref().unwrap_or_default().to_string();
 
         let template = match mail.kind {
-            AccountMailKind::ConfirmProjectSsoSignIn => {
-                vars.insert("confirmationUrl".to_string(), Value::String(link));
-                vars.insert(
-                    "signInSummary".to_string(),
-                    Value::String(format!(
-                        "Someone just signed in through a project's single sign-on as {}. Before that sign-in can reach your account, we need to know it was you.",
-                        mail.to
-                    )),
-                );
-                vars.insert(
-                    "expiryNote".to_string(),
-                    Value::String(format!(
-                        "This link expires in {DEFAULT_PROJECT_SSO_CONFIRMATION_HOURS} hours and can only be used once."
-                    )),
-                );
-                "ConfirmProjectSsoSignIn.hbs"
-            }
             AccountMailKind::ForgotPassword => {
                 vars.insert("tokenVerifyUrl".to_string(), Value::String(link));
                 "ForgotPassword.hbs"
@@ -112,6 +96,15 @@ impl NotificationAccountMailer {
                     Value::String(NOT_SIGNED_UP_NOTE.to_string()),
                 );
                 "SignupWelcomeEmail.hbs"
+            }
+            AccountMailKind::AccountReady { is_master_admin } => {
+                vars.insert("dashboardLink".to_string(), Value::String(link));
+                if is_master_admin {
+                    vars.insert("isMasterAdmin".to_string(), Value::from("true"));
+                    let settings = format!("{home}/admin");
+                    vars.insert("adminDashboardLink".to_string(), Value::String(settings));
+                }
+                "SignupAccountReadyEmail.hbs"
             }
             AccountMailKind::AccountAlreadyExists => {
                 let sign_in = if link.is_empty() {
@@ -319,6 +312,19 @@ impl NotificationAccountMailer {
                 vars.insert("tokenVerifyUrl".to_string(), Value::String(link));
                 "PrivateUserInvitation.hbs"
             }
+            ExtendedAccountMailKind::ConfirmProjectSsoSignIn => {
+                let ask = format!("Before that sign-in can reach your {PRODUCT_NAME} account, we need to know it was you.");
+                let expiry = format!("This link expires in {DEFAULT_PROJECT_SSO_CONFIRMATION_HOURS} hours and can only be used once.");
+                insert_sso_confirmation(&mut vars, mail, ask, expiry);
+                "ConfirmProjectSsoSignIn.hbs"
+            }
+            ExtendedAccountMailKind::ConfirmProjectSsoNewAccount => {
+                let ask = format!("No {PRODUCT_NAME} account uses this address yet: if it was you, confirm, and one is set up for you and signed in through it.");
+                let expiry =
+                    format!("This link expires in {DEFAULT_PROJECT_SSO_CONFIRMATION_HOURS} hours.");
+                insert_sso_confirmation(&mut vars, mail, ask, expiry);
+                "ConfirmProjectSsoSignIn.hbs"
+            }
             ExtendedAccountMailKind::SsoSignInLinks => {
                 let projects: Vec<Value> = mail
                     .sso_projects
@@ -360,6 +366,11 @@ impl NotificationAccountMailer {
         // Handlebars reads a variable that is text as Node's mails write it: `"true"`, or empty.
         let flag = |is_set: bool| if is_set { "true" } else { "" }.to_string();
         let at = mail.origin.requested_at.clone();
+        // A subject in the reader's language, with `{{product}}` for the product's name.
+        let in_language = |subject: &str| {
+            ServerTranslator::plain(mail.language.as_deref())
+                .translate_template(subject, &[("product", PRODUCT_NAME)])
+        };
         set("homeUrl", home.clone());
         // Where a server admin or an identity provider wrote from is nobody's business in the
         // email: only the account's own change says from where.
@@ -381,17 +392,24 @@ impl NotificationAccountMailer {
                     "TwoFactorWrongCodes.hbs",
                 )
             }
-            AccountSecurityEvent::BackupCodeUsed { remaining } => {
+            AccountSecurityEvent::BackupCodeUsed {
+                remaining,
+                used_for,
+            } => {
+                let to_confirm = *used_for == BackupCodeUse::ConfirmItsYou;
                 set("usedAt", at);
+                set("usedToConfirmItsYou", flag(to_confirm));
                 set("remainingCodeCount", remaining.to_string());
                 set("isLastCode", flag(*remaining == 0));
                 let is_low = (1..=BACKUP_CODES_RUNNING_LOW_AT).contains(remaining);
                 set("isRunningLow", flag(is_low));
                 set("twoFactorAuthUrl", two_factor_page);
-                (
-                    format!("A backup code was used to sign in to your {PRODUCT_NAME} account"),
-                    "TwoFactorBackupCodeUsed.hbs",
-                )
+                let subject = if to_confirm {
+                    "A backup code was used to confirm it's you in your {{product}} account"
+                } else {
+                    "A backup code was used to sign in to your {{product}} account"
+                };
+                (in_language(subject), "TwoFactorBackupCodeUsed.hbs")
             }
             AccountSecurityEvent::BackupCodesCreated { count } => {
                 set("generatedAt", at);
@@ -429,11 +447,17 @@ impl NotificationAccountMailer {
                 set("newEmailAddress", masked_address.clone());
                 set(changed_by.variable(), flag(true));
                 says_from_where = *changed_by == EmailAddressChanger::AccountOwner;
-                let subject = ServerTranslator::plain(mail.language.as_deref()).translate_template(
-                    "Your {{product}} email address was changed",
-                    &[("product", PRODUCT_NAME)],
-                );
+                let subject = in_language("Your {{product}} email address was changed");
                 (subject, "EmailAddressChanged.hbs")
+            }
+            AccountSecurityEvent::SessionSignedOut { has_password } => {
+                set("homeURL", home.clone());
+                set("signedOutAt", at);
+                set("hasPassword", flag(*has_password));
+                let reset = format!("{home}/accounts/forgot-password");
+                set("forgotPasswordUrl", reset);
+                let subject = in_language("A session of your {{product}} account was signed out");
+                (subject, "ReauthenticationSignedOut.hbs")
             }
         };
         if says_from_where {
@@ -453,6 +477,37 @@ impl NotificationAccountMailer {
         }
     }
 
+    /// What an email of `project_id` is sent with: one of a status page's goes through the page's
+    /// own mail server, when it has one that can be read, and is kept as the page's.
+    async fn send_options(
+        &self,
+        project_id: Option<String>,
+        page: Option<&StatusPageEmailDelivery>,
+    ) -> EmailSendOptions {
+        let mut options = EmailSendOptions {
+            project_id,
+            ..EmailSendOptions::default()
+        };
+        let Some(page) = page else {
+            return options;
+        };
+        options.about.status_page_id = Some(page.status_page_id.clone());
+        if let Some(smtp_id) = page.smtp_config_id.as_deref().filter(|id| !id.is_empty()) {
+            match self.mail_service.project_smtp_config_server(smtp_id).await {
+                Ok(server) => options.email_server = server,
+                Err(error) => {
+                    tracing::warn!(
+                        status_page_id = %page.status_page_id,
+                        smtp_config_id = smtp_id,
+                        %error,
+                        "A status page's own mail server could not be read, so its email goes through the server's"
+                    );
+                }
+            }
+        }
+        options
+    }
+
     /// Sends the email `mail` with its template's `vars`. A failure is logged, without the link
     /// it may carry: a link is a credential.
     async fn deliver(&self, mail: &AccountMail, template: &'static str, vars: Map<String, Value>) {
@@ -466,12 +521,70 @@ impl NotificationAccountMailer {
     }
 }
 
+/// What the email that asks to confirm a project's single sign-on says: which project just signed
+/// the address in, `ask`, and until when its link works. The project's admins choose its name, and
+/// the template prints the sentence as text.
+fn insert_sso_confirmation(
+    vars: &mut Map<String, Value>,
+    mail: &ExtendedAccountMail,
+    ask: String,
+    expiry: String,
+) {
+    let project = mail.resource_name.as_deref().unwrap_or_default();
+    let summary = format!(
+        "Someone just signed in through the single sign-on of the {PRODUCT_NAME} project \"{project}\" as {}. {ask}",
+        mail.to
+    );
+    let link = mail.link.clone().unwrap_or_default();
+    vars.insert("confirmationUrl".to_string(), Value::String(link));
+    vars.insert("signInSummary".to_string(), Value::String(summary));
+    vars.insert("expiryNote".to_string(), Value::String(expiry));
+}
+
 fn insert_origin_vars(vars: &mut Map<String, Value>, origin: &RequestOriginEmailVars) {
     vars.extend(
         origin
             .vars()
             .map(|(name, value)| (name.to_string(), Value::from(value))),
     );
+}
+
+/// What tells a status page's private user, at the address they had, that it was changed, as Node's
+/// `PrivateUserEmailAddressChangedEmail` words it.
+fn page_address_changed_email(mail: &PageAddressChangedMail) -> OutgoingEmail {
+    let changed_by = match mail.changed_by {
+        PrivateUserAddressChanger::StatusPageTeam => "changedByStatusPageTeam",
+        PrivateUserAddressChanger::IdentityProvider => "changedByIdentityProvider",
+        PrivateUserAddressChanger::OneUptime => "changedByOneUptime",
+    };
+    let vars = [
+        ("homeUrl", mail.page_url.as_str()),
+        ("homeURL", mail.page_url.as_str()),
+        ("logoUrl", mail.delivery.logo_url.as_deref().unwrap_or("")),
+        ("statusPageName", mail.page_name.as_str()),
+        ("changedAt", mail.changed_at.as_str()),
+        ("newEmailAddress", mail.masked_address.as_str()),
+        (changed_by, "true"),
+    ];
+    let subject = ServerTranslator::plain(mail.language.as_deref()).translate_template(
+        "Your email address for {{statusPage}} was changed",
+        &[("statusPage", mail.page_name.as_str())],
+    );
+    OutgoingEmail {
+        to_email: mail.to.clone(),
+        envelope: EmailEnvelope {
+            subject,
+            is_subject_literal: true,
+            template_type: Some("StatusPagePrivateUserEmailAddressChanged.hbs".to_string()),
+            vars: vars
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), Value::from(value)))
+                .collect(),
+            language: mail.language.clone(),
+            ..EmailEnvelope::default()
+        },
+        ..OutgoingEmail::default()
+    }
 }
 
 fn map_mail_send_error(error: EmailSendError) -> AccountMailError {
@@ -531,32 +644,9 @@ impl AccountMailer for NotificationAccountMailer {
 
     async fn send_extended(&self, mail: ExtendedAccountMail) {
         let (template, vars) = self.extended_template_and_vars(&mail);
-        let mut email_server = None;
-        let mut about = EmailAbout::default();
-
-        if let Some(delivery) = &mail.status_page_delivery {
-            about.status_page_id = Some(delivery.status_page_id.clone());
-            if let Some(smtp_id) = delivery.smtp_config_id.as_deref().filter(|s| !s.is_empty()) {
-                match self.mail_service.project_smtp_config_server(smtp_id).await {
-                    Ok(server) => email_server = server,
-                    Err(error) => {
-                        tracing::warn!(
-                            kind = ?mail.kind,
-                            smtp_config_id = smtp_id,
-                            %error,
-                            "Failed to load custom ProjectSMTPConfig for extended account email; falling back to server email settings"
-                        );
-                    }
-                }
-            }
-        }
-
-        let options = EmailSendOptions {
-            project_id: mail.project_id.clone(),
-            email_server,
-            timeout: None,
-            about,
-        };
+        let options = self
+            .send_options(mail.project_id.clone(), mail.status_page_delivery.as_ref())
+            .await;
 
         if let Err(error) = self
             .mail_service
@@ -570,6 +660,15 @@ impl AccountMailer for NotificationAccountMailer {
                 %error,
                 "Failed to deliver extended account email"
             );
+        }
+    }
+
+    async fn send_page_address_changed(&self, mail: PageAddressChangedMail) {
+        let email = page_address_changed_email(&mail);
+        let project_id = Some(mail.project_id);
+        let options = self.send_options(project_id, Some(&mail.delivery)).await;
+        if let Err(error) = self.mail_service.send(&email, &options).await {
+            tracing::warn!(private_user_id = %mail.private_user_id, %error, "A status page's private user was not told that their address was changed.");
         }
     }
 }

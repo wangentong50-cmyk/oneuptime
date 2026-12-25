@@ -2,10 +2,16 @@
 
 use super::*;
 use crate::agentic::{ObservabilityToolExecutor, ToolExecutionOutcome};
+use crate::ask_ai::carried_records::CarriedRecords;
+use crate::data_security_actions::data_security_action;
+use crate::record_actions::record_action;
+use crate::setup_actions::SetupAction;
+use crate::shared_tool_reads::{self, SharedRead};
 use crate::telemetry_read_scope::TelemetryScope;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
+use ou_code_host::allowance::{CodeRepositoryAllowance, EVERY_CODE_REPOSITORY};
+use ou_db_pg::ReadAudience;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashSet};
@@ -67,6 +73,8 @@ pub struct PgClickHouseToolExecutor {
     pub(super) clickhouse: Option<Arc<dyn ClickHouseQueryClient>>,
     pub(super) caller: ToolCallerContext,
     pub(super) timeout: Duration,
+    /// The incidents and alerts a pull request it opens carries, which its record names.
+    pub(super) carried_records: CarriedRecords,
     /// What the tools that set things up create records with.
     pub(super) writer: Option<ToolRecordWriter>,
     /// The resources whose telemetry the person the tools run for may read, by telemetry
@@ -79,20 +87,15 @@ pub struct PgClickHouseToolExecutor {
         Option<Arc<dyn crate::incidents_tool_reads::IncidentsToolReader>>,
     /// What reads connected code repositories, when not the ones the server installed.
     pub(super) code_readers: Option<Arc<crate::code_task::RepositoryReaders>>,
+    /// The code repositories the tools list, search and read: those the run's AI rules name.
+    pub(super) code_repositories: CodeRepositoryAllowance,
     /// What reads commit history and pull/merge requests for `get_change_details` (`#16581`).
     pub(super) code_commits: Option<Arc<crate::code_host_commits::CodeHostCommits>>,
-    /// Code task starter & gate state for Data Security AI fixes (`fix_data_security_issue_with_ai`).
-    pub(super) code_tasks: Option<Arc<crate::code_task::CodeTaskApiState>>,
     /// What searches/reads OneUptime documentation (`search_docs`, `read_docs`), when not the
     /// process-wide reader installed by `ou-app`.
     pub(super) docs_tool_reader: Option<Arc<dyn crate::docs_tool_reads::DocsToolReader>>,
     /// What writes code changes/pull requests (`open_code_pull_request`, `commit_code_to_branch`).
     pub(super) code_writer: Option<Arc<dyn CodeWriteBackend>>,
-    /// What executes cloud remediation responses on Data Security stores (`respond_on_data_store`).
-    pub(super) data_store_responder: Option<Arc<dyn DataStoreResponseBackend>>,
-    /// What executes and enforces two-person approval on `DataSecurityAiProposal` decisions
-    /// (`decide_data_security_proposal`).
-    pub(super) data_security_proposal_backend: Option<Arc<dyn DataSecurityProposalBackend>>,
     /// When executing on behalf of a viewer, authorizes parent infrastructure resource lookups
     /// through `PgService` under the viewer's `InteractionProps`.
     pub(super) viewer_resource_access:
@@ -104,8 +107,6 @@ pub struct PgClickHouseToolExecutor {
     /// a project's owners and admins (`LlmConversationPrivacy`). Left out otherwise, and always
     /// for a run as OneUptime, whose findings others read (`restrictSystemScope`).
     pub(super) reads_company_ai_chats: bool,
-    /// Relays on-call policy runs created by `page_on_call_policy` into the record's feed.
-    pub(super) run_feed: OnCallRunFeedRelay,
     /// Whether deployment billing / plan limits are active (`BILLING_ENABLED`) for setup actions.
     pub(super) billing_enabled: bool,
     /// Which server products are switched on; `None` when not restricted.
@@ -192,35 +193,25 @@ impl PgClickHouseToolExecutor {
             clickhouse,
             caller,
             timeout: TOOL_EXECUTION_TIMEOUT,
+            carried_records: CarriedRecords::default(),
             writer: None,
             telemetry_scopes: None,
             cloud_live_reader: None,
             incidents_tool_reader: None,
             code_readers: None,
+            code_repositories: EVERY_CODE_REPOSITORY,
             code_commits: None,
-            code_tasks: None,
             docs_tool_reader: None,
             code_writer: None,
-            data_store_responder: None,
-            data_security_proposal_backend: None,
             viewer_resource_access: None,
             live_reads: Arc::default(),
             reads_company_ai_chats: false,
-            run_feed: OnCallRunFeedRelay::default(),
             billing_enabled: false,
             products: None,
             public_origin: None,
             plan_limits: crate::setup_actions::plan_limits::PlanLimits::default(),
             enterprise_features: None,
         }
-    }
-
-    /// Relays on-call policy runs created by `page_on_call_policy` into `ou-domain-incidents`'
-    /// record feed (`OnCallDutyPolicyExecutionLogService.onCreateSuccess`).
-    #[must_use]
-    pub fn with_run_feed(mut self, run_feed: OnCallRunFeedRelay) -> Self {
-        self.run_feed = run_feed;
-        self
     }
 
     /// Reads the company AI tools' chats too: for someone who may read them
@@ -335,6 +326,24 @@ impl PgClickHouseToolExecutor {
         self
     }
 
+    /// Lists, searches and reads only `repositories`, those the AI rules of the run name
+    /// (`ToolContext.codeRepositoryAllowance`): the others are not named either.
+    #[must_use]
+    pub(crate) fn with_code_repositories(mut self, repositories: CodeRepositoryAllowance) -> Self {
+        self.code_repositories = repositories;
+        self
+    }
+
+    /// What reads the code repositories the tools may read: the readers given to this executor,
+    /// else the server's.
+    pub(super) fn repository_readers(&self) -> Option<Arc<crate::code_task::RepositoryReaders>> {
+        let readers = self
+            .code_readers
+            .clone()
+            .or_else(crate::code_reads::installed_repository_readers)?;
+        Some(Arc::new(readers.held_to(self.code_repositories.clone())))
+    }
+
     /// Reads shipped commits and pull/merge requests for `get_change_details` through `commits`
     /// rather than the process-wide installed reader (`#16581`).
     #[must_use]
@@ -348,7 +357,9 @@ impl PgClickHouseToolExecutor {
 
     /// Returns the `PgService` and `InteractionProps` for PostgreSQL read tools: viewer-scoped
     /// when `viewer_resource_access` is set, otherwise a project-pinned root `PgService` over
-    /// `self.pool` so autonomous and viewer-scoped calls run identical relational queries.
+    /// `self.pool` so autonomous and viewer-scoped calls run identical relational queries. A run
+    /// whose report everyone who may read its subject reads
+    /// ([`ToolCallerContext::shared_report_of`]) reads no other private incident or alert.
     pub(super) fn pg_reader(&self) -> (Arc<ou_db_pg::PgService>, ou_db_pg::InteractionProps) {
         if let Some((service, props)) = &self.viewer_resource_access {
             return (Arc::clone(service), props.clone());
@@ -357,17 +368,50 @@ impl PgClickHouseToolExecutor {
             Arc::new(ou_db_pg::SqlxPgExecutor::new(self.pool.clone(), None)),
             ou_db_pg::PgServiceConfig::without_key(),
         ));
-        let mut props = ou_db_pg::InteractionProps::root();
-        props.tenant_id = Some(self.caller.project_id.to_string());
+        let project_id = self.caller.project_id;
+        let props = match self.caller.shared_report_of {
+            Some(subject_id) => {
+                let subject = vec![subject_id.to_string()];
+                ReadAudience {
+                    named: BTreeMap::from([
+                        ("Incident".to_string(), subject.clone()),
+                        ("Alert".to_string(), subject),
+                    ]),
+                    ..ReadAudience::of_project(project_id)
+                }
+                .read_props()
+            }
+            None => ou_db_pg::InteractionProps {
+                tenant_id: Some(project_id.to_string()),
+                ..ou_db_pg::InteractionProps::root()
+            },
+        };
         (service, props)
     }
 
-    /// Starts Data Security AI code-fix tasks through `code_tasks` (running `CodeTaskGate`,
-    /// valid `CodeFixTaskType`, and full task context).
-    #[must_use]
-    pub fn with_code_tasks(mut self, code_tasks: Arc<crate::code_task::CodeTaskApiState>) -> Self {
-        self.code_tasks = Some(code_tasks);
-        self
+    /// One of the reads shared with the MCP server ([`crate::shared_tool_reads`]), as whom these
+    /// tools read.
+    async fn tool_shared_read(
+        &self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<ToolExecutionOutcome, String> {
+        let (service, props) = self.pg_reader();
+        let none = Map::new();
+        shared_tool_reads::run(SharedRead {
+            service: &service,
+            pool: &self.pool,
+            clickhouse: self
+                .clickhouse
+                .as_deref()
+                .and_then(ClickHouseQueryClient::native_client),
+            project_id: self.caller.project_id,
+            props: &props,
+            reads_company_ai_chats: self.reads_company_ai_chats,
+            tool_name,
+            arguments: args.as_object().unwrap_or(&none),
+        })
+        .await
     }
 
     /// Searches and reads OneUptime documentation through `reader` rather than the server's.
@@ -384,27 +428,6 @@ impl PgClickHouseToolExecutor {
     #[must_use]
     pub fn with_code_writer(mut self, writer: Arc<dyn CodeWriteBackend>) -> Self {
         self.code_writer = Some(writer);
-        self
-    }
-
-    /// Executes cloud Data Security store responses through `responder` rather than the server's.
-    #[must_use]
-    pub fn with_data_store_responder(
-        mut self,
-        responder: Arc<dyn DataStoreResponseBackend>,
-    ) -> Self {
-        self.data_store_responder = Some(responder);
-        self
-    }
-
-    /// Executes and enforces two-person approval on Data Security AI proposals through `backend`
-    /// rather than the process-wide installed backend (`A4-T8-02`).
-    #[must_use]
-    pub fn with_data_security_proposal_backend(
-        mut self,
-        backend: Arc<dyn DataSecurityProposalBackend>,
-    ) -> Self {
-        self.data_security_proposal_backend = Some(backend);
         self
     }
 
@@ -476,6 +499,14 @@ impl PgClickHouseToolExecutor {
         self
     }
 
+    /// A pull request it opens carries `records`: only people who may read each of them read
+    /// what OneUptime keeps of it.
+    #[must_use]
+    pub(crate) fn with_carried_records(mut self, records: CarriedRecords) -> Self {
+        self.carried_records = records;
+        self
+    }
+
     /// Overrides the per-tool execution timeout (default 45 seconds).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
@@ -516,16 +547,18 @@ impl PgClickHouseToolExecutor {
     ) -> Option<Result<ToolExecutionOutcome, String>> {
         Some(match tool_name {
             "lookup_context" => self.tool_lookup_context(args).await,
-            "query_incidents" | "search_incidents" => self.tool_query_incidents(args).await,
-            "get_incident_timeline" => self.tool_incident_timeline(args).await,
-            "query_alerts" | "search_alerts" => self.tool_query_alerts(args).await,
-            "get_alert_timeline" => self.tool_alert_timeline(args).await,
+            "query_incidents"
+            | "search_incidents"
+            | "get_incident_timeline"
+            | "query_alerts"
+            | "search_alerts"
+            | "get_alert_timeline"
+            | "get_ai_investigation"
+            | "top_exceptions" => self.tool_shared_read(tool_name, args).await,
             "query_monitors" => self.tool_query_monitors(args).await,
             "query_slos" => self.tool_query_slos_full(args).await,
-            "top_exceptions" => self.tool_top_exceptions_full(args).await,
             "query_telemetry_resources" => self.tool_query_telemetry_resources_full(args).await,
             "query_ai_insights" => self.tool_query_ai_insights_full(args).await,
-            "get_ai_investigation" => self.tool_get_ai_investigation(args).await,
             "query_rum_applications" => self.tool_query_rum_applications(args).await,
             "query_cloud_accounts" => self.tool_query_cloud_accounts(args).await,
             "query_cloud_resource" => self.tool_query_cloud_resource(args).await,
@@ -547,7 +580,9 @@ impl PgClickHouseToolExecutor {
             "query_data_stores" => self.tool_query_data_stores(args).await,
             "query_data_security_issues" => self.tool_query_data_security_issues(args).await,
             "query_data_store_access" => self.tool_query_data_store_access(args).await,
-            "query_data_security_proposals" => self.tool_query_data_security_proposals(args).await,
+            "query_data_security_proposals" | "draft_data_security_rule" => {
+                self.tool_data_security_read(tool_name, args).await
+            }
             "get_data_table_freshness" | "get_data_table_lineage" => {
                 self.tool_data_observability(tool_name, args).await
             }
@@ -557,10 +592,9 @@ impl PgClickHouseToolExecutor {
             }
             "find_workflow_components" => self.tool_find_workflow_components(args).await,
             "check_workflow_draft" => Ok(Self::tool_check_workflow_draft(args)),
-            "draft_data_security_rule" => self.tool_draft_data_security_rule(args).await,
-            "search_docs" | "read_docs" | "find_dashboard_page" => {
-                self.tool_help_navigation(tool_name, args).await
-            }
+            "search_docs" => self.search_docs(args).await,
+            "read_docs" => self.read_docs(args).await,
+            "find_dashboard_page" => Ok(self.find_dashboard_page(args).await),
             _ => return None,
         })
     }
@@ -571,12 +605,10 @@ impl PgClickHouseToolExecutor {
         args: &Value,
     ) -> Option<Result<ToolExecutionOutcome, String>> {
         Some(match tool_name {
-            "search_logs" => self.tool_ch_search_logs_full(args).await,
-            "log_histogram" => self.tool_ch_log_histogram_full(args).await,
-            "query_metrics" => self.tool_ch_query_metrics_full(args).await,
+            "search_logs" | "log_histogram" | "query_metrics" | "query_traces" | "get_trace" => {
+                self.tool_shared_read(tool_name, args).await
+            }
             "baseline_anomaly" => self.tool_ch_baseline_anomaly(args).await,
-            "query_traces" => self.tool_ch_query_traces_full(args).await,
-            "get_trace" => self.tool_ch_get_trace(args).await,
             "recent_changes" => self.tool_recent_changes_full(args).await,
             "get_change_details" => self.tool_ch_get_change_details_full(args).await,
             "query_resource_telemetry" => self.tool_ch_resource_telemetry(args).await,
@@ -619,37 +651,18 @@ impl PgClickHouseToolExecutor {
         tool_name: &str,
         args: &Value,
     ) -> Option<Result<ToolExecutionOutcome, String>> {
+        let record_action: Option<&dyn SetupAction> =
+            record_action(tool_name).map(|action| action as &dyn SetupAction);
+        if let Some(action) = record_action.or_else(|| data_security_action(tool_name)) {
+            return Some(self.run_setup_action(action, args).await);
+        }
         Some(match tool_name {
-            "create_incident" => self.tool_create_incident(args).await,
-            "acknowledge_incident" => self.tool_transition_incident(args, true).await,
-            "resolve_incident" => self.tool_transition_incident(args, false).await,
-            "create_alert" => self.tool_create_alert(args).await,
-            "acknowledge_alert" => self.tool_transition_alert(args, true).await,
-            "resolve_alert" => self.tool_transition_alert(args, false).await,
-            "add_incident_affected_resources" => self.tool_add_affected_resources(args, true).await,
-            "add_alert_affected_resources" => self.tool_add_affected_resources(args, false).await,
-            "create_incident_note" => self.tool_create_incident_note(args, false).await,
-            "post_incident_status_update" => self.tool_create_incident_note(args, true).await,
-            "create_alert_note" => self.tool_create_alert_note(args).await,
-            "change_incident_severity" => self.tool_change_incident_severity(args).await,
-            "start_investigation" => self.tool_start_investigation(args).await,
-            "run_runbook" => self.tool_run_runbook(args).await,
-            "page_on_call_policy" => self.tool_page_on_call_policy(args).await,
-            "add_security_case_note" => self.tool_add_security_case_note(args).await,
-            "run_security_playbook" => self.tool_run_security_playbook(args).await,
-            "scrub_data_security_finding" => self.tool_scrub_data_security_finding(args).await,
-            "judge_data_security_finding" => self.tool_judge_data_security_finding(args).await,
-            "change_data_security_issue" => self.tool_change_data_security_issue(args).await,
-            "set_data_store_owners" => self.tool_set_data_store_owners(args).await,
-            "save_data_security_rule" => self.tool_save_data_security_rule(args).await,
-            "respond_on_data_store" => self.tool_respond_on_data_store(args).await,
-            "fix_data_security_issue_with_ai" => {
-                self.tool_fix_data_security_issue_with_ai(args).await
-            }
-            "decide_data_security_proposal" => self.tool_decide_data_security_proposal(args).await,
             "open_code_pull_request" => self.tool_open_code_pull_request(args).await,
             "commit_code_to_branch" => self.tool_commit_code_to_branch(args).await,
-            "update_workflow" => self.tool_update_workflow(args).await,
+            "update_workflow" => {
+                self.run_setup_action(&crate::setup_actions::workflow_change::UpdateWorkflow, args)
+                    .await
+            }
             "invite_people" => {
                 self.run_setup_action(&crate::setup_actions::invite::InvitePeople, args)
                     .await
@@ -879,6 +892,7 @@ pub(super) fn json_outcome(val: Value, row_count: usize) -> ToolExecutionOutcome
         text: val.to_string(),
         row_count: Some(row_count),
         error_message: None,
+        details: None,
     }
 }
 
@@ -947,7 +961,9 @@ pub(super) fn ch_time_window(args: &Value, default_minutes: i64) -> (String, Str
 
 #[cfg(test)]
 mod dispatch_coverage_tests {
-    use super::{ALL_AI_READ_TOOL_NAMES, ALL_AI_WRITE_TOOL_NAMES, RUN_ONLY_AI_TOOL_NAMES};
+    use super::{
+        record_action, ALL_AI_READ_TOOL_NAMES, ALL_AI_WRITE_TOOL_NAMES, RUN_ONLY_AI_TOOL_NAMES,
+    };
 
     #[test]
     fn every_catalog_tool_is_explicitly_dispatched_without_synthetic_fallback() {
@@ -957,6 +973,8 @@ mod dispatch_coverage_tests {
             .chain(ALL_AI_WRITE_TOOL_NAMES.iter())
             .chain(RUN_ONLY_AI_TOOL_NAMES.iter())
             .copied()
+            // An action on a record is found by its name, every other tool is named here.
+            .filter(|name| record_action(name).is_none())
             .filter(|name| !src.contains(&format!("\"{name}\"")))
             .collect();
         assert!(

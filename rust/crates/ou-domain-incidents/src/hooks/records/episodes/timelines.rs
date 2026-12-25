@@ -9,6 +9,7 @@ pub(in crate::hooks::records) struct EpisodeTimelineHooks {
     pub(in crate::hooks::records) postgres: Option<PgPool>,
     pub(in crate::hooks::records) feeds: RecordFeeds,
     pub(in crate::hooks::records) cache: Option<Arc<dyn CacheBackend>>,
+    pub(in crate::hooks::records) run_starter: RunStarterRelay,
 }
 
 #[async_trait]
@@ -35,11 +36,23 @@ impl ModelHooks for EpisodeTimelineHooks {
 
         let project_id = project_of(data, create_by.props.tenant_id.as_deref()).unwrap_or_default();
         let side_effects = lifecycle::extract_and_check_state_change_side_effects(
+            ctx,
             names.kind,
             &project_id,
+            &record_id,
             &create_by.misc_data_props,
             &create_by.props,
-        )?;
+        )
+        .await?;
+        name_who_changed_state(
+            ctx,
+            &self.feeds.dashboard_url,
+            &mut create_by,
+            &project_id,
+            "Episode state created by ",
+        )
+        .await?;
+        let data = &mut create_by.data;
         let lock = TimelineStateLock::acquire(names.timeline_table, &record_id).await;
 
         let starts_at = timeline_starts_at(data.get("startsAt"));
@@ -109,11 +122,14 @@ impl ModelHooks for EpisodeTimelineHooks {
         }
 
         if self.episode == EpisodeRecord::Incident {
+            let is_told_by_note =
+                is_told_by_its_note(ctx, names.kind, &project_id, &side_effects).await?;
             decide_subscribers(
                 data,
                 "shouldStatusPageSubscribersBeNotified",
                 "subscriberNotificationStatus",
                 SUBSCRIBERS_SKIPPED_ON_INCIDENT_EPISODE_STATE_CHANGE_MESSAGE,
+                is_told_by_note,
             );
         }
 
@@ -130,97 +146,59 @@ impl ModelHooks for EpisodeTimelineHooks {
         ))
     }
 
+    async fn on_create_permitted(
+        &self,
+        ctx: HookContext<'_>,
+        on_create: &mut OnCreate,
+    ) -> Result<(), DbError> {
+        move_with_line(ctx, self.episode.names().delete_spec(), on_create).await
+    }
+
     async fn on_create_success(
         &self,
         ctx: HookContext<'_>,
         on_create: &mut OnCreate,
-        created: PgRow,
+        mut created: PgRow,
     ) -> Result<PgRow, DbError> {
         let names = self.episode.names();
-        let held = on_create.carry_forward.take::<TimelineCreate>();
-        let state_before = held
-            .as_ref()
-            .and_then(|held| held.state_before(names.timeline_state_keys[0]));
-        let has_state_after = held.as_ref().is_some_and(|held| held.after.is_some());
-        let mut taken = moved_together::Taken::default();
-        let timelines = table(names.timeline_table)?;
-        let root = InteractionProps::root();
-        let value_of = |column: &str| created.get(column).cloned().unwrap_or(Value::Null);
-        let by_id = |row: &PgRow| object([("_id", json!(id_of(row, "_id")))]);
-
-        let had_before = matches!(
-            &held,
-            Some(TimelineCreate {
-                before: Some(_),
-                ..
-            })
-        );
-        if let Some(TimelineCreate {
-            before: Some(before),
-            after,
-            ..
-        }) = &held
-        {
-            let ends = object([("endsAt", value_of("startsAt"))]);
-            ctx.service
-                .update_one_by(timelines, by_id(before), ends, &root)
-                .await?;
-            if let Some(after) = after {
-                let starts = object([("startsAt", value_of("endsAt"))]);
-                ctx.service
-                    .update_one_by(timelines, by_id(after), starts, &root)
-                    .await?;
+        let held = match on_create.carry_forward.take::<TimelineCreate>() {
+            Some(held) => Some(held),
+            None => {
+                let by = &on_create.create_by.props;
+                go_on_with_line(ctx, names.delete_spec(), &mut created, by).await?
             }
-        }
-
+        };
+        let Some(held) = held else {
+            return Ok(created);
+        };
         let [state_column, _] = names.timeline_state_keys;
+        let state_before = held.state_before(state_column);
+        let has_state_after = held.after.is_some();
+        let had_before = held.before.is_some();
+        let is_grouping_reopen = held.is_grouping_reopen;
+        let mut taken = moved_together::Taken::default();
         let episode_id = id_of(&created, names.record_column);
         let project_id = id_of(&created, "projectId");
         let state_id = id_of(&created, state_column);
         let is_current = !is_set(&created, "endsAt");
-        if is_current {
-            let mut update = object([(names.state_keys[0], json!(&state_id))]);
-            if !project_id.is_empty() && !state_id.is_empty() {
-                let states = project_states_for_table(ctx, names.state_table, &project_id).await?;
-                if is_resolved_among(&states, &state_id) {
-                    let starts = created
-                        .get("startsAt")
-                        .filter(|v| !v.is_null())
-                        .cloned()
-                        .unwrap_or_else(|| json!(now_text()));
-                    update.insert("resolvedAt".to_string(), starts);
-                } else {
-                    update.insert("resolvedAt".to_string(), Value::Null);
-                }
-            }
-            let props = follow_on_props(&on_create.create_by.props);
-            ctx.service
-                .update_one_by(
-                    table(names.table)?,
-                    object([("_id", json!(&episode_id))]),
-                    update,
-                    &props,
-                )
-                .await?;
-        }
 
-        let (side_effects, is_grouping_reopen) = if let Some(carried) = held {
-            carried.lock.release().await;
-            (carried.side_effects, carried.is_grouping_reopen)
-        } else {
-            (StateTransitionSideEffects::default(), false)
-        };
+        held.lock.release().await;
+        let side_effects = held.side_effects;
 
-        lifecycle::apply_state_change_side_effects(
+        let unsaved = lifecycle::apply_state_change_side_effects(
             ctx,
-            names.kind,
-            &project_id,
-            &episode_id,
-            created.get("startsAt"),
-            &on_create.create_by.props,
-            &side_effects,
+            lifecycle::SavedStateChange {
+                kind: names.kind,
+                project_id: &project_id,
+                record_id: &episode_id,
+                state_id: &state_id,
+                row: &created,
+                create_by: &on_create.create_by,
+                effects: &side_effects,
+            },
         )
         .await;
+        on_create.shortfall = unsaved.into_answer();
 
         if is_current {
             if let (Some(ref pool), Ok(proj_uuid), Ok(ep_uuid), Ok(state_uuid)) = (
@@ -229,33 +207,30 @@ impl ModelHooks for EpisodeTimelineHooks {
                 Uuid::parse_str(&episode_id),
                 Uuid::parse_str(&state_id),
             ) {
-                let starts_at = lifecycle::created_starts_at(&created);
                 let kind = match self.episode {
                     EpisodeRecord::Incident => TriggeredRecordKind::IncidentEpisode,
                     EpisodeRecord::Alert => TriggeredRecordKind::AlertEpisode,
                 };
-                if let Err(err) = on_record_state_changed(
-                    pool,
-                    Some(run_feed(pool, ctx, &self.feeds, self.cache.as_deref())),
-                    RecordStateChange {
-                        kind,
-                        project_id: proj_uuid,
-                        record_id: ep_uuid,
-                        state_id: state_uuid,
-                        previous_state_id: state_before
-                            .as_deref()
-                            .and_then(|id| Uuid::parse_str(id).ok()),
-                    },
-                    Utc::now(),
-                )
-                .await
-                {
-                    tracing::error!(
+                let change = RecordStateChange {
+                    kind,
+                    project_id: proj_uuid,
+                    record_id: ep_uuid,
+                    state_id: state_uuid,
+                    previous_state_id: state_before
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok()),
+                    changed_by_user_id: changed_by(&created, &on_create.create_by.props),
+                };
+                let feed = run_feed(pool, ctx, &self.feeds, self.cache.as_deref());
+                match on_record_state_changed(pool, Some(feed), change, Utc::now()).await {
+                    Ok(true) => self.run_starter.answer_pages(change).await,
+                    Ok(false) => {}
+                    Err(err) => tracing::error!(
                         episode_id = %ep_uuid,
                         project_id = %proj_uuid,
                         error = %err,
                         "Failed to update on-call runs on episode state change"
-                    );
+                    ),
                 }
                 if had_before && !is_grouping_reopen {
                     taken = lifecycle::cascade_episode_state_to_members(
@@ -265,7 +240,6 @@ impl ModelHooks for EpisodeTimelineHooks {
                         proj_uuid,
                         ep_uuid,
                         state_uuid,
-                        starts_at,
                     )
                     .await;
                 }
@@ -286,15 +260,20 @@ impl ModelHooks for EpisodeTimelineHooks {
                 .filter(|member| member.record.event_type == names.member_type)
                 .count(),
         };
-        let posted_as = feeds::tell_state_changed(
-            ctx,
-            &self.feeds,
-            self.postgres.as_ref(),
-            &on_create.create_by.misc_data_props,
-            &id_of(&created, "_id"),
-            &change,
-        )
-        .await;
+        let is_told = is_told_already(ctx, &self.feeds, on_create, &created, &change).await?;
+        let posted_as = if is_told {
+            None
+        } else {
+            feeds::tell_state_changed(
+                ctx,
+                &self.feeds,
+                self.postgres.as_ref(),
+                &on_create.create_by.misc_data_props,
+                &id_of(&created, "_id"),
+                &change,
+            )
+            .await
+        };
         let by = TakenAlongBy {
             record: change.record,
             posted_as,

@@ -20,6 +20,7 @@ pub mod api_key;
 pub mod api_key_permission;
 pub mod archivable_value_guard;
 mod archive_decision;
+pub mod audit_log_export;
 pub mod backup_setting;
 pub mod budgets;
 pub mod cache_generations;
@@ -31,7 +32,9 @@ pub mod code_repository;
 pub mod column_value;
 pub mod column_writers;
 pub mod common;
+pub mod connections;
 pub mod created_entries;
+mod custom_fields;
 pub mod custom_role_sync;
 pub mod dashboard;
 pub mod dashboard_playlist;
@@ -47,6 +50,7 @@ pub mod feed;
 pub mod feed_posts;
 pub mod form;
 pub mod global_config;
+pub mod host_log_sessions;
 pub mod incident_episode_feed;
 pub mod incident_feed;
 pub mod incoming_calls;
@@ -57,6 +61,7 @@ pub mod label_deletes;
 pub mod line_items;
 pub mod linear_pattern;
 pub mod llm_costs;
+pub mod metric_name;
 pub mod metric_type;
 pub mod monitor_fingerprint;
 pub mod monitor_owner_feeds;
@@ -79,6 +84,7 @@ pub mod private_user_invitations;
 pub mod probe_flags;
 pub mod probe_pending_work;
 pub mod project_default_row;
+mod project_plan;
 mod project_records;
 pub mod recommendation;
 pub mod record_entries;
@@ -90,8 +96,10 @@ pub mod resource_defaults;
 pub mod resource_feeds;
 pub mod resource_rules;
 pub mod rule_criteria;
+mod rule_criteria_hooks;
 pub mod rule_matching;
 pub mod rule_patterns;
+pub mod rum_application;
 pub mod rum_pages;
 pub mod rum_saved_views;
 mod rum_session_erasure;
@@ -103,8 +111,10 @@ pub mod runbook_rule;
 pub mod runbook_variable;
 pub mod runner;
 pub mod runner_job;
+pub mod runner_job_timeout;
 pub mod saved_monitor_steps;
 pub mod saved_views;
+pub mod schedules_due;
 pub mod scim_team_locks;
 pub mod security_playbook;
 pub mod security_playbook_steps;
@@ -112,12 +122,14 @@ pub mod service_ai_note;
 pub mod service_references;
 pub mod settings;
 pub mod settings_changes;
+mod settings_checks;
 pub mod slo_owners;
 pub mod state_changes;
 pub mod state_lists;
 pub mod state_order;
 pub mod state_order_guard;
 pub mod status_page_lists;
+mod storage_names;
 pub mod subscriber_messages;
 pub mod subscriber_templates;
 pub mod team_compliance;
@@ -135,9 +147,10 @@ pub mod wave4_defaults_and_checks;
 mod webhook_addresses;
 mod weekly_windows;
 pub mod workflow;
-mod workspace_condition_ids;
+pub mod workspace_condition_ids;
 pub mod workspace_project_auth_token;
 pub mod xcp_ng_events;
+mod xcp_ng_pool_collection;
 
 pub use deps::{
     AiFirstResponderHandoff, AiFirstResponderHandoffRelay, DashboardUrl, HookCache, ModelHookDeps,
@@ -381,6 +394,10 @@ fn telemetry_and_resource_default_hooks(
             )),
         ),
         (
+            "RumApplication",
+            Arc::new(rum_application::RumApplicationHooks),
+        ),
+        (
             "VercelMarketplaceInstallation",
             Arc::new(vercel_marketplace_installation::VercelMarketplaceInstallationHooks),
         ),
@@ -494,7 +511,8 @@ fn telemetry_and_resource_default_hooks(
                     deps.postgres.clone(),
                 )
                 .with_messages(deps.status_page_subscriber_messages.clone())
-                .with_webhook_addresses(deps.webhook_addresses.clone()),
+                .with_webhook_addresses(deps.webhook_addresses.clone())
+                .with_free_plan_limit(deps.free_plan.subscribers),
             ),
         ),
         (
@@ -594,11 +612,16 @@ pub fn register_model_hooks(
         Arc::new(label_deletes::LabelDeleteHooks::new(deps)),
     )?;
     monitor_rules::register_monitor_rule_hooks(registry, deps)?;
+    custom_fields::register(registry)?;
     wave4_defaults_and_checks::register_wave4_hooks(registry, deps)?;
     added_by_hand::register(registry, deps)?;
     registry.register_additional(
         "RumSessionErasureRequest",
         Arc::new(rum_session_erasure::RumSessionErasureRequestHooks),
+    )?;
+    registry.register_additional(
+        "XcpNgPool",
+        Arc::new(xcp_ng_pool_collection::XcpNgPoolCollectionHooks),
     )?;
     resource_defaults::register_subscriber_notification_hooks(registry)?;
     owner_feeds::register_owner_feed_hooks(registry, deps)?;
@@ -607,10 +630,13 @@ pub fn register_model_hooks(
     unique_name::register_unique_name_hooks(registry)?;
     resource_ai_access::hooks::register_resource_ai_access_hooks(registry, deps)?;
     archive_decision::register(registry)?;
+    rum_application::replay_gate::register_replay_gate_hooks(registry, deps)?;
     team_owned_rules::register_team_owned_rule_hooks(registry)?;
     // Each kind's rules, once its feed says how it came; a monitor's own hooks apply its rules.
     resource_rules::register_new_resource_rule_hooks(registry, deps)?;
     activation_milestones::register_activation_milestone_hooks(registry)?;
+    settings_checks::register_settings_checks(registry)?;
+    rule_criteria_hooks::register_rule_criteria_hooks(registry)?;
     Ok(())
 }
 
@@ -750,8 +776,10 @@ mod tests {
         }
         tables.extend(resource_rules::kinds_ruled_on_create().map(|kind| kind.table));
         tables.extend(activation_milestones::ACTIVATION_MILESTONE_HOOK_TABLES);
-        tables.extend(["DatabaseServer", "DatabaseServerEndpoint"]);
+        tables.extend(["DatabaseServer", "DatabaseServerEndpoint", "MessageQueue"]);
         tables.push("RumSessionErasureRequest");
+        tables.extend(settings_checks::checked_tables());
+        tables.extend(rule_criteria_hooks::rule_tables());
         tables.sort_unstable();
         tables.dedup();
         assert_eq!(registry.table_names(), tables);

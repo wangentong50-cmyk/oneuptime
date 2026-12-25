@@ -780,7 +780,7 @@ Windows 和 Samba 主机通常没有 SNMP 代理，因此没有这个功能时�
 
 运行之前需要了解两点：
 
-- 探测器需要允许 ICMP 的运行时。扫描用 `fping` 发送 ping，一个进程处理数千个地址，并像 `ping` 一样给每个地址发送间隔一秒的两个回显请求。当 `fping` 缺失或失败时，扫描改为对每个地址运行一次操作系统的 `ping`，这会占用探测器更多的 CPU。无论哪种方式，探测器容器都需要 `NET_RAW` 能力。OneUptime 自己的部署具备这一能力：`docker-compose.base.yml` 和 Helm 图表的 `probeContainerSecurityContext` 添加了 `NET_RAW`，探测器镜像安装了 `fping` 和 `iputils-ping`。这里失败通常意味着加固过的 Kubernetes `securityContext` 去掉了 `NET_RAW`，或自定义探测器镜像同时漏掉了 `fping` 和 `ping`。这时 ICMP 扫描没有其他可以尝试的方式，因此会失败并给出说明这一点的消息，而不是报告一个空范围。如果 Ping 在中途停止工作，扫描会保留已经确认的主机，并说明该范围没有完全检查。
+- 探测器需要允许 ICMP 的运行时。扫描用 `fping` 发送 ping，一个进程处理数千个地址，并像 `ping` 一样给每个地址发送间隔一秒的两个回显请求。当 `fping` 缺失或失败时，扫描改为对每个地址运行一次操作系统的 `ping`，这会占用探测器更多的 CPU。`fping` 需要 `NET_RAW` 能力；`ping` 需要该能力，或者包含探测器用户的 `net.ipv4.ping_group_range`。OneUptime 自己的部署具备这一能力：`docker-compose.base.yml` 和 Helm 图表的 `probeContainerSecurityContext` 添加了 `NET_RAW`，探测器镜像安装了 `fping` 和 `iputils-ping`。这里失败通常意味着加固过的 Kubernetes `securityContext` 去掉了 `NET_RAW`，或自定义探测器镜像同时漏掉了 `fping` 和 `ping`。这时 ICMP 扫描没有其他可以尝试的方式，因此会失败并给出说明这一点的消息，而不是报告一个空范围。如果 Ping 在中途停止工作，扫描会保留已经确认的主机，并说明该范围没有完全检查。
 - 它找到的所有内容都会作为不带凭据、由探测器轮询的设备导入，从首次轮询起由扫描的探测器 Ping。只要你有了凭据，就可以在设备上、或作为设备或其站点上的配置文件添加，探测器也会开始遍历该设备。
 
 ICMP 扫描只能找到响应 ICMP 回显的主机。丢弃 Ping 的主机（默认设置下的 Windows 主机，以及常见的管理 VLAN）即使响应 SNMP，对它来说也是不可见的。SNMP 扫描涵盖这种情况：当其 Ping 阶段完全没有找到 SNMP 响应者时，它会回头通过 SNMP 询问那些没有响应的地址。所以如果你预期某个范围中有受管设备，而 ICMP 扫描返回为空，请将其**扫描方式**改为 **SNMP**。
@@ -952,7 +952,7 @@ SNMP walk failing 是警报而不是事件，这是有意为之：设备并没�
 
 ## SNMP Trap
 
-轮询会在下一次轮询时发现问题；Trap 能在几秒内发现问题。每个探测器都运行一个 SNMP Trap 接收器，接收 v1、v2c 和 v3 的 Trap 和 Inform，并将它们转发给 OneUptime。它会确认每一个 Inform，这样设备就不会再重发。
+轮询会在下一次轮询时发现问题；Trap 能在几秒内发现问题。每个探测器都运行一个 SNMP Trap 接收器，接收 v1、v2c 和 v3 的 Trap 和 Inform，并将它们转发给 OneUptime。它会确认它接受的每一个 Inform，这样设备就不会再重发。
 
 ```mermaid title="从 Trap 到事件"
 flowchart TB
@@ -978,6 +978,8 @@ flowchart TB
 | `PROBE_SNMP_TRAP_RATE_LIMIT_PER_MINUTE` | 每分钟转发的 Trap 数量，超出部分会被丢弃。 | `300` |
 | `PROBE_SNMP_ENGINE_ID` | 探测器的 SNMPv3 引擎 ID，十六进制（5 到 32 个八位组）。只有在要保留此探测器所替换的接收器的引擎 ID 时才设置。 | 由探测器的 ID 派生 |
 
+这个限制由所有设备共用。用完之后，发送量不到其十分之一的设备，其 Trap 仍会被转发，所有这类设备合计最多再转发同样多的数量，因此一台设备发送过多时，其他设备的 Trap 仍能送达。探测器会丢弃其余的 Trap，并记录丢弃了多少条，以及哪个地址发送得最多。它不会确认被丢弃的 Inform，因此设备会重新发送。
+
 使用主机网络时（[自定义探测器](/docs/probe/custom-probe)页面上的每种部署方式都使用它），探测器在主机自己的地址上接收 Trap。不使用主机网络时，请发布该 UDP 端口，让 Trap 能够到达探测器：
 
 ```bash
@@ -986,7 +988,7 @@ docker run ... -p 162:162/udp oneuptime/probe
 
 在 Docker 之外，低于 1024 的端口需要提升的权限：以该权限运行探测器，或把 `PROBE_SNMP_TRAP_RECEIVER_PORT` 设为高于 1024 的端口，并把设备的 Trap 发送到那里。绑定失败会被记录到日志中，且从不影响轮询。探测器页面会指出它无法打开的端口，探测器每 30 秒重试一次。
 
-`probe-1` 是自托管 OneUptime 用 Docker Compose 运行的探测器，它使用服务器自己的网络，并且没有使用 162 端口的权限。请在 `config.env` 中设置 `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162`，运行 `npm start`，并把设备的 Trap 发送到 1162 端口。`GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` 会关闭它的 Trap 接收器。
+`probe-1` 是自托管 OneUptime 用 Docker Compose 运行的探测器，它使用服务器自己的网络，并在服务器的 162 端口接收 Trap。如果服务器上的其他程序占用了这个端口，请在 `config.env` 中设置 `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162`，运行 `npm start`，并把设备的 Trap 发送到 1162 端口。`GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` 会关闭它的 Trap 接收器。
 
 然后把设备的 Trap 目标指向探测器；例如在 Cisco IOS 上：
 

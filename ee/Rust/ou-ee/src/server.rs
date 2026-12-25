@@ -735,21 +735,20 @@ impl EnterpriseModule for OneUptimeEnterprise {
                 Some(context.database.enterprise_features()),
             ));
         license_store.set_mailer(Some(Arc::clone(&shared_mailer)), &public_url);
-        governance_store.set_mailer(Some(Arc::clone(&shared_mailer)));
+        governance_store.set_mailer(Some(shared_mailer));
 
         let (scim_secret, scim_prev_secret) = self.update_scim_encryption_secret(context.env);
         let scim_state = Arc::new(PgScimApiState {
             license: Arc::clone(license_provider),
             token_signing_key: context.signing_key.clone(),
-            public_url: public_url.clone(),
+            public_url,
             store: Arc::new(
                 PgScimStore::new(
                     context.datastores.postgres.clone(),
                     context.database.service(),
                     billing,
                 )
-                .with_encryption_secrets(scim_secret, scim_prev_secret)
-                .with_mailer(shared_mailer, public_url),
+                .with_encryption_secrets(scim_secret, scim_prev_secret),
             ),
         });
 
@@ -914,6 +913,14 @@ impl EnterpriseModule for OneUptimeEnterprise {
         })
     }
 
+    fn held_product_branding(&self) -> Option<ProductBranding> {
+        let store = self
+            .governance_store
+            .get()
+            .filter(|_| self.is_white_label_allowed())?;
+        Some(store.held_branding()?.product_branding())
+    }
+
     fn product_branding_logo(&self) -> Option<Vec<u8>> {
         let store = self
             .governance_store
@@ -1045,6 +1052,7 @@ impl EnterpriseModule for OneUptimeEnterprise {
                 Arc::clone(governance_store),
                 billing_provider,
             )
+            .with_records(Arc::clone(&deps.service))
             .with_cache(cache)
             .with_clickhouse(datastores.clickhouse.clone())
             .with_semaphore(semaphore)
@@ -1097,7 +1105,10 @@ fn stripe_client(env: &EnvSource) -> Option<Arc<StripeBillingProvider>> {
 }
 
 /// `result`'s value, or nothing, with `what` and why said in the log.
-fn or_logged<T, E: fmt::Display>(result: Result<T, E>, what: &str) -> Option<T> {
+pub(crate) fn or_logged<T, E: fmt::Display>(
+    result: Result<T, E>,
+    what: impl fmt::Display,
+) -> Option<T> {
     match result {
         Ok(value) => Some(value),
         Err(error) => {

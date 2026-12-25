@@ -1,12 +1,14 @@
 //! MCP Streamable HTTP JSON-RPC handlers (`/mcp`, `/mcp/tools`, `/mcp/health`).
 
 use crate::always_ask::{ASKS_IN_EVERY_MODE_REFUSAL_PREFIX, ASKS_IN_EVERY_MODE_SUGGESTION};
+use crate::api_calls::suggestion_for_failure;
 use crate::catalog::{
-    parse_toolsets_param, unknown_toolsets_message, McpToolAccess, McpToolDescriptor,
-    McpToolFailure, ToolCallRefusal, AVAILABLE_TOOLSETS, CALL_READ_TOOL_NAME,
+    McpToolAccess, McpToolDescriptor, McpToolFailure, ToolCallRefusal, CALL_READ_TOOL_NAME,
     NOT_OFFERED_YET_SUGGESTION,
 };
+use crate::helper_tools::{is_helper_tool, run_helper_tool};
 use crate::sdk_schema;
+use crate::toolsets::{parse_toolsets_param, unknown_toolsets_message, AVAILABLE_TOOLSETS};
 use axum::body::Body;
 use axum::extract::{RawQuery, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderName, StatusCode};
@@ -422,7 +424,12 @@ async fn dispatch_jsonrpc_request(
                 .unwrap_or_default();
             match call_tool(state, name, &arguments, explicit_toolsets, cred).await {
                 Ok(result) => jsonrpc_ok(id, result),
-                Err(message) => jsonrpc_error(id, JSONRPC_METHOD_NOT_FOUND, &message),
+                // As the SDK Node uses words its own errors (`McpError`).
+                Err(message) => jsonrpc_error(
+                    id,
+                    JSONRPC_METHOD_NOT_FOUND,
+                    &format!("MCP error {JSONRPC_METHOD_NOT_FOUND}: {message}"),
+                ),
             }
         }
         _ => jsonrpc_ok(id, json!({})),
@@ -457,12 +464,14 @@ fn count_tool_call(
     answered: &Result<Value, String>,
     started: Instant,
 ) {
-    let is_known = !matches!(
-        state
-            .catalog
-            .resolve_callable_tool(name, None, state.write_policy),
-        Err(ToolCallRefusal::Unknown { .. })
-    );
+    let called = state
+        .catalog
+        .resolve_callable_tool(name, None, state.write_policy);
+    let name = match &called {
+        Ok(tool) => tool.name.as_str(),
+        Err(ToolCallRefusal::Unknown { .. }) => "unknown",
+        Err(_) => name,
+    };
     let outcome = match answered {
         Ok(result) if result.get("isError").and_then(Value::as_bool) == Some(true) => "refused",
         Ok(_) => "success",
@@ -472,10 +481,7 @@ fn count_tool_call(
         &automation::MCP_TOOL_CALL_COUNT,
         &automation::MCP_TOOL_CALL_DURATION,
         started.elapsed().as_secs_f64() * 1000.0,
-        &[
-            ("mcp.tool.name", if is_known { name } else { "unknown" }),
-            ("outcome", outcome),
-        ],
+        &[("mcp.tool.name", name), ("outcome", outcome)],
     );
 }
 
@@ -548,10 +554,17 @@ async fn call_tool_uncounted(
     {
         return Ok(tool_error_result(name, state.write_policy.refusal(), None));
     }
-    let result = state
-        .backend
-        .execute_tool_reporting_status(&state.catalog, tool, arguments, &ctx)
-        .await;
+    let result = if is_helper_tool(&tool.name) {
+        let callable = state
+            .catalog
+            .callable_tools(explicit_toolsets, state.write_policy);
+        run_helper_tool(&callable, &tool.name, arguments)
+    } else {
+        state
+            .backend
+            .execute_tool_reporting_status(tool, arguments, &ctx)
+            .await
+    };
     state
         .record_audit_async(McpAuditEntry {
             timestamp: Utc::now(),
@@ -570,18 +583,11 @@ async fn call_tool_uncounted(
             let asks = is_asks_in_every_mode_failure(&failure.message);
             let suggestion = if asks {
                 Some(ASKS_IN_EVERY_MODE_SUGGESTION)
-            } else if tool.is_analytics {
-                // A filter to write again, or what the status the API answered with means.
-                crate::telemetry_tools::suggestion_for_failure(&failure, ctx.is_oauth)
             } else if crate::docs_tools::is_docs_tool(&tool.name) {
                 // The docs this server could not read are read where OneUptime publishes them.
                 Some(crate::docs_tools::NO_DOCS_SUGGESTION)
             } else {
-                // What a refusal's status code means (`buildErrorResult`'s
-                // `getSuggestionForStatusCode`, for every `OneUptimeApiError`).
-                failure.status_code.map(|status| {
-                    crate::telemetry_tools::suggestion_for_status(status, ctx.is_oauth)
-                })
+                suggestion_for_failure(&failure, ctx.is_oauth)
             };
             api_error_result(name, &failure, suggestion)
         }

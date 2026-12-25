@@ -1873,7 +1873,9 @@ async fn exhaustive_service_in_memory_operators_hooks_errors_and_sqlx_binding(
             compiled: dummy_compiled.clone(),
             row: Map::new(),
             m2m_writes: vec![],
+            updates: vec![],
             job: None,
+            limits: vec![],
         })
         .await
         .is_err());
@@ -1885,6 +1887,8 @@ async fn exhaustive_service_in_memory_operators_hooks_errors_and_sqlx_binding(
             patch: Map::new(),
             m2m_replacements: vec![],
             list_changes: None,
+            job: None,
+            writes: vec![],
             props: root.clone(),
         })
         .await
@@ -1896,6 +1900,7 @@ async fn exhaustive_service_in_memory_operators_hooks_errors_and_sqlx_binding(
             branches: vec![],
             hard_delete: false,
             props: root.clone(),
+            jobs: vec![],
         })
         .await
         .is_err());
@@ -2886,7 +2891,8 @@ fn a_tenant_relation_names_the_request_project_or_is_refused(
             "The project relation does not belong to this project.".to_string()
         ))
     );
-    for sent in [json!({ "_id": P1 }), json!(P1), Value::Null] {
+    let in_words = json!("Example project");
+    for sent in [json!({ "_id": P1 }), json!(P1), Value::Null, in_words] {
         let mut data = Map::from_iter([("project".to_string(), sent)]);
         enforce_tenant_relation_matches_scalar(products, &mut data, &person)?;
         assert!(data.is_empty());
@@ -3034,6 +3040,37 @@ fn rows_owned_through_another_are_weighed_as_the_sql_weighs_them(
     assert!(!reached(&row_of(json!({})), &in_project));
     assert!(reached(&naming(Value::Null), &pred(Some(&project), true)?));
     assert!(reached(&row_of(json!({})), &pred(Some(&project), true)?));
+    Ok(())
+}
+
+/// A host's load above twice its cores: twice exactly is not above it, and a host whose load or
+/// cores nobody told is not either.
+#[test]
+fn a_column_is_compared_with_another_of_its_row_times_a_factor(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let above_twice = ScopePredicate::AboveOtherColumnTimes {
+        column: "latestLoadAverage15m".into(),
+        other: "cpuCores".into(),
+        times: 2.0,
+    };
+    let state = InMemoryState::default();
+    let reached = |row: Value| eval_scope_pred(&state, &row_of(row), &above_twice);
+    assert!(reached(
+        json!({ "latestLoadAverage15m": 8.01, "cpuCores": 4 })
+    ));
+    assert!(!reached(
+        json!({ "latestLoadAverage15m": 8, "cpuCores": 4 })
+    ));
+    assert!(!reached(
+        json!({ "latestLoadAverage15m": 8, "cpuCores": null })
+    ));
+    assert!(!reached(json!({ "cpuCores": 4 })));
+
+    let mut binder = crate::query::ParamBinder::new();
+    let sql = above_twice.compile("t0", &mut binder)?;
+    let compared = r#"(t0."latestLoadAverage15m" > $1::float8 * t0."cpuCores")"#;
+    assert_eq!(sql, compared);
+    assert_eq!(binder.into_params(), [crate::query::SqlParam::F64(2.0)]);
     Ok(())
 }
 
@@ -3641,6 +3678,8 @@ async fn required_fields_validation_returns_400_naming_missing_column(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let exec = Arc::new(InMemoryPgExecutor::new());
     exec.set_enforce_required_fields(true);
+    let state = json!({ "_id": U1, "projectId": P1 });
+    exec.seed_row("IncidentState", row_of(state));
     let svc = PgService::new(exec, PgServiceConfig::default());
     let label = find_pg_table("Label").ok_or("Label")?;
     // Label requires projectId, name, color (slug is auto-generated).
@@ -3663,6 +3702,31 @@ async fn required_fields_validation_returns_400_naming_missing_column(
         other => return Err(format!("expected BadData, got {other:?}").into()),
     }
 
+    // A field is told by its title, as the form shows it, and of several the form's first.
+    for (table, given, words) in [
+        (
+            "Incident",
+            json!({ "projectId": P1, "title": "Checkout is down", "currentIncidentStateId": U1 }),
+            "incidentSeverityId is required. Fill in Incident Severity ID, then try again.",
+        ),
+        (
+            "Incident",
+            json!({ "projectId": P1 }),
+            "title is required. Fill in Title, then try again.",
+        ),
+        (
+            "IncidentReminderRule",
+            json!({ "projectId": P1, "name": "Every hour" }),
+            "reminderIntervalInMinutes is required. Fill in Reminder Interval (Minutes), then try again.",
+        ),
+    ] {
+        let table = find_pg_table(table).ok_or(table)?;
+        let refused = svc
+            .create(table, row_of(given), &InteractionProps::root(), Vec::new())
+            .await;
+        assert_eq!(refused.err(), Some(DbError::BadData(words.to_owned())));
+    }
+
     // Explicit null on a column with a SQL default is stripped rather than failing.
     let mut monitor_row = row_of(json!({
         "projectId": P1,
@@ -3674,6 +3738,30 @@ async fn required_fields_validation_returns_400_naming_missing_column(
     let monitor = find_pg_table("Monitor").ok_or("Monitor")?;
     check_required_fields(monitor, &mut monitor_row, &InteractionProps::root())?;
     assert!(!monitor_row.contains_key("disableActiveMonitoring"));
+
+    // What the database lets be empty, and lists of records, are asked for of callers only.
+    let caller = InteractionProps::for_user(U1, Some(P1));
+    let said = |refusal: Result<(), DbError>| refusal.err().map(|error| error.to_string());
+    let person = find_pg_table("OnCallDutyPolicyEscalationRuleUser").ok_or("rule user")?;
+    let mut row = row_of(json!({
+        "projectId": P1,
+        "onCallDutyPolicyId": U1,
+        "onCallDutyPolicyEscalationRuleId": U1,
+    }));
+    check_required_fields(person, &mut row, &InteractionProps::root())?;
+    assert_eq!(
+        said(check_required_fields(person, &mut row, &caller)).as_deref(),
+        Some("userId is required. Fill in User ID, then try again.")
+    );
+    let link_rule = find_pg_table("NetworkDeviceLinkRule").ok_or("link rule")?;
+    let mut lists = row_of(json!({ "childDeviceLabels": [], "parentDeviceLabels": null }));
+    check_required_lists(link_rule, &lists, &InteractionProps::root())?;
+    assert_eq!(
+        said(check_required_lists(link_rule, &lists, &caller)).as_deref(),
+        Some("parentDeviceLabels is required. Fill in Parent Device Labels, then try again.")
+    );
+    lists.insert("parentDeviceLabels".to_string(), json!([]));
+    check_required_lists(link_rule, &lists, &caller)?;
     Ok(())
 }
 
@@ -4277,5 +4365,32 @@ async fn multi_tenant_count_by_group_enforces_kept_columns_per_tenant(
     assert_eq!(kept_branches.len(), 1);
     assert_eq!(kept_branches[0].query["projectId"], json!(P2));
 
+    Ok(())
+}
+
+#[test]
+fn many_entries_of_a_list_are_read_in_a_time_in_line_with_their_number(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let incident = find_table("Incident").ok_or("Incident")?;
+    let ids = ou_testkit::very_many_ids();
+    let (first, others) = ids.split_first().ok_or("no ids")?;
+    let twice = [others, &[others[0].clone()]].concat();
+    let body = json!({
+        "addToList": { "labels": twice },
+        "removeFromList": { "labels": [first] },
+    });
+    let changes = parse_list_changes(incident, body.as_object().ok_or("body")?, None)?;
+    let changes = changes.ok_or("changes")?;
+    let labels = &changes["labels"];
+    assert_eq!(labels.add.len(), others.len());
+    assert_eq!(labels.remove.len(), 1);
+
+    let body = json!({ "addToList": { "labels": [first] }, "removeFromList": { "labels": ids } });
+    let refused = parse_list_changes(incident, body.as_object().ok_or("body")?, None);
+    let message = refused.err().ok_or("taken")?.to_string();
+    assert!(
+        message.contains("is both added to labels and taken off it"),
+        "{message}"
+    );
     Ok(())
 }

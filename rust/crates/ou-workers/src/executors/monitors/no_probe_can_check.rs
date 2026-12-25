@@ -1,14 +1,15 @@
-//! `Monitor:SayWhetherAProbeCanCheck`: a synthetic monitor that none of its probes can check says
-//! so on its page (`Monitor.noProbeCanCheckReason`), and its owners are told once when that starts
-//! and once when it ends (#16934).
+//! `Monitor:SayWhetherAProbeCanCheck`: a monitor that none of its probes can check says so on its
+//! page (`Monitor.noProbeCanCheckReason`), and its owners are told once when that starts and once
+//! when it ends (#16934).
 //!
 //! A probe whose browser runner is missing, or does not answer, asks for no synthetic monitor, so
 //! its monitors keep the status they last had. The server that hears such a probe check in, or
-//! hands a monitor out again, queues this job with the monitors it is about.
+//! hands a monitor out again, queues this job with the monitors it is about. A probe that cannot
+//! ping, and hears nothing of a host otherwise, reports that: what judges its checks queues it.
 
-use super::owner_notices::{tell_owners, Notice, ToldMonitor};
+use super::owner_notices::{probes_status_email, requests, send, Notice, ToldMonitor};
 use crate::cron::{HandlerError, WorkerJobContext};
-use crate::executors::owner_notifications::{build_whatsapp_payload, render_safe_markdown};
+use crate::executors::owner_notifications::build_whatsapp_payload;
 use crate::executors::support::{failed, ExecutorDeps};
 use crate::queues::QueueName;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -38,7 +39,13 @@ pub fn no_probe_can_check_job(
     }))
 }
 
-/// The job for monitors that said no probe can check them and that a probe was just handed.
+/// The job for a monitor that is checked with a ping, when none of its probes can send one, or
+/// say otherwise whether its host is up, for `reason`.
+pub fn no_probe_can_ping_job(monitor_id: Uuid, reason: &str) -> EnqueueJob {
+    job(json!({ "monitorIds": [monitor_id], "reason": reason }))
+}
+
+/// The job for monitors that said no probe can check them and that a probe checks again.
 pub fn checked_again_job(monitor_ids: &[Uuid]) -> EnqueueJob {
     job(json!({ "monitorIds": monitor_ids }))
 }
@@ -79,16 +86,18 @@ pub(super) async fn say_whether_a_probe_can_check(
         if ctx.deadline.has_passed() {
             break;
         }
+        // The same goes for one whose owners cannot be read now: once it has said its reason, no
+        // check-in names it again.
+        let notices = requests(deps, monitor_id, |monitor| notice(monitor, reason))
+            .await
+            .map_err(failed)?;
         let has_changed = match reason {
             Some(reason) => start_saying(deps, monitor_id, reason, as_of).await?,
             None => write_reason(deps, monitor_id, "NotNull", None).await?,
         };
         if has_changed {
             changed += 1;
-            tell_owners(deps, NO_PROBE_CAN_CHECK_JOB_NAME, monitor_id, |monitor| {
-                notice(monitor, reason)
-            })
-            .await;
+            send(deps, NO_PROBE_CAN_CHECK_JOB_NAME, monitor_id, &notices).await;
         }
     }
     Ok(changed)
@@ -152,25 +161,8 @@ async fn write_reason(
 
 /// Says that no probe can check the monitor, for `reason`, or that one checks it again.
 fn notice(monitor: &ToldMonitor, reason: Option<&str>) -> Notice {
-    let words = Words::of(&monitor.name, reason, &monitor.link);
-    let description = render_safe_markdown(&monitor.description);
-    let mut vars = Map::new();
-    for (key, value) in [
-        ("title", words.sentence.as_str()),
-        ("monitorName", &monitor.name),
-        ("currentStatus", &words.probe_status),
-        ("projectName", &monitor.project_name),
-        ("monitorDescription", &description),
-        ("monitorViewLink", &monitor.link),
-        ("monitorDestination", ""),
-        ("requestType", ""),
-        ("monitorType", &monitor.monitor_type),
-    ] {
-        vars.insert(key.to_string(), json!(value));
-    }
-    if monitor.has_owners {
-        vars.insert("isOwner".to_string(), json!("true"));
-    }
+    let words = Words::of(monitor, reason);
+    let vars = probes_status_email(monitor, &words.sentence, &words.probe_status);
     Notice {
         subject: words.subject,
         sentence: words.sentence,
@@ -194,16 +186,21 @@ struct Words {
 }
 
 impl Words {
-    fn of(name: &str, reason: Option<&str>, link: &str) -> Self {
-        let monitor = ("monitor_name", name.to_string());
-        let link = ("monitor_link", link.to_string());
+    fn of(told: &ToldMonitor, reason: Option<&str>) -> Self {
+        let name = &told.name;
+        let monitor = ("monitor_name", name.clone());
+        let link = ("monitor_link", told.link.clone());
+        let obstacle = match told.monitor_type.as_str() {
+            "Ping" | "IP" => "Its probes cannot send pings.",
+            _ => "No browser to check it in.",
+        };
         match reason {
             Some(reason) => Self {
                 subject: format!("[Monitor Not Checked] {name}"),
                 sentence: format!(
                     "No probe can check the monitor {name}, so its status is the last one recorded."
                 ),
-                probe_status: format!("No browser to check it in. {reason}"),
+                probe_status: format!("{obstacle} {reason}"),
                 whatsapp: WhatsAppTemplateId::MonitorNoProbesMonitoringNotification,
                 whatsapp_values: vec![monitor, link],
             },

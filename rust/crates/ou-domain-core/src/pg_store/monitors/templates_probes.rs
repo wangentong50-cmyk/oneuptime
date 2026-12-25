@@ -167,11 +167,26 @@ impl PgCoreStore {
             "clearTemplateSettings": change.settings.clear_template_settings,
             "deleteTemplateWhenDone": change.settings.delete_template_when_done,
         });
-        let results_json = json!({
+        let mut results_json = json!({
             "processedCount": change.results.len(),
             "lines": change.results,
             "isTemplateDeleted": change.is_template_deleted,
         });
+        if let Some(linked) = change.template_still_linked_count {
+            results_json["templateStillLinkedCount"] = json!(linked);
+        }
+        if let Some(reason) = &change.template_delete_error {
+            results_json["templateDeleteError"] = json!(reason);
+        }
+        if change.is_auto_import_rule_pointed {
+            results_json["isAutoImportRulePointed"] = json!(true);
+        }
+        if let Some(left) = change.auto_import_rule_monitors_left_count {
+            results_json["autoImportRuleMonitorsLeftCount"] = json!(left);
+        }
+        if let Some(reason) = &change.auto_import_rule_error {
+            results_json["autoImportRuleError"] = json!(reason);
+        }
         let progress_json = change.progress.clone().unwrap_or_else(|| {
             json!({
                 "total": change.target_monitor_ids.len(),

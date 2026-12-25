@@ -20,9 +20,11 @@
 //!
 //! Each add, edit and delete is told in the policy's feed and channels. The rosters of the
 //! schedules the person away is in are then worked out again at once, and whoever comes on
-//! call, or is no longer, is told as at a hand-off ([`ScheduleChangeTellerRelay`]).
+//! call, or is no longer, is told as at a hand-off ([`ScheduleChangeTellerRelay`]). Whoever saves
+//! waits for no provider: neither for the chats nor for the people's emails.
 
 use super::lifecycle::TimelineStateLock;
+use super::records::or_logged;
 use super::{columns, id_of, moment_of, refuse, table, IncidentsHookDeps};
 use crate::node_dates::{dates_in_timezones, prefers_twelve_hour};
 use crate::pg::PgOnCallStore;
@@ -46,6 +48,7 @@ use ou_model_hooks::feed::{
     ON_CALL_DUTY_POLICY_FEED,
 };
 use ou_model_hooks::DashboardUrl;
+use ou_workers::notices_on_their_way;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -287,12 +290,12 @@ impl UserOverrideHooks {
     }
 
     /// Posts an override's line to its policy's channels, opened by `author`: `say` is handed
-    /// the line as each workspace names its people.
+    /// the line as each workspace names its people. The write waits for no workspace.
     async fn post_line(
         &self,
         entry: &OverrideBefore,
         author: Option<&str>,
-        say: impl Fn(&OverrideLine<'_>, MomentText<'_>) -> MarkdownText + Send + Sync,
+        say: impl Fn(&OverrideLine<'_>, MomentText<'_>) -> MarkdownText + Send + Sync + 'static,
     ) {
         let (Some(teller), Some(pool)) = (self.teller.get(), &self.pool) else {
             return;
@@ -316,19 +319,18 @@ impl UserOverrideHooks {
             Some(cover) => self.cover_not_joined(&entry.project_id, cover).await,
             None => None,
         };
-        teller
-            .channels()
-            .post_line(
-                pool,
-                PolicyLine {
-                    project_id,
-                    policy_id,
-                    kind: WorkspaceUpdateKind::Overrides,
-                    people: &people,
-                    author: author.and_then(id),
-                },
-                Utc::now(),
-                |names, moment| {
+        let (channels, pool, now) = (teller.channels().clone(), pool.clone(), Utc::now());
+        let (author, from, until) = (author.and_then(id), entry.starts_at, entry.ends_at);
+        notices_on_their_way::start_in_turn(policy_id, async move {
+            let line = PolicyLine {
+                project_id,
+                policy_id,
+                kind: WorkspaceUpdateKind::Overrides,
+                people: &people,
+                author,
+            };
+            channels
+                .post_line(&pool, line, now, |names, moment| {
                     let Some(person) = names.first() else {
                         return MarkdownText::default();
                     };
@@ -337,13 +339,13 @@ impl UserOverrideHooks {
                         person,
                         cover: names.get(1),
                         cover_not_joined,
-                        from: entry.starts_at,
-                        until: entry.ends_at,
+                        from,
+                        until,
                     };
                     say(&line, moment)
-                },
-            )
-            .await;
+                })
+                .await;
+        });
     }
 
     /// A person, as the policy's feed names them.
@@ -798,13 +800,16 @@ impl ModelHooks for UserOverrideHooks {
         let read = columns(&BEFORE_COLUMNS);
         let mut named = before.rows.clone();
         for id in updated_ids {
-            let Some(after) = ctx
+            let after = ctx
                 .service
                 .find_one_by_id(ctx.table, *id, Some(&read), &InteractionProps::root())
-                .await?
-                .as_ref()
-                .and_then(before_of)
-            else {
+                .await;
+            let after = or_logged(
+                after,
+                None,
+                "An edited user override could not be read again, so its policy is not told what changed",
+            );
+            let Some(after) = after.as_ref().and_then(before_of) else {
                 continue;
             };
             if let Some(was) = before.rows.iter().find(|entry| entry.id == *id) {

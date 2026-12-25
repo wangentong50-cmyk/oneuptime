@@ -36,7 +36,7 @@ Eine Richtlinie alarmiert niemanden, bis etwas sie ausführt. Jeder Vorfall, jed
 | --- | --- | --- |
 | Der Datensatz selbst | Das Feld **Bereitschaftsrichtlinie** beim Erstellen eines Vorfalls oder einer Warnung, eine Vorfallvorlage oder der eingeklappte Bereich **Bereitschaft** in den Kriterien eines Monitors | [Einen Vorfall melden](/docs/incidents/declaring-incidents) |
 | Bereitschaftsregeln | **Vorfälle → Regeln → Bereitschaftsregeln** und **Warnungen → Regeln → Bereitschaftsregeln** fügen die Richtlinien jeder passenden Regel hinzu | [Bereitschaftsregeln für Vorfälle](/docs/incidents/settings#bereitschaftsregeln-für-vorfälle) |
-| Gruppierungsregeln | Eine Gruppierungsregel führt ihre Richtlinien aus, wenn sie eine Episode eröffnet | [Warnungsepisoden & Gruppierungsregeln](/docs/alerts/episodes) |
+| Gruppierungsregeln | Eine Gruppierungsregel führt ihre Richtlinien aus, wenn sie eine Episode eröffnet oder wieder öffnet | [Warnungsepisoden & Gruppierungsregeln](/docs/alerts/episodes) |
 | Von Hand | **Bereitschaftsdienst-Richtlinie ausführen**, im Menü **Aktionen** eines Feeds oder an einer Slack- oder Microsoft-Teams-Nachricht | [Der Vorfall-Feed](/docs/incidents/notes-owners-and-feed#der-vorfall-feed) |
 | Chat und Workflows | `/oneuptime page` in Slack oder Microsoft Teams und der Schritt **Page an On-Call Policy** eines Workflows | [Paging](/docs/workflows/components#paging) |
 
@@ -167,6 +167,7 @@ Jede Zeile zeigt, was den Lauf ausgelöst hat, wann, seinen **Status** und wer i
 Archivieren stellt eine Richtlinie außer Dienst und behält alles: Öffnen Sie die **Einstellungen** der Richtlinie und klicken Sie auf ihrer Archivkarte auf **Archivieren**, oder wählen Sie Richtlinien in der Liste aus und wählen Sie **Archivieren**.
 
 - Eine archivierte Richtlinie alarmiert niemanden. Vorfälle und Warnungen, die sie verwenden, überspringen sie, und ein Lauf, der noch eskaliert, endet bei seinem nächsten Schritt.
+- Niemand hat für sie Bereitschaft. Die Personen, die sie alarmiert hat, erhalten keine Nachrichten über ihre Schichten für sie, **Bereitschaft → Einsatzbereitschaft** lässt alle weg, die keine andere Richtlinie alarmiert, und ihre [Bereitschaftszeit](/docs/on-call/readiness#bereitschaftszeit-des-benutzers) für sie endet. All das beginnt wieder, sobald sie aus dem Archiv geholt ist.
 - Regeln, Vorlagen, Budgets und Monitorkriterien, die sie haben, behalten sie. Zu weiteren lässt sie sich erst hinzufügen, wenn sie aus dem Archiv geholt ist.
 - Sie verlässt die Liste **Bereitschaftsrichtlinien** und landet unter **Bereitschaft → Erweitert → Archivierte Richtlinien**, wo **Aus dem Archiv holen** sie wieder in Dienst stellt. Sie behält ihren Namen: Wer eine neue Richtlinie mit diesem Namen anlegen will, wird aufgefordert, stattdessen diese aus dem Archiv zu holen.
 

@@ -9,11 +9,11 @@ use ou_sandbox::js::value::number_to_js_string;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
+use crate::api_calls::credential_headers;
 use crate::caller::{
     encode_uri_component, refusal, resolve_caller, status_of, ToolCaller, ToolFamily,
 };
 use crate::catalog::{not_run_message, McpToolFailure, ToolExecutionContext};
-use crate::telemetry_tools::credential_headers;
 use crate::workflow_runs::WorkflowRunAsk;
 
 /// `record_deployment`: records a deployment or change marker (`handleRecordDeployment`).
@@ -342,7 +342,7 @@ impl ClosedLoopTools<'_> {
                 &RUNBOOK_EXECUTE_PERMISSIONS,
             )
         {
-            return Err(refusal(422, RUNBOOK_RUN_REFUSED_MESSAGE));
+            return Err(refusal(403, RUNBOOK_RUN_REFUSED_MESSAGE));
         }
 
         // The runbook, read as OneUptime: one of another project is not found.
@@ -418,7 +418,7 @@ impl ClosedLoopTools<'_> {
             .await
             .map_err(|error| redacted_refusal(500, &error))?;
         if !answer.is_success() {
-            return Err(redacted_refusal(answer.status, &answer.error_message()));
+            return Err(route_refusal(&answer));
         }
         let execution_id = answer.body["runbookExecutionId"].clone();
         let status = answer.body["status"]

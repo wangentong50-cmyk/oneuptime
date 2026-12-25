@@ -5,11 +5,14 @@
 
 mod behind;
 mod deserializer;
+mod tables;
 #[cfg(test)]
 mod tests;
 mod wal_flush;
 
+pub use behind::RowsLeft;
 pub use deserializer::*;
+pub use tables::ReleaseTables;
 pub use wal_flush::*;
 
 use crate::read_refusals::{
@@ -18,6 +21,7 @@ use crate::read_refusals::{
 use crate::settings::{ClickHouseInsertSettings, InsertCompression, QuerySettings};
 use crate::statement::{bare_identifier, Statement};
 use crate::telemetry_writer::TelemetryWriterClient;
+use crate::tls::words;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use ou_config::{ClickHouseReadEndpoint, ConfigWarning, EnvSource};
@@ -96,7 +100,9 @@ impl From<reqwest::Error> for ClickHouseError {
         // With its causes: on its own it says that the request failed, and not
         // that the connection was refused, or the host name not found.
         let causes = std::iter::successors(std::error::Error::source(&err), |cause| cause.source());
-        let said = causes.fold(err.to_string(), |said, cause| format!("{said}: {cause}"));
+        let said = causes.fold(err.to_string(), |said, cause| {
+            format!("{said}: {}", words(cause))
+        });
         if err.is_timeout() {
             Self::Timeout(said)
         } else {
@@ -626,6 +632,8 @@ impl JsonRowStream {
     /// started, or a line that is no row, is an error: the rows before it
     /// are not the whole answer.
     pub async fn next_row(&mut self) -> Result<Option<Value>, ClickHouseError> {
+        // Thousands of rows may be there at once: whoever reads them lets others have their turn.
+        tokio::task::coop::consume_budget().await;
         let row = self.read_row().await;
         row.map_err(|error| self.bounds.told(error))
     }
@@ -786,8 +794,7 @@ pub(super) fn compress_insert_body(
     }
 }
 
-/// Process-shared observer invoked whenever ClickHouse accepts a `JSONEachRow` insert
-/// (`TelemetryMilestones`, #14805).
+/// Told of rows once ClickHouse has taken them: their table, and the rows as `JSONEachRow`.
 pub type ClickHouseInsertObserver = Arc<dyn Fn(&str, &[u8]) + Send + Sync>;
 
 /// Async ClickHouse HTTP client supporting parameterized `Statement` execution,
@@ -804,11 +811,15 @@ pub struct ClickHouseClient {
     pub(super) insert_turns: Arc<Semaphore>,
     // The telemetry writers the write-ahead log is delivered through, if any.
     pub(super) writer: Option<Arc<TelemetryWriterClient>>,
-    // Optional callback notified once ClickHouse accepts a `JSONEachRow` batch (used for
-    // per-project activation milestones, `TelemetryMilestones.ts`, #14805).
+    // Told of all rows this client inserts.
     pub(super) insert_observer: Arc<OnceLock<ClickHouseInsertObserver>>,
+    // Told of telemetry somebody sent (used for per-project activation milestones,
+    // `TelemetryMilestones.ts`, #14805).
+    pub(super) received_observer: Arc<OnceLock<ClickHouseInsertObserver>>,
     // The rows kept to be written behind whoever made them, if this client does so.
     behind: Option<Arc<behind::RowsBehind>>,
+    // Whether the tables are this release's: nothing is written to them, or read, until they are.
+    tables: ReleaseTables,
 }
 
 impl std::fmt::Debug for ClickHouseClient {
@@ -916,18 +927,34 @@ impl ClickHouseClient {
             insert_turns: Arc::new(Semaphore::new(ingest_max_open)),
             writer: None,
             insert_observer: Arc::new(OnceLock::new()),
+            received_observer: Arc::new(OnceLock::new()),
             behind: None,
+            tables: ReleaseTables::default(),
         })
     }
 
-    /// Registers a process-shared observer invoked whenever ClickHouse accepts a `JSONEachRow`
-    /// insert (`TelemetryMilestones`, #14805). Shared across all clones of this client.
+    /// Registers the observer told of every `JSONEachRow` insert ClickHouse has taken. Shared
+    /// across all clones of this client.
     pub fn set_insert_observer(&self, observer: ClickHouseInsertObserver) -> bool {
         self.insert_observer.set(observer).is_ok()
     }
 
     pub(super) fn notify_insert_accepted(&self, table: &str, ndjson_bytes: &[u8]) {
         if let Some(observer) = self.insert_observer.get() {
+            observer(table, ndjson_bytes);
+        }
+    }
+
+    /// Registers the observer told of telemetry somebody sent once ClickHouse has taken it: what
+    /// a write-ahead log drains ([`Self::flush_wal_with_observer`]) and what
+    /// [`Self::insert_received_telemetry`] inserts. It is not told of what OneUptime measures
+    /// itself, which any other insert writes. Shared across all clones of this client.
+    pub fn set_received_telemetry_observer(&self, observer: ClickHouseInsertObserver) -> bool {
+        self.received_observer.set(observer).is_ok()
+    }
+
+    pub(super) fn note_received_telemetry(&self, table: &str, ndjson_bytes: &[u8]) {
+        if let Some(observer) = self.received_observer.get() {
             observer(table, ndjson_bytes);
         }
     }
@@ -944,21 +971,27 @@ impl ClickHouseClient {
     /// A client of the same server that waits `timeout` for each answer: a
     /// distributed DDL (`RENAME`, `DROP ... ON CLUSTER`) outlasts a query.
     pub fn with_request_timeout(&self, timeout: Duration) -> Result<Self, ClickHouseError> {
-        Self::new(ClickHouseConfig {
+        let client = Self::new(ClickHouseConfig {
             request_timeout: timeout,
             ..self.config.clone()
-        })
+        })?;
+        Ok(client.needing(self.tables.clone()))
     }
 
-    /// This client's turn for a request other than an insert, waiting while
+    /// This client's turn to send `sql`, which is no insert, waiting while
     /// `max_open_connections` are open.
-    pub(super) async fn request_turn(&self) -> Result<OwnedSemaphorePermit, ClickHouseError> {
+    pub(super) async fn request_turn(
+        &self,
+        sql: &str,
+    ) -> Result<OwnedSemaphorePermit, ClickHouseError> {
+        self.may_run(sql)?;
         next_turn(&self.request_turns).await
     }
 
     /// This client's turn for an insert, waiting while
     /// `ingest_max_open_connections` are open.
     pub(super) async fn insert_turn(&self) -> Result<OwnedSemaphorePermit, ClickHouseError> {
+        self.may_insert()?;
         next_turn(&self.insert_turns).await
     }
 
@@ -1116,7 +1149,7 @@ impl ClickHouseClient {
         let op = db_metrics::summarize_sql_operation(sql);
         let started = Instant::now();
         let result = async {
-            let _turn = self.request_turn().await?;
+            let _turn = self.request_turn(sql).await?;
             let mut req = self
                 .statement_post(path, sql)
                 .query(&self.config.statement_settings);
@@ -1304,7 +1337,7 @@ impl ClickHouseClient {
         let op = db_metrics::summarize_sql_operation(&statement.sql);
         let started = Instant::now();
         let result = async {
-            let turn = self.request_turn().await?;
+            let turn = self.request_turn(&statement.sql).await?;
             let response = self
                 .statement_request(statement, settings, Some("JSONEachRow"), &[])
                 .send()
@@ -1408,7 +1441,7 @@ impl ClickHouseClient {
         let op = db_metrics::summarize_sql_operation(&statement.sql);
         let started = Instant::now();
         let result = async {
-            let _turn = self.request_turn().await?;
+            let _turn = self.request_turn(&statement.sql).await?;
             let request = self.statement_request(statement, settings, format, extra_http_params);
             let response = request.send().outside().await.map_err(no_answer)?;
             whole_answer(response).outside().await
@@ -1447,7 +1480,7 @@ impl ClickHouseClient {
         let op = db_metrics::summarize_sql_operation(clean);
         let started = Instant::now();
         let text_res = async {
-            let _turn = self.request_turn().await?;
+            let _turn = self.request_turn(&query).await?;
             let response = self
                 .statement_post("/", &query)
                 .query(&[
@@ -1495,7 +1528,7 @@ impl ClickHouseClient {
         let op = db_metrics::summarize_sql_operation(sql);
         let started = Instant::now();
         let result = async {
-            let _turn = self.request_turn().await?;
+            let _turn = self.request_turn(sql).await?;
             let resp = self
                 .statement_post("/", sql)
                 .query(&pairs)
@@ -1531,6 +1564,18 @@ impl ClickHouseClient {
             &self.config.insert_settings,
         )
         .await
+    }
+
+    /// [`Self::insert_json_each_row_bytes`] of telemetry somebody sent to OneUptime, by an ingest
+    /// path that does not keep it in a write-ahead log first.
+    pub async fn insert_received_telemetry(
+        &self,
+        table: &str,
+        ndjson_bytes: &[u8],
+    ) -> Result<(), ClickHouseError> {
+        self.insert_json_each_row_bytes(table, ndjson_bytes).await?;
+        self.note_received_telemetry(table, ndjson_bytes);
+        Ok(())
     }
 
     /// Inserts gzip-compressed `JSONEachRow` payload bytes into `table` with explicit
@@ -1576,7 +1621,6 @@ impl ClickHouseClient {
                 telemetry_ingest::PERSISTED_BYTES.add(ndjson_bytes.len() as f64, &collection);
                 // ClickHouse takes the table's inserts again (#12765).
                 crate::insert_refusals::clear(table);
-                // Tell any registered observer (activation milestones, #14805).
                 self.notify_insert_accepted(table, ndjson_bytes);
                 Ok(())
             } else {

@@ -122,11 +122,6 @@ async fn in_memory_oncall_store_exercises_all_crud_cas_and_query_methods() {
         )
         .await
         .is_ok());
-    store.set_label_name(&proj, &rule_id, "Critical");
-    assert!(store
-        .resolve_label_names(&proj, std::slice::from_ref(&rule_id))
-        .await
-        .is_ok_and(|m| m.get(&rule_id.to_lowercase()).map(String::as_str) == Some("Critical")));
 
     // Teams, members, overrides, time logs, calendars, fire drills
     assert!(store
@@ -260,6 +255,8 @@ async fn in_memory_oncall_store_exercises_all_crud_cas_and_query_methods() {
             is_observer_page: false,
             triggered_by_workflow_id: None,
             triggered_by_workflow_name: None,
+            triggered_by_user_id: None,
+            page_again_number: 0,
         })
         .await
         .is_ok());
@@ -425,7 +422,7 @@ async fn in_memory_oncall_store_exercises_all_crud_cas_and_query_methods() {
         .await;
     assert_eq!(store.get_ack_timeout_started_at(&exec_id), Some(now));
     let _ = store
-        .acknowledge_triggered_record(&proj, TriggeredRecordKind::Incident, &inc_id, &user_id, now)
+        .acknowledge_triggered_record(&proj, TriggeredRecordKind::Incident, &inc_id, &user_id)
         .await;
     assert!(store
         .get_acknowledged_record(TriggeredRecordKind::Incident, &inc_id)

@@ -35,10 +35,12 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use ou_crypto::decrypt_with_rotation;
-use ou_http_kit::client::{send_pinned_request_direct, RetryConfig};
+use ou_http_kit::client::{send_pinned_request, RetryConfig};
 use ou_http_kit::ssrf::SsrfPolicy;
 use ou_notifications::smtp_egress::SystemResolver;
 use ou_notifications::webhook_target::allowed_webhook_target;
+use ou_runtime::requests::answer_unexplained;
+use ou_wire::ErrorField;
 use serde_json::{json, Value};
 use std::time::Duration;
 use uuid::Uuid;
@@ -238,7 +240,7 @@ pub(crate) async fn pinned_json_call(
     };
     let resp = tokio::time::timeout(
         WORKSPACE_HTTP_TIMEOUT,
-        send_pinned_request_direct(policy, &retry, method, url, ips, headers, body),
+        send_pinned_request(policy, &retry, method, url, ips, headers, body),
     )
     .await
     .map_err(|_| "Workspace provider request timed out.".to_owned())?
@@ -255,12 +257,8 @@ pub(crate) fn json_error_response(status: StatusCode, message: impl Into<String>
     (status, Json(json!({ "message": message.into() }))).into_response()
 }
 
-fn db_error_response(context: &str, err: &sqlx::Error) -> Response {
-    tracing::error!(error = %err, "{context}");
-    json_error_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "Internal database error.",
-    )
+pub(super) fn db_error_response(context: &str, err: &sqlx::Error) -> Response {
+    answer_unexplained(format!("{context} {err}"), ErrorField::Message)
 }
 
 pub(super) fn extract_project_and_user_from_headers(

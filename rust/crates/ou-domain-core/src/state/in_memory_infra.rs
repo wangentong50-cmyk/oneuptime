@@ -208,11 +208,11 @@ impl MonitorStore for InMemoryCoreStore {
             .cloned())
     }
 
-    async fn list_monitors_for_auto_import_rule(
+    async fn list_monitor_ids_of_auto_import_rule(
         &self,
         project_id: &str,
         rule_id: &str,
-    ) -> Result<Vec<MonitorRecord>, DomainError> {
+    ) -> Result<Vec<String>, DomainError> {
         let guard = self.inner.read();
         let Some(rule) = guard
             .auto_import_rules
@@ -224,7 +224,8 @@ impl MonitorStore for InMemoryCoreStore {
         Ok(rule
             .monitor_ids
             .iter()
-            .filter_map(|mid| guard.monitors.get(&mid.to_ascii_lowercase()).cloned())
+            .filter(|mid| guard.monitors.contains_key(&mid.to_ascii_lowercase()))
+            .cloned()
             .collect())
     }
 
@@ -637,31 +638,6 @@ impl NetworkInventoryStore for InMemoryCoreStore {
             .get(&key)
             .is_some_and(|s| s.project_id.eq_ignore_ascii_case(project_id));
         Ok(is_in_project && guard.network_sites.remove(&key).is_some())
-    }
-
-    async fn list_discovered_devices(
-        &self,
-        project_id: &str,
-    ) -> Result<Vec<NetworkDiscoveredDeviceRecord>, DomainError> {
-        Ok(self
-            .inner
-            .read()
-            .discovered_devices
-            .values()
-            .filter(|d| d.project_id.eq_ignore_ascii_case(project_id))
-            .cloned()
-            .collect())
-    }
-
-    async fn upsert_discovered_device(
-        &self,
-        device: NetworkDiscoveredDeviceRecord,
-    ) -> Result<(), DomainError> {
-        self.inner
-            .write()
-            .discovered_devices
-            .insert(device.id.to_ascii_lowercase(), device);
-        Ok(())
     }
 
     async fn get_discovery_import(

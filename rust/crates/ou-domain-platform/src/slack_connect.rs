@@ -29,11 +29,14 @@ use chrono::{SecondsFormat, Utc};
 use ou_config::EnvSource;
 use ou_crypto::encrypt as encrypt_secret;
 use ou_http_kit::ssrf::SsrfPolicy;
+use ou_notifications::email_templates::ONEUPTIME_PRODUCT_NAME;
 use ou_notifications::slack::SlackClient;
 use ou_notifications::slack_home::{refresh_after_connect, SlackHomeRefreshContext};
 use ou_notifications::workspace_app_health::{is_slack_client_error, SlackExchangeOutcome};
 use ou_notifications::workspace_app_outcomes;
 use ou_notifications::workspace_user_groups::organization::{self, OrganizationWorkspace};
+use ou_runtime::requests::answer_unexplained;
+use ou_wire::ErrorField;
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -752,7 +755,7 @@ pub(crate) async fn install_url(
     .await
     {
         Ok(created) => created,
-        Err(err) => return json_error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => return answer_unexplained(err, ErrorField::Message),
     };
     // The app asks for no user scopes: OneUptime acts with the bot's token,
     // and Slack names who installed it all the same (`authed_user.id`).
@@ -832,7 +835,7 @@ pub(crate) async fn sign_in_url(
     .await
     {
         Ok(created) => created,
-        Err(err) => return json_error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
+        Err(err) => return answer_unexplained(err, ErrorField::Message),
     };
     let url = format!(
         "{SIGN_IN_AUTHORIZE_URL}?response_type=code&scope={}&client_id={}&redirect_uri={}&state={}",
@@ -1212,7 +1215,7 @@ async fn finish_slack_connect_request(
         )];
     };
 
-    let (outcome, answer_text) =
+    let (outcome, answer) =
         oauth_state::complete_connect_request(state, pool, project, user, &request).await;
 
     let mut delivered = false;
@@ -1228,8 +1231,9 @@ async fn finish_slack_connect_request(
                     &connection.auth_token,
                     channel_id,
                     &request.workspace_user_id,
-                    &answer_text,
-                    None,
+                    &answer.text,
+                    Some(&answer.slack_blocks().blocks),
+                    request.slack.as_ref().and_then(|s| s.thread_ts.as_deref()),
                 )
                 .await
                 .is_ok();
@@ -1298,8 +1302,10 @@ fn refresh_home_after_connect(
         service,
         auth_resolver: state.auth_resolver.clone(),
         slack,
+        product_name: ONEUPTIME_PRODUCT_NAME.to_owned(),
+        dashboard_url: Some(oauth_state::dashboard_client_url(&state.config)),
     };
-    tokio::spawn(async move {
+    ou_runtime::requests::spawn(async move {
         refresh_after_connect(&ctx, project, &slack_user_id).await;
     });
 }

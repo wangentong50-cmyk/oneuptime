@@ -12,12 +12,14 @@ use axum::extract::State as AxumState;
 use axum::http::{header, StatusCode};
 use axum::routing::post;
 use axum::Router;
-use base64::Engine as _;
 use chrono::Utc;
+use ou_base_api::{MarkdownFile, MarkdownFiles};
+use ou_config::js_json::JsValue;
 use ou_db_pg::InteractionProps;
 use ou_http_kit::{AllowlistEntry, SsrfPolicy};
 use ou_sandbox::{DnsLookup, SandboxError, SandboxRunner};
 use ou_workflow::principal::RunPrincipal;
+use ou_workflow::StepLog;
 use ou_workflow::{
     AiGenerateTextRequest, AiGenerateTextResult, AiTextBackend, ApprovalStore, BaseModelStore,
     ChildWorkflowInvoker, ComponentRunContext, ComponentRunOutcome, InMemoryApprovalStorage,
@@ -25,9 +27,9 @@ use ou_workflow::{
     LiveIntegrationBackend, MonitorObservation, ObservedRequests, OnCallPageBackend,
     OnCallPageRequest, OnCallPageResult, OpenStackFixProposalOutcome, OpenStackFixProposalRequest,
     OpenStackFixProposer, PageTargetKind, PagedPerson, ProductionHealthQuery,
-    ProductionHealthReader, ProductionHealthSnapshot, ReleaseComparison, ReleaseTraffic,
-    ReleaseVerdict, RunbookStartBackend, RunbookStartRequest, RunbookStartResult, ServiceRequests,
-    SloObservation, WorkflowError,
+    ProductionHealthReader, ProductionHealthSnapshot, RecordAttachment, RecordAttachments,
+    ReleaseComparison, ReleaseTraffic, ReleaseVerdict, RunbookStartBackend, RunbookStartRequest,
+    RunbookStartResult, ServiceRequests, SloObservation, WorkflowError,
 };
 use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
@@ -55,7 +57,7 @@ impl ChildWorkflowInvoker for NoChildren {
     async fn invoke_child(
         &self,
         target_workflow_id: &str,
-        _payload: Value,
+        _payload: JsValue,
     ) -> Result<(), WorkflowError> {
         Err(WorkflowError::NotFound(format!(
             "No child {target_workflow_id}"
@@ -99,7 +101,7 @@ pub(crate) async fn exec_step(
     )));
     let integration: Arc<dyn IntegrationBackend> = Arc::new(backend.clone());
     let child: Arc<dyn ChildWorkflowInvoker> = Arc::new(NoChildren);
-    let mut logs = Vec::new();
+    let mut logs = StepLog::default();
     let mut ctx = ComponentRunContext {
         project_id,
         workflow_id: "wf-cov-1",
@@ -126,7 +128,7 @@ pub(crate) async fn exec_step(
     let outcome = backend
         .execute_step(component_id, &map_of(args), &mut ctx)
         .await?;
-    Ok((outcome, logs))
+    Ok((outcome, logs.to_vec()))
 }
 
 // ============================================================================
@@ -402,26 +404,50 @@ async fn zabbix_update_problem_covers_all_actions_skip_and_error_paths() -> Test
         assert_eq!(out.execute_port, "updated");
     }
 
-    // 4. Error responses: HTTP 500, invalid JSON, non-object JSON, JSON-RPC error (with & without msg), missing result
-    for (status, body) in [
-        (StatusCode::INTERNAL_SERVER_ERROR, "boom".to_string()),
-        (StatusCode::OK, "not json".to_string()),
-        (StatusCode::OK, "[1,2]".to_string()),
+    // 4. What Zabbix answers in place of a result, in the step's words
+    // (UpdateProblem.ts `call`).
+    let no_api = "The answer did not come from Zabbix's API. Check that the Zabbix URL is the address you open Zabbix at.";
+    for (status, body, said) in [
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "boom".to_string(),
+            "Zabbix answered 500: an error",
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "error": "Database is down" }).to_string(),
+            "Zabbix answered 500: Database is down",
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            json!({ "error": { "message": "No API access" } }).to_string(),
+            "Zabbix answered 403: No API access",
+        ),
+        (
+            StatusCode::OK,
+            format!("\"{}\"", "x".repeat(1024 * 1024)),
+            "Zabbix's answer was larger than 1\u{a0}MB, so it was not read.",
+        ),
+        (StatusCode::OK, "not json".to_string(), no_api),
+        (StatusCode::OK, "[1,2]".to_string(), no_api),
         (
             StatusCode::OK,
             json!({ "jsonrpc": "2.0", "error": { "message": "Denied", "data": "No perm" }, "id": 1 }).to_string(),
+            "Zabbix said: Denied No perm",
         ),
         (
             StatusCode::OK,
             json!({ "jsonrpc": "2.0", "error": {}, "id": 1 }).to_string(),
+            "Zabbix said: an error with no message",
         ),
         (
             StatusCode::OK,
             json!({ "jsonrpc": "2.0", "id": 1 }).to_string(),
+            no_api,
         ),
     ] {
         state.next_responses.lock().push((status, body));
-        let (out, _) = exec_step(
+        let (out, logs) = exec_step(
             &backend,
             "zabbix-update-problem",
             json!({
@@ -437,6 +463,42 @@ async fn zabbix_update_problem_covers_all_actions_skip_and_error_paths() -> Test
         )
         .await?;
         assert_eq!(out.execute_port, "error");
+        let said = format!("Zabbix did not update problem 42: {said}");
+        assert_eq!(out.return_values["error"], said.as_str());
+        assert_eq!(logs, [said]);
+    }
+
+    // Closing reads the problem first; a server that is not there was not reached.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let nobodys = format!("http://zabbix.test:{port}");
+    let not_there = format!("Could not reach Zabbix: connect ECONNREFUSED 127.0.0.1:{port}");
+    for (url, said) in [
+        (
+            &base_url,
+            "Could not read Zabbix problem 42: Zabbix answered 502: an error",
+        ),
+        (&nobodys, not_there.as_str()),
+    ] {
+        let answer = (StatusCode::BAD_GATEWAY, String::new());
+        *state.next_responses.lock() = vec![answer];
+        let (out, _) = exec_step(
+            &backend,
+            "zabbix-update-problem",
+            json!({
+                "what-to-do": "close",
+                "event-id": "42",
+                "api-token": "tok-7",
+                "zabbix-url": url,
+            }),
+            &models,
+            &project_id,
+            30_000,
+        )
+        .await?;
+        assert_eq!(out.execute_port, "error");
+        assert_eq!(out.return_values["error"], said);
     }
 
     Ok(())
@@ -1305,9 +1367,14 @@ async fn domain_steps_cover_paging_runbook_and_ai_with_backends_and_fallbacks() 
         assert_eq!(o.execute_port, "error");
     }
 
-    for (mode, expected) in [(0u8, "out"), (1, "error"), (2, "error")] {
+    // What the server refuses is told apart from what failed.
+    for (mode, expected, said) in [
+        (0u8, "out", None),
+        (1, "error", Some("Runbook could not be started: Disabled")),
+        (2, "error", Some("Failed to start runbook: runbook err")),
+    ] {
         *rb_be.mode.lock() = mode;
-        let (o, _) = exec_step(
+        let (o, logs) = exec_step(
             &live,
             "runbook-run",
             json!({
@@ -1322,6 +1389,9 @@ async fn domain_steps_cover_paging_runbook_and_ai_with_backends_and_fallbacks() 
         )
         .await?;
         assert_eq!(o.execute_port, expected);
+        if let Some(said) = said {
+            assert_eq!(logs.last().map(String::as_str), Some(said));
+        }
     }
 
     let (o_fb_ok, _) = exec_step(
@@ -1381,6 +1451,12 @@ async fn domain_steps_cover_paging_runbook_and_ai_with_backends_and_fallbacks() 
     )
     .await?;
     assert_eq!(o_fb_empty.execute_port, "error");
+    assert_eq!(
+        o_fb_empty.return_values["error"],
+        json!(format!(
+            "The runbook \"{empty_rb_id}\" has no steps to run."
+        ))
+    );
 
     let (o_fb_miss, _) = exec_step(
         &fallback,
@@ -1392,6 +1468,10 @@ async fn domain_steps_cover_paging_runbook_and_ai_with_backends_and_fallbacks() 
     )
     .await?;
     assert_eq!(o_fb_miss.execute_port, "error");
+    assert_eq!(
+        o_fb_miss.return_values["error"],
+        json!("The runbook this step runs no longer exists.")
+    );
 
     // 3. ai-generate-text: validation errors, truncation, missing backend, live backend ok & err
     for bad in [
@@ -1619,41 +1699,39 @@ async fn openstack_propose_fix_and_record_files_cover_proposer_fallback_and_atta
     )
     .await?;
     assert_eq!(o2.execute_port, "success");
-    assert_eq!(o2.return_values.get("already-waiting"), Some(&json!(true)));
+    assert_eq!(o2.return_values["already-waiting"], json!(true));
 
-    // 3. get-files-from-markdown & get-attachments-from-record
-    let f1_id = Uuid::new_v4().to_string();
-    let f2_id = Uuid::new_v4().to_string();
-    let missing_file_id = Uuid::new_v4().to_string();
-    let inc_id = Uuid::new_v4().to_string();
+    // 3. get-files-from-markdown & get-attachments-from-record. How the files are read is tested
+    // on PostgreSQL (`record_files_pg`).
+    let inc_id = Uuid::new_v4();
     let priv_inc_id = Uuid::new_v4().to_string();
-    let access_tok = "tok_abc123XYZ0987654321";
-
-    models.seed_record(
-        "File",
-        &project_id,
-        &f1_id,
-        map_of(json!({ "name": "graph.png", "fileType": "image/png", "accessToken": access_tok, "file": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" })),
-        false,
-    );
-    models.seed_record(
-        "File",
-        &project_id,
-        &f2_id,
-        map_of(json!({ "name": "dump.txt", "fileType": "text/plain", "file": "aGVsbG8=" })),
-        false,
-    );
-    models.seed_record(
-        "Incident",
-        &project_id,
-        &inc_id,
-        map_of(json!({
-            "description": format!("![a](/file/image/access-token/{access_tok}) ![b](/file/image/{f2_id}) [c](/file/{missing_file_id})"),
-            "customFields": { "notes": format!("dup ![a](/file/image/access-token/{access_tok})") },
-            "attachments": [f1_id, { "_id": f2_id }, missing_file_id]
-        })),
-        false,
-    );
+    let attachment = |name: &str| RecordAttachment {
+        name: name.to_string(),
+        mime_type: "text/plain".to_string(),
+        size_in_bytes: 5,
+        base64: "aGVsbG8=".to_string(),
+        content_id: format!("attachment-{name}"),
+        fields: vec!["postmortemAttachments".to_string()],
+    };
+    let held = RecordAttachments {
+        files: vec![attachment("graph.png"), attachment("dump.txt")],
+        left_out: Vec::new(),
+    };
+    models.seed_attachments(inc_id, held);
+    let graph = MarkdownFile {
+        name: "graph.png".to_string(),
+        mime_type: "image/png".to_string(),
+        size_in_bytes: 5,
+        base64: "aGVsbG8=".to_string(),
+        content_id: "image-graph".to_string(),
+        urls: vec!["/file/image/access-token/cafe0001".to_string()],
+        fields: vec!["description".to_string()],
+    };
+    let shown = MarkdownFiles {
+        files: vec![graph],
+        left_out: Vec::new(),
+    };
+    models.seed_markdown_files(inc_id, shown);
     models.seed_record(
         "Incident",
         &project_id,
@@ -1745,8 +1823,8 @@ async fn openstack_propose_fix_and_record_files_cover_proposer_fallback_and_atta
             2
         };
         assert_eq!(
-            ok_out.return_values.get("count"),
-            Some(&json!(expected_count)),
+            ok_out.return_values["count"],
+            json!(expected_count),
             "{cid}"
         );
     }
@@ -2161,7 +2239,7 @@ async fn irc_send_message_covers_settings_tls_nick_collision_sasl_join_and_error
 // ============================================================================
 
 #[tokio::test]
-async fn domain_steps_fallback_openstack_tiers_and_record_file_formats() -> TestResult {
+async fn domain_steps_fallback_and_openstack_tiers() -> TestResult {
     let models = Arc::new(InMemoryBaseModelStore::default());
     let project_id = Uuid::new_v4().to_string();
     let fb = LiveIntegrationBackend::new();
@@ -2391,7 +2469,7 @@ async fn domain_steps_fallback_openstack_tiers_and_record_file_formats() -> Test
     )
     .await?;
     assert_eq!(o_disc.execute_port, "success");
-    assert_eq!(o_disc.return_values.get("tier"), Some(&json!("Riskier")));
+    assert_eq!(o_disc.return_values["tier"], json!("Riskier"));
 
     // Second cloud (ReadOnly) -> ambiguous auto-discovery AND explicit ReadOnly refusal
     models.seed_record(
@@ -2467,70 +2545,6 @@ async fn domain_steps_fallback_openstack_tiers_and_record_file_formats() -> Test
     )
     .await?;
     assert_eq!(o_cap.execute_port, "error");
-
-    // --- 7c. Record files magic-byte formats, bad PDF, oversized, and >20 files cap ---
-    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mut attachment_ids: Vec<Value> = Vec::new();
-    let sample_files: &[(&str, &str, Vec<u8>)] = &[
-        ("a.jpg", "image/jpg", vec![0xFF, 0xD8, 0xFF, 0xE0]),
-        ("b.gif", "image/gif", b"GIF89a\x01\x00".to_vec()),
-        ("c.webp", "image/webp", b"RIFF\x00\x00\x00\x00WEBP".to_vec()),
-        ("d.bmp", "image/x-ms-bmp", b"BM\x00\x00".to_vec()),
-        ("e.tiff", "image/tiff", b"II*\x00\x08\x00".to_vec()),
-        ("f.ico", "image/ico", vec![0x00, 0x00, 0x01, 0x00]),
-        ("g.avif", "image/avif", b"\x00\x00\x00\x1cftypavif".to_vec()),
-        ("h.pdf", "application/pdf", b"%PDF-1.7\n".to_vec()),
-        ("bad.pdf", "application/pdf", b"not-a-pdf".to_vec()),
-        ("empty.png", "image/png", Vec::new()),
-        ("disallowed.exe", "application/x-msdownload", b"MZ".to_vec()),
-    ];
-    for (name, mime, bytes) in sample_files {
-        let fid = Uuid::new_v4().to_string();
-        models.seed_record(
-            "File",
-            &project_id,
-            &fid,
-            map_of(json!({ "name": name, "fileType": mime, "file": b64(bytes) })),
-            false,
-        );
-        attachment_ids.push(json!(fid));
-    }
-    // Add 15 more valid text files so total valid exceeds 20 -> triggers TooMany!
-    for i in 0..15 {
-        let fid = Uuid::new_v4().to_string();
-        models.seed_record(
-            "File",
-            &project_id,
-            &fid,
-            map_of(json!({ "name": format!("extra-{i}.txt"), "fileType": "text/plain", "file": b64(b"ok") })),
-            false,
-        );
-        attachment_ids.push(json!(fid));
-    }
-    let rich_inc_id = Uuid::new_v4().to_string();
-    models.seed_record(
-        "Incident",
-        &project_id,
-        &rich_inc_id,
-        map_of(json!({ "attachments": attachment_ids })),
-        false,
-    );
-    let (att_out, _) = exec_step(
-        &fb,
-        "get-attachments-from-record",
-        json!({ "recordType": "Incident", "recordId": rich_inc_id }),
-        &models,
-        &project_id,
-        30_000,
-    )
-    .await?;
-    assert_eq!(att_out.execute_port, "success");
-    assert_eq!(att_out.return_values.get("count"), Some(&json!(20)));
-    assert!(att_out
-        .return_values
-        .get("leftOut")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty()));
 
     Ok(())
 }

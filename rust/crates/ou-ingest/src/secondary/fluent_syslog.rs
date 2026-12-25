@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::wire::{read_json_http, too_large_http};
+use axum::serve::Listener;
 use ou_config::js;
 use ou_security::request_body::BodyRefusal;
 use ou_telemetry::unpacked::{Unpacked, UnpackedTooLarge};
@@ -9,7 +10,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant as TokioInstant;
 
 // ============================================================================
-// 1. A JSON record as a log
+// 1. The time a JSON record states
 // ============================================================================
 
 pub(super) fn parse_flexible_timestamp_ns(val: Option<&Value>, now_ns: u64) -> u64 {
@@ -50,110 +51,6 @@ pub(super) fn parse_flexible_timestamp_ns(val: Option<&Value>, now_ns: u64) -> u
             }
         }
         _ => now_ns,
-    }
-}
-
-pub(super) fn fluent_record_to_otlp_log(
-    record: Value,
-    now_ns: u64,
-) -> (String, String, OtlpLogRecord) {
-    match record {
-        Value::Object(mut obj) => {
-            let body = obj
-                .remove("message")
-                .or_else(|| obj.remove("log"))
-                .or_else(|| obj.remove("msg"))
-                .map(|v| json_value_to_string(&v))
-                .unwrap_or_else(|| Value::Object(obj.clone()).to_string());
-            let raw_sev = obj
-                .get("level")
-                .or_else(|| obj.get("severity"))
-                .or_else(|| obj.get("log_level"))
-                .or_else(|| obj.get("lvl"))
-                .or_else(|| obj.get("priority"))
-                .or_else(|| obj.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let sev_num = {
-                let n = if !raw_sev.is_empty() {
-                    log_severity_number_from_text(raw_sev)
-                } else {
-                    let first = body
-                        .trim_start()
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .find(|w| !w.is_empty())
-                        .unwrap_or("");
-                    log_severity_number_from_text(first)
-                };
-                if n > 0 {
-                    n
-                } else {
-                    9
-                }
-            };
-            let time_ns = parse_flexible_timestamp_ns(
-                obj.get("time")
-                    .or_else(|| obj.get("timestamp"))
-                    .or_else(|| obj.get("@timestamp"))
-                    .or_else(|| obj.get("date"))
-                    .or_else(|| obj.get("ts")),
-                now_ns,
-            );
-            let service = obj
-                .get("service")
-                .or_else(|| obj.get("service_name"))
-                .or_else(|| obj.get("serviceName"))
-                .or_else(|| obj.get("app"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let host = obj
-                .get("host")
-                .or_else(|| obj.get("hostname"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string();
-            let attrs: Vec<KeyValue> = flatten_string_map(&obj)
-                .into_iter()
-                .map(|(k, v)| kv_str(k, json_value_to_string(&v)))
-                .collect();
-            (
-                service,
-                host,
-                OtlpLogRecord {
-                    time_unix_nano: time_ns,
-                    observed_time_unix_nano: now_ns,
-                    severity_number: sev_num,
-                    severity_text: canonical_severity_text_for_number(sev_num).to_string(),
-                    body: Some(AnyValue::String(body)),
-                    attributes: attrs,
-                    dropped_attributes_count: 0,
-                    flags: 0,
-                    trace_id: String::new(),
-                    span_id: String::new(),
-                    event_name: String::new(),
-                },
-            )
-        }
-        other => (
-            String::new(),
-            String::new(),
-            OtlpLogRecord {
-                time_unix_nano: now_ns,
-                observed_time_unix_nano: now_ns,
-                severity_number: 9,
-                severity_text: "Information".to_string(),
-                body: Some(AnyValue::String(json_value_to_string(&other))),
-                attributes: Vec::new(),
-                dropped_attributes_count: 0,
-                flags: 0,
-                trace_id: String::new(),
-                span_id: String::new(),
-                event_name: String::new(),
-            },
-        ),
     }
 }
 
@@ -612,7 +509,7 @@ pub(super) async fn syslog_http_ingest(
     .await?;
     check_project_signal_shed_429(&state.shedding, &policy, IngestSignal::Logs)?;
 
-    let decoded = decode_body_http(&headers, &body, LARGE_BODY_LIMIT, LARGE_BODY_LIMIT, false)?;
+    let decoded = read_body_http(&headers, &body, LARGE_BODY_LIMIT, false).await?;
     let text = String::from_utf8_lossy(&decoded);
     let now_ns = datetime_to_unix_nano(Utc::now());
     let mut grouped: BTreeMap<(String, String), Vec<OtlpLogRecord>> = BTreeMap::new();
@@ -763,7 +660,7 @@ impl SyslogListener {
         Ok(count)
     }
 
-    /// Runs a UDP receive loop on `socket` until `shutdown` signals.
+    /// Runs a UDP receive loop on `socket` until `shutdown` signals. A failed receive is skipped.
     pub async fn serve_udp(
         &self,
         socket: UdpSocket,
@@ -773,9 +670,10 @@ impl SyslogListener {
         loop {
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
-                recv = socket.recv_from(&mut buf) => {
-                    let (n, _) = recv?;
-                    let _ = self.handle_udp_datagram(&buf[..n]).await;
+                received = socket.recv_from(&mut buf) => {
+                    if let Ok((n, _)) = received {
+                        let _ = self.handle_udp_datagram(&buf[..n]).await;
+                    }
                 }
             }
         }
@@ -863,18 +761,18 @@ impl SyslogListener {
     }
 
     /// Serves TCP syslog connections on `listener` until `shutdown` signals,
-    /// bounding concurrent connections to `tcp_max_connections`.
+    /// bounding concurrent connections to `tcp_max_connections`. One that cannot be accepted is
+    /// said in the log, and the next is tried a moment later.
     pub async fn serve_tcp(
         self: Arc<Self>,
-        listener: TcpListener,
+        mut listener: TcpListener,
         mut shutdown: tokio::sync::oneshot::Receiver<()>,
     ) -> std::io::Result<()> {
         let permits = Arc::new(Semaphore::new(self.tcp_max_connections.max(1)));
         loop {
             tokio::select! {
                 _ = &mut shutdown => return Ok(()),
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
+                (stream, _) = Listener::accept(&mut listener) => {
                     let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                         drop(stream);
                         continue;

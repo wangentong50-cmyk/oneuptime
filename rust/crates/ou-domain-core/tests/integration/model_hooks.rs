@@ -13,7 +13,8 @@ use ou_billing::{
     SubscribeToPlan, SubscriptionItemSpec, SubscriptionPlans, SubscriptionStatus,
     SubscriptionStatusPage, Trial,
 };
-use ou_cache::{LocalCacheBackend, ValkeyCacheBackend};
+use ou_cache::LocalCacheBackend;
+use ou_db_pg::enterprise_features::EnterpriseFeatures;
 use ou_db_pg::{
     AccessChange, AccessChangeAnnouncer, AccessChangeRelay, DbError, HookRegistryError,
     InteractionProps, PermissionRefreshRelay, PgHookRegistry, PgRow, PgService, PgServiceConfig,
@@ -22,10 +23,11 @@ use ou_db_pg::{
 };
 use ou_domain_core::billing_projects::DIRECT_PLAN_UPDATE_REFUSED_MESSAGE;
 use ou_domain_core::hooks::{
-    register_model_hooks, register_model_hooks_with_billing, register_model_hooks_with_relays,
-    ProjectBillingConfig, ProjectHooks, FILE_DELETE_REFUSED_MESSAGE, FILE_UPDATE_REFUSED_MESSAGE,
-    NO_SSO_PROVIDER_TO_REQUIRE_MESSAGE, REQUIRED_PROVIDER_CANNOT_SIGN_IN_MESSAGE,
-    VIEW_DELETE_REFUSED_MESSAGE, VIEW_EDIT_REFUSED_MESSAGE, VIEW_SHARE_REFUSED_MESSAGE,
+    register_model_hooks, register_model_hooks_with_billing, register_model_hooks_with_deps,
+    register_model_hooks_with_relays, CoreHookDeps, ProjectBillingConfig, ProjectHooks,
+    FILE_DELETE_REFUSED_MESSAGE, FILE_UPDATE_REFUSED_MESSAGE, NO_SSO_PROVIDER_TO_REQUIRE_MESSAGE,
+    REQUIRED_PROVIDER_CANNOT_SIGN_IN_MESSAGE, VIEW_DELETE_REFUSED_MESSAGE,
+    VIEW_EDIT_REFUSED_MESSAGE, VIEW_SHARE_REFUSED_MESSAGE,
 };
 use ou_domain_core::monitors_probes::{
     MONITOR_STATUS_OLDEST_WITHIN_90_DAYS_DELETE_MESSAGE, MONITOR_STATUS_ONLY_EVENT_DELETE_MESSAGE,
@@ -303,7 +305,6 @@ fn the_hooks_of_files_projects_and_views_register_once() -> Result<(), HookRegis
             "File",
             "Incident",
             "IncomingRequestSecret",
-            "LlmObservabilityConnection",
             "Monitor",
             "MonitorGroup",
             "MonitorProbe",
@@ -328,6 +329,7 @@ fn the_hooks_of_files_projects_and_views_register_once() -> Result<(), HookRegis
             "TeamPermission",
             "User",
             "UserNotificationRule",
+            "UserPush",
             "VideoCallConnection",
         ]
     );
@@ -454,6 +456,32 @@ async fn a_person_reads_the_shared_views_and_their_own() -> TestResult {
         let rows = views(Some(select.clone()), props).await?;
         assert_eq!(names(&rows), every_view);
     }
+
+    // Another's views are not counted, and take no place on a page either.
+    let table = ou_db_pg::metadata::find_table("TableView").ok_or("no such table")?;
+    let count = |props: InteractionProps| {
+        let service = &service;
+        async move {
+            service
+                .count_by(table, Map::new(), None, &props, false)
+                .await
+        }
+    };
+    assert_eq!(count(owner(ADA)).await?.count, 2);
+    assert_eq!(count(master_admin()).await?.count, 4);
+    let (sort, select) = (object(json!({ "name": "ASC" })), object(select));
+    let ada = owner(ADA);
+    let page = service.find_by(
+        table,
+        Map::new(),
+        Some(&select),
+        Some(&sort),
+        1,
+        1,
+        &ada,
+        false,
+    );
+    assert_eq!(names(&page.await?.rows), ["c shared"]);
     Ok(())
 }
 
@@ -790,6 +818,56 @@ async fn a_monitor_made_for_a_device_keeps_checking_it() -> TestResult {
     Ok(())
 }
 
+/// A project's admins divide what the server's admin gives it: no signal's share is more than
+/// that, as the save leaves it (#17538).
+#[tokio::test]
+async fn a_signals_share_is_within_what_its_project_is_given() -> TestResult {
+    let (_database, pool) = ou_testkit::or_skip!(database().await?);
+    let service = service(&pool)?;
+    let given = json!({ "logsDailyIngestionBudgetInGB": 10, "totalDailyIngestionBudgetInGB": 20 });
+    let save = |data: Value, props: InteractionProps| {
+        let service = &service;
+        async move { update(service, "Project", PROJECT, data, &props).await }
+    };
+    assert_eq!(save(given, master_admin()).await?, Ok(1));
+
+    let logs = "projectLogsDailyIngestionBudgetInGB";
+    let traces = "projectTracesDailyIngestionBudgetInGB";
+    let above = |refusal: &str| Err(DbError::BadData(refusal.to_string()));
+    assert_eq!(
+        save(json!({ logs: 50 }), owner(ADA)).await?,
+        above("This project's daily logs budget (50 GB) is more than the project's logs budget (10 GB). A signal share can only subdivide what the instance admin gives the project: set 10 GB or less, or leave it empty.")
+    );
+    assert_eq!(
+        save(json!({ traces: "25" }), owner(ADA)).await?,
+        above("This project's daily traces budget (25 GB) is more than the project's total daily budget (20 GB). A signal share can only subdivide what the instance admin gives the project: set 20 GB or less, or leave it empty.")
+    );
+    assert_eq!(
+        save(json!({ logs: 10, traces: 20 }), owner(ADA)).await?,
+        Ok(1)
+    );
+
+    // Both in one save, by the server's admin.
+    let lowered = json!({ logs: 10, "logsDailyIngestionBudgetInGB": 4 });
+    assert_eq!(
+        save(lowered, master_admin()).await?,
+        above("This project's daily logs budget (10 GB) is more than the project's logs budget (4 GB). A signal share can only subdivide what the instance admin gives the project: set 4 GB or less, or leave it empty.")
+    );
+    let raised = json!({
+        logs: 50,
+        "logsDailyIngestionBudgetInGB": 60,
+        "totalDailyIngestionBudgetInGB": null,
+    });
+    assert_eq!(save(raised, master_admin()).await?, Ok(1));
+
+    // The budget alone is lowered below a share: the share is held to it, and no later save of
+    // something else is refused for it.
+    let lowered = json!({ "logsDailyIngestionBudgetInGB": 1 });
+    assert_eq!(save(lowered, master_admin()).await?, Ok(1));
+    assert_eq!(save(json!({ "name": "Acme EU" }), owner(ADA)).await?, Ok(1));
+    Ok(())
+}
+
 /// A project's ingestion budget, or whether it publishes its usage as metrics, saved through
 /// the API applies at once to the ingest of the server that saved it
 /// (`ProjectService.onUpdateSuccess`: `clearProjectCache` and `forgetProject`), not a minute
@@ -797,12 +875,8 @@ async fn a_monitor_made_for_a_device_keeps_checking_it() -> TestResult {
 #[tokio::test]
 async fn a_projects_budgets_saved_here_apply_at_once_to_this_servers_ingest() -> TestResult {
     let (_database, pool) = ou_testkit::or_skip!(database().await?);
-    let Some(url) = ou_testkit::service_url(ou_testkit::VALKEY_URL_VAR)? else {
-        return Ok(());
-    };
-    let valkey = ValkeyCacheBackend::connect(&url).await?;
     // This server's ingest: what it reads of the project is kept a minute.
-    let gate = PgValkeyBudgetGate::new(pool.clone(), Some(valkey.client().clone()));
+    let gate = PgValkeyBudgetGate::new(pool.clone(), Arc::new(LocalCacheBackend::new(100)));
     let batch = BatchCount {
         bytes: 100,
         charge: None,
@@ -2159,6 +2233,66 @@ async fn a_template_keeps_only_steps_a_check_can_judge() -> TestResult {
     Ok(())
 }
 
+/// Where a template's step goes is read as a monitor's is, whoever writes it (#18166).
+#[tokio::test]
+async fn a_template_of_an_address_that_is_none_is_refused() -> TestResult {
+    let (_database, pool) = ou_testkit::or_skip!(database().await?);
+    let svc = service(&pool)?;
+    let steps = |kind: &str, address: &str, port: Value| {
+        json!({ "_type": "MonitorSteps", "value": { "monitorStepsInstanceArray": [{
+            "_type": "MonitorStep",
+            "value": {
+                "monitorDestination": { "_type": kind, "value": address },
+                "monitorDestinationPort": port,
+                "monitorCriteria": {
+                    "_type": "MonitorCriteria", "value": { "monitorCriteriaInstanceArray": [] },
+                },
+            },
+        }] } })
+    };
+    let template = |steps: Value| {
+        json!({
+            "projectId": PROJECT, "templateName": "Shop", "monitorType": "Port", "monitorSteps": steps,
+        })
+    };
+    let ada = owner(ADA);
+    let right = template(steps("Hostname", "db.example.com", json!(5432)));
+    create(&svc, "MonitorTemplate", right, &ada).await??;
+    let (id, saved): (String, Value) =
+        sqlx::query_as(r#"SELECT "_id"::text, "monitorSteps" FROM "MonitorTemplate""#)
+            .fetch_one(&pool)
+            .await?;
+    let port = "/value/monitorStepsInstanceArray/0/value/monitorDestinationPort";
+    let read = json!({ "_type": "Port", "value": 5432 });
+    assert_eq!(saved.pointer(port), Some(&read));
+
+    for (wrong, refusal) in [
+        (
+            steps("Hostname", "my server", json!(5432)),
+            "Hostname my server is not in valid format.",
+        ),
+        (
+            steps("IP", "10.0.0.300", json!(5432)),
+            "IP is not a valid address",
+        ),
+        (
+            steps("IP", "10.0.0.7", json!(70000)),
+            "Port is not in valid format.",
+        ),
+    ] {
+        for caller in [&ada, &InteractionProps::root()] {
+            let refused = DbError::BadData(refusal.to_string());
+            let made = template(wrong.clone());
+            let made = create(&svc, "MonitorTemplate", made, caller).await?;
+            assert_eq!(made, Err(refused.clone()));
+            let changed = json!({ "monitorSteps": wrong });
+            let changed = update(&svc, "MonitorTemplate", &id, changed, caller).await?;
+            assert_eq!(changed, Err(refused));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RecordedSubscribe {
     project_id: String,
@@ -2850,6 +2984,75 @@ async fn project_defaults_seeding_and_settings_validation_match_node() -> TestRe
         );
     }
 
+    Ok(())
+}
+
+/// The edition that is loaded, with no feature licensed.
+#[derive(Debug)]
+struct Edition {
+    is_enterprise: bool,
+}
+
+impl EnterpriseFeatures for Edition {
+    fn is_feature_active(&self, _feature: &str) -> bool {
+        false
+    }
+
+    fn is_enterprise_edition(&self) -> bool {
+        self.is_enterprise
+    }
+}
+
+/// On the Enterprise Edition a new project watches its own audit log for security events: an API
+/// key made there, a role changed. The Community Edition records no audit log (#17114).
+#[tokio::test]
+async fn a_new_project_watches_its_audit_log_on_the_enterprise_edition() -> TestResult {
+    let (_database, pool) = ou_testkit::or_skip!(database().await?);
+    let project_table = ou_db_pg::metadata::find_table("Project").ok_or("Project table")?;
+    let mut ada = InteractionProps::for_user(ADA, None::<&str>);
+    ada.user_global_access_permission = Some(UserGlobalAccessPermission {
+        project_ids: Vec::new(),
+        global_permissions: vec!["User".to_string(), "CurrentUser".to_string()],
+    });
+
+    let everywhere = ["cloud-audit", "network-flows", "rum-sessions", "traces"];
+    let with_audit_log = ["audit-log"].into_iter().chain(everywhere).collect();
+    for (name, is_enterprise, expected) in [
+        ("Community", false, everywhere.to_vec()),
+        ("Enterprise", true, with_audit_log),
+    ] {
+        let mut hooks = PgHookRegistry::new();
+        let deps = CoreHookDeps {
+            enterprise_features: Some(Arc::new(Edition { is_enterprise })),
+            ..CoreHookDeps::default()
+        };
+        register_model_hooks_with_deps(&mut hooks, deps)?;
+        let config = PgServiceConfig {
+            hooks,
+            ..PgServiceConfig::default()
+        };
+        let executor = Arc::new(SqlxPgExecutor::new(pool.clone(), None));
+        let created = PgService::new(executor, config)
+            .create(
+                project_table,
+                object(json!({ "name": name })),
+                &ada,
+                Vec::new(),
+            )
+            .await?;
+        let watched: Vec<(String, bool)> = sqlx::query_as(
+            r#"SELECT "kind", "isEnabled" FROM "SecurityTelemetrySource"
+               WHERE "projectId" = $1::uuid ORDER BY "kind""#,
+        )
+        .bind(created.record["_id"].as_str())
+        .fetch_all(&pool)
+        .await?;
+        let expected: Vec<(String, bool)> = expected
+            .into_iter()
+            .map(|kind| (kind.to_string(), true))
+            .collect();
+        assert_eq!(watched, expected, "{name}");
+    }
     Ok(())
 }
 

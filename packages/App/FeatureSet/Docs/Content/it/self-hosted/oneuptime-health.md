@@ -89,7 +89,7 @@ kubectl exec my-oneuptime-postgresql-0 -c postgresql -- df -h /var/lib/postgresq
 
 ### ClickHouse non risponde
 
-ClickHouse contiene log, metriche, trace e risultati dei monitor. Finché non risponde, nessuno di questi viene salvato. Le cause abituali: il suo container o pod si è fermato, il suo disco è pieno, oppure ha esaurito la memoria.
+ClickHouse contiene log, metriche, trace e risultati dei monitor. Finché non risponde, nessuno di questi viene salvato. I monitor di log, metriche e trace lo aspettano. Tutti gli altri monitor, gli incidenti e gli avvisi di reperibilità continuano. OneUptime si avvia anche senza, e lo usa non appena risponde. Le cause abituali: il suo container o pod si è fermato, il suo disco è pieno, oppure ha esaurito la memoria.
 
 :::tabs
 @tab Docker Compose
@@ -112,7 +112,7 @@ kubectl logs my-oneuptime-clickhouse-shard0-0 -c clickhouse --previous --tail=20
 
 ### Valkey non risponde
 
-Valkey contiene la cache di OneUptime, i contatori dei suoi limiti di frequenza e i suoi lock, e trasporta gli aggiornamenti in tempo reale. Finché non risponde, gli aggiornamenti in tempo reale si fermano e nessuno può accedere, perché i tentativi non si possono contare. I monitor, gli avvisi di reperibilità e gli altri job in background continuano. Le cause abituali: il suo container o pod si è fermato, ha esaurito la memoria, oppure la password con cui OneUptime si connette non è quella di Valkey.
+Valkey contiene la cache di OneUptime, i contatori dei suoi limiti di frequenza e i suoi lock, e trasporta gli aggiornamenti in tempo reale. Finché non risponde, gli aggiornamenti in tempo reale si fermano e nessuno può accedere, perché i tentativi non si possono contare. I monitor, gli avvisi di reperibilità e gli altri job in background continuano. OneUptime si avvia anche senza, e lo usa non appena risponde. Le cause abituali: il suo container o pod si è fermato, ha esaurito la memoria, oppure la password con cui OneUptime si connette non è quella di Valkey.
 
 :::tabs
 @tab Docker Compose
@@ -442,7 +442,7 @@ grep -E '^DATABASE_SSL_(ENABLED|REJECT_UNAUTHORIZED|CA)=' config.env
 Imposta `DATABASE_SSL_REJECT_UNAUTHORIZED=true`, metti in `DATABASE_SSL_CA` la CA che ha firmato il certificato di PostgreSQL, a meno che non l'abbia firmato una CA pubblica, ed esegui `npm start`. Quando il certificato non supera la verifica, OneUptime non si connette, e il log dell'app dice perché:
 
 ```bash
-npm run logs -- app | grep "TLS verification of PostgreSQL"
+npm run logs -- app | grep "TLS failed"
 ```
 @tab Kubernetes
 Guarda cosa riceve l'app dai tuoi valori:
@@ -454,7 +454,7 @@ kubectl get deploy my-oneuptime-app -o yaml | grep -A 1 DATABASE_SSL_REJECT_UNAU
 Imposta `externalPostgres.ssl.verify: true`, con la CA che ha firmato il certificato di PostgreSQL in `externalPostgres.ssl.ca`, a meno che non l'abbia firmato una CA pubblica, ed esegui `helm upgrade`. Quando il certificato non supera la verifica, OneUptime non si connette, e l'app e il Job migrate scrivono nel log perché:
 
 ```bash
-kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS verification of PostgreSQL"
+kubectl logs deploy/my-oneuptime-app --tail=200 | grep "TLS failed"
 ```
 :::
 
@@ -817,19 +817,21 @@ Aumenta `probes.<name>.monitorFetchLimit` (ad esempio a `50`) e abbassa `probes.
 
 La sonda non può inviare ping ICMP nativi, quindi i monitor ping ripiegano su un'alternativa o falliscono. Una sonda ha bisogno della capability `NET_RAW`, o di un `net.ipv4.ping_group_range` che includa il suo utente.
 
+See [What a probe needs to ping](/docs/probe/custom-probe#what-a-probe-needs-to-ping).
+
 :::tabs
 @tab Docker Compose
 ```bash
 npm run logs -- probe-1
 ```
 
-Le sonde di OneUptime `probe-1` e `probe-2` ricevono `NET_RAW`. Una sonda che esegui tu: aggiungi `--cap-add NET_RAW` al suo `docker run`, o `cap_add: [NET_RAW]` al suo servizio Compose.
+Le sonde di OneUptime `probe-1` e `probe-2` ricevono `NET_RAW`. Se il rilievo nomina `no-new-privileges`, i tuoi file Compose sono più vecchi dell'immagine della sonda: esegui `npm run update`, che porta entrambi alla stessa release. Una sonda che esegui tu: aggiungi `--cap-add NET_RAW` al suo `docker run`, o `cap_add: [NET_RAW]` al suo servizio Compose.
 @tab Kubernetes
 ```bash
 kubectl logs deploy/my-oneuptime-probe-one --tail=200
 ```
 
-Il chart dà `NET_RAW` alle sue sonde. Un livello o una policy di Pod Security admission che lo rimuove impedisce ai ping di funzionare: consentilo per i pod della sonda, o imposta il sysctl `net.ipv4.ping_group_range` su `0 2147483647` nel security context dei loro pod.
+Il chart dà `NET_RAW` alle sue sonde e imposta il sysctl `net.ipv4.ping_group_range` su `0 2147483647` per i loro pod, così fanno ping anche dove una policy toglie la capability. Se una sonda ancora non riesce a fare ping, aggiungi quel sysctl a `probes.<name>.podSecurityContext.sysctls` nei tuoi valori Helm: una lista impostata lì sostituisce quella del chart.
 :::
 
 ### Browser sintetico della sonda

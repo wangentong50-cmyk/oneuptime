@@ -22,8 +22,8 @@ use crate::state::{CoreDomainState, UserRecord};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use ou_auth::account_mail::{
-    mask_email_address, AccountSecurityEvent, AccountSecurityMail, EmailAddressChanger,
-    PRODUCT_NAME,
+    mask_email_address, AccountSecurityEvent, AccountSecurityMail, BackupCodeUse,
+    EmailAddressChanger, PRODUCT_NAME,
 };
 use ou_auth::default_notification_settings::seed_default_notification_settings_for_user_all_projects;
 use ou_auth::request_origin::{EmailReader, RequestOrigin, RequestOriginEmailVars};
@@ -168,13 +168,9 @@ fn is_same_address(one: &str, other: &str) -> bool {
     one.trim().eq_ignore_ascii_case(other.trim())
 }
 
-/// Where OneUptime's own write of an address names who it is for: a key of the update's
-/// `misc_data_props`, under which SCIM names the identity provider. Read on a root write only: a
-/// request's `miscDataProps` are its caller's to write.
-pub const EMAIL_ADDRESS_CHANGED_BY_KEY: &str = "emailAddressChangedBy";
-
-/// What a write names there when the organization's identity provider made the change.
-pub const EMAIL_ADDRESS_CHANGED_BY_IDENTITY_PROVIDER: &str = "IdentityProvider";
+pub use ou_db_pg::private_user_invitations::{
+    EMAIL_ADDRESS_CHANGED_BY_IDENTITY_PROVIDER, EMAIL_ADDRESS_CHANGED_BY_KEY,
+};
 
 /// The changer a write names, or none when it names no such one (`isEmailAddressChangedBy`).
 fn named_changer(name: &Value) -> Option<EmailAddressChanger> {
@@ -224,16 +220,81 @@ pub(crate) fn tell_owner(
         return;
     }
     let now = DateTime::from_timestamp_millis(state.now_ms()).unwrap_or_else(Utc::now);
+    let language = user.language.clone();
+    let language = language.filter(|_| event.is_in_readers_language());
+    let reader = EmailReader {
+        language: language.as_deref(),
+        ..user.email_reader()
+    };
     let mail = AccountSecurityMail {
         to: user.email.clone(),
         event,
-        origin: RequestOriginEmailVars::written_for(user.email_reader(), origin, now),
-        language: None,
+        origin: RequestOriginEmailVars::written_for(reader, origin, now),
+        language,
     };
     let mailer = Arc::clone(&state.account_mailer);
     state
         .after_answer
         .run(async move { mailer.send_security(mail).await });
+}
+
+/// Tells `user` that one of their backup codes confirmed it was them, from `origin`, and how many
+/// are left, once the request is answered (`TwoFactorBackupCodeNotification.notifyCodeUsed`).
+pub(crate) fn tell_owner_of_backup_code_used(
+    state: &Arc<CoreDomainState>,
+    user: &UserRecord,
+    origin: &RequestOrigin,
+) {
+    let (state, user, origin) = (Arc::clone(state), user.clone(), origin.clone());
+    let after_answer = state.after_answer.clone();
+    after_answer.run(async move {
+        match state.store.get_user(&user.id).await {
+            Ok(left) => {
+                let event = AccountSecurityEvent::BackupCodeUsed {
+                    remaining: left.map_or(0, |user| user.backup_code_hashes.len()),
+                    used_for: BackupCodeUse::ConfirmItsYou,
+                };
+                tell_owner(&state, &user, event, Some(&origin));
+            }
+            Err(error) => {
+                tracing::error!(user_id = %user.id, %error, "Backup codes could not be counted, so their owner was not told that one was used.");
+            }
+        }
+    });
+}
+
+/// How many emails about sessions that were signed out an account's owner gets in a day
+/// (`SIGNED_OUT_EMAILS_PER_DAY`): by then they know, and their inbox is not filled.
+const SIGNED_OUT_EMAILS_PER_DAY: u64 = 3;
+
+/// Tells `user` that a session of theirs was signed out after too many wrong attempts, the last
+/// one from `origin`, to confirm it was them, once the request is answered
+/// (`ReauthenticationSignedOutEmail.notify`). When these emails cannot be counted, it goes out.
+pub(crate) fn tell_owner_of_signed_out_session(
+    state: &Arc<CoreDomainState>,
+    user: &UserRecord,
+    origin: &RequestOrigin,
+) {
+    let (state, user, origin) = (Arc::clone(state), user.clone(), origin.clone());
+    let after_answer = state.after_answer.clone();
+    after_answer.run(async move {
+        let account = user.id.to_ascii_lowercase();
+        let key = format!("reauthentication:signed-out-emails:{account}");
+        let a_day = std::time::Duration::from_secs(24 * 60 * 60);
+        match state.reauthentication.increment(&key, a_day).await {
+            Ok(today) if today > SIGNED_OUT_EMAILS_PER_DAY => {
+                tracing::info!(user_id = %user.id, "The owner of a session that was signed out has had {SIGNED_OUT_EMAILS_PER_DAY} emails about such sessions today, so they get no other.");
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(user_id = %user.id, %error, "The emails about sessions that were signed out could not be counted.");
+            }
+        }
+        let has_password = user.password_hash.is_some() && !user.is_password_generated;
+        let event = AccountSecurityEvent::SessionSignedOut { has_password };
+        tell_owner(&state, &user, event, Some(&origin));
+    });
 }
 
 /// Where an account's emails link to, and what sends them.
@@ -277,7 +338,7 @@ impl Sender {
     /// Sends `email`, once the request that made the change has gone on: nothing waits for it.
     fn send_later(&self, account: &str, email: AccountEmail) {
         let (sender, account) = (self.clone(), account.to_string());
-        tokio::spawn(async move {
+        ou_runtime::requests::spawn(async move {
             if let Err(error) = sender.send(email).await {
                 tracing::error!(user_id = %account, %error, "an email about an account's change was not sent");
             }

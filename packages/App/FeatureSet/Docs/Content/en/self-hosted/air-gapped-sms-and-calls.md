@@ -61,6 +61,7 @@ The standalone **SIP Voice Gateway** (`rust/crates/ou-sip-gateway`) turns any on
 
 - **Signaling:** RFC 3261 SIP over UDP, TCP, or TLS with RFC 2617 MD5 and RFC 7616 SHA-256 Digest authentication.
 - **Media:** RFC 3550 8 kHz G.711 PCMU (`PT 0`) and PCMA (`PT 8`) RTP streaming.
+- **Ring time:** The phone of a person who is paged rings for 30 seconds. When nobody takes the call in that time, the gateway stops the ringing and tells OneUptime that nobody answered.
 - **Interactive DTMF:** Captures both RFC 4733 `telephone-event` packets and in-band Goertzel audio tones with immediate playback barge-in (`1` Acknowledge, `2` Escalate, `3` Resolve).
 - **Offline Speech Synthesis:** Uses local Piper ONNX neural voice models mounted at `/voices` when present, automatically falling back to built-in eSpeak-NG multilingual synthesis.
 - **Authentication:** All `/call`, `/test`, action link, and call-status webhook requests are signed with HMAC-SHA256 (`X-OneUptime-Signature`).
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > Each call uses two ports of the audio range, so the default range (10000 to 10200) is enough for 101 calls at the same time. When more people are called at once, the next call waits up to a minute for a port. After that it uses any other free port, and a firewall that lets only the range through can keep the call silent. To widen the range, set `sipVoiceGateway.rtp.portMin` and `sipVoiceGateway.rtp.portMax`, or `SIP_RTP_PORT_MIN` and `SIP_RTP_PORT_MAX` in `config.env`.
 
+> [!IMPORTANT]
+> Only your PBX needs to reach the audio ports (10000 to 10200). Let your firewall pass them for its address alone, and for the addresses of your phones if the PBX has them send their sound directly (direct media). The gateway takes sound and keys only from the address the PBX names for a call. Behind an address translation (NAT), it learns the real address once, at the start of the call. When it drops anything else, it says so in its log, once per call. If your PBX can encrypt the sound, set `SIP_SRTP_MODE=required` in `config.env`, or `sipVoiceGateway.sip.srtpMode: required`.
+
 ### Install Offline Piper Neural Voices
 
 The container image bundles both the **Piper ONNX** neural TTS binary (`piper`) and **eSpeak-NG** with zero runtime downloads, so voice calls work offline out of the box. To switch from eSpeak-NG to natural multilingual neural voices (for example French `fr_FR`, German `de_DE`, or English `en_US`), stage paired `.onnx` and `.onnx.json` voice files into `/voices`:
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 For Docker Compose, set `SIP_REGISTER_ENABLED=true`, `SIP_REGISTER_EXPIRES=300`, and optionally `SIP_AUTH_USERNAME` and `SIP_PUBLIC_HOST` in `config.env`. Live registration state (`disabled`, `registering`, `registered`, `failed`), expiry timestamp, and degraded health are reported on `GET /healthz` and `POST /test`, and the gateway sends a graceful `Expires: 0` deregistration on shutdown.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### Encrypted Voice Media (SDES-SRTP)
 

@@ -216,6 +216,12 @@ pub struct MonitorTemplateChangeRecord {
     /// Whether the template was deleted upon completion.
     #[serde(default)]
     pub is_template_deleted: bool,
+    /// How many monitors are still linked to a template that was to be deleted.
+    #[serde(default)]
+    pub template_still_linked_count: Option<u64>,
+    /// Why a template that was to be deleted could not be.
+    #[serde(default)]
+    pub template_delete_error: Option<String>,
     /// Auto-import rule UUID when moving a rule's monitors.
     #[serde(default)]
     pub auto_import_rule_id: Option<String>,
@@ -228,6 +234,15 @@ pub struct MonitorTemplateChangeRecord {
     /// The policy's name when the change was made.
     #[serde(default)]
     pub network_alert_policy_name: Option<String>,
+    /// Whether the auto-import rule uses the template now.
+    #[serde(default)]
+    pub is_auto_import_rule_pointed: bool,
+    /// How many monitors of the rule's devices are not on the template, which left the rule as it was.
+    #[serde(default)]
+    pub auto_import_rule_monitors_left_count: Option<u64>,
+    /// Why the rule could not be pointed at the template.
+    #[serde(default)]
+    pub auto_import_rule_error: Option<String>,
     /// Prior change UUID when this row is a retry.
     #[serde(default)]
     pub retry_of_change_id: Option<String>,
@@ -531,24 +546,6 @@ pub struct NetworkDeviceRecord {
     pub serial_number: Option<String>,
 }
 
-/// Discovered network device record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NetworkDiscoveredDeviceRecord {
-    /// Discovered device UUID.
-    pub id: String,
-    /// Project UUID.
-    pub project_id: String,
-    /// Discovery scan UUID.
-    pub scan_id: String,
-    /// Hostname or IP.
-    pub hostname: String,
-    /// IP address.
-    pub ip_address: String,
-    /// Whether hidden from topology map.
-    pub hidden_from_map: bool,
-}
-
 /// Network discovery import job.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -595,13 +592,9 @@ pub struct HostRecord {
     pub hostname: String,
     /// Linked cloud resource UUID, if any.
     pub cloud_resource_id: Option<String>,
-    /// Whether the host currently needs attention.
-    pub needs_attention: bool,
-    /// Reason for attention, if any.
-    pub attention_reason: Option<String>,
 }
 
-/// Host log session lines.
+/// A log session of a device: what its file says of it, and where its lines are found.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostLogSessionRecord {
@@ -614,6 +607,18 @@ pub struct HostLogSessionRecord {
     /// Host identifier (`Host.hostIdentifier`) used to query ClickHouse `LogItemV3`.
     #[serde(default)]
     pub host_identifier: Option<String>,
+    /// The device's name (`Host.name`).
+    #[serde(default)]
+    pub host_name: Option<String>,
+    /// Who asked for the session: their name, else their email address.
+    #[serde(default)]
+    pub requested_by: Option<String>,
+    /// What they wrote to the person at the device.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The quietest level the session collects (`info`, `debug`, `verbose`).
+    #[serde(default)]
+    pub minimum_level: Option<String>,
     /// When log collection started (`startedAt`, epoch ms).
     #[serde(default)]
     pub started_at_ms: Option<i64>,
@@ -623,8 +628,6 @@ pub struct HostLogSessionRecord {
     /// Session creation timestamp (`createdAt`, epoch ms).
     #[serde(default)]
     pub created_at_ms: Option<i64>,
-    /// In-memory log lines fallback for unit tests without ClickHouse.
-    pub lines: Vec<String>,
 }
 
 /// OpenStack project notice record.

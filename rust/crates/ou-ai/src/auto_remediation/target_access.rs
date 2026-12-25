@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use ou_resource_policy::cloud_catalog::CloudProvider;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, PgPool, Row};
 use uuid::Uuid;
@@ -112,10 +113,15 @@ impl TargetRemediationMode {
         }
     }
 
-    /// Whether this mode starts a round in `FullAuto` (`isUnattended` /
-    /// `doesResourceModeRunRoundUnattended`).
+    /// Whether the first round of an incident or alert runs without a human.
     pub const fn runs_round_unattended(self) -> bool {
         matches!(self, Self::Automatic | Self::BypassApproval)
+    }
+
+    /// Whether the `round`th one does: every one under Bypass approval, only the first under
+    /// Automatic, which asks before a second try (`doesResourceModeRunRoundUnattended`).
+    pub const fn lets_round_run_unattended(self, round: u32) -> bool {
+        self.runs_round_unattended() && (round <= 1 || matches!(self, Self::BypassApproval))
     }
 }
 
@@ -887,10 +893,9 @@ pub async fn load_resource_row(
     } else {
         ""
     };
-    let provider_filter = if let Some(provider) = resource_type.cloud_provider() {
-        format!(r#" AND "provider" = '{provider}'"#)
-    } else {
-        String::new()
+    let provider_filter = match resource_type.cloud() {
+        Some(cloud) => format!(r#" AND "provider" = '{}'"#, cloud.key()),
+        None => String::new(),
     };
 
     let row = sqlx::query(AssertSqlSafe(format!(
@@ -1252,7 +1257,7 @@ pub(crate) async fn get_cloud_accounts_of_resources(
     }
 
     for kind in AiResourceType::ALL {
-        let Some(provider) = kind.cloud_provider() else {
+        let Some(provider) = kind.cloud().map(CloudProvider::key) else {
             continue;
         };
         let account_ids: Vec<String> = unique_accounts
@@ -1598,10 +1603,15 @@ mod tests {
             TargetRemediationMode::parse(Some("bogus")),
             TargetRemediationMode::Disabled
         );
-        assert!(!TargetRemediationMode::Disabled.runs_round_unattended());
-        assert!(!TargetRemediationMode::RequireApproval.runs_round_unattended());
-        assert!(TargetRemediationMode::Automatic.runs_round_unattended());
-        assert!(TargetRemediationMode::BypassApproval.runs_round_unattended());
+        for (mode, first, second) in [
+            (TargetRemediationMode::Disabled, false, false),
+            (TargetRemediationMode::RequireApproval, false, false),
+            (TargetRemediationMode::Automatic, true, false),
+            (TargetRemediationMode::BypassApproval, true, true),
+        ] {
+            assert_eq!(mode.lets_round_run_unattended(1), first, "{mode:?}");
+            assert_eq!(mode.lets_round_run_unattended(2), second, "{mode:?}");
+        }
     }
 
     #[test]

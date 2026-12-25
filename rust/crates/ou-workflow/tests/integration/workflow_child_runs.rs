@@ -123,7 +123,7 @@ fn workflow(id: &str, run_as: WorkflowRunAs, nodes: Vec<WorkflowNode>) -> Workfl
         .windows(2)
         .map(|pair| WorkflowEdge {
             source_node_id: pair[0].id.clone(),
-            source_port_id: "out".to_string(),
+            source_port_id: if pair[0].is_trigger { "success" } else { "out" }.to_string(),
             target_node_id: pair[1].id.clone(),
         })
         .collect();
@@ -147,7 +147,7 @@ fn request(id: &str, chain: Vec<String>, caller: Option<WorkflowRunAs>) -> Execu
     ExecuteWorkflowRequest {
         workflow_id: id.to_string(),
         workflow_log_id: None,
-        data: json!({}),
+        data: json!({}).into(),
         is_test_run: false,
         is_dry_run: false,
         call_chain: chain,

@@ -653,101 +653,6 @@ impl PgClickHouseToolExecutor {
         Ok(json_outcome(json!({ "rows": rows, "count": n }), n))
     }
 
-    /// `query_data_security_proposals`: filters by `which` (`pending`/`proposed`/`approved`/
-    /// `rejected`/`applied`/`all`), `dataSecurityIssueId`, `limit`, `skip`.
-    pub(super) async fn tool_query_data_security_proposals(
-        &self,
-        args: &Value,
-    ) -> Result<ToolExecutionOutcome, String> {
-        let (service, props) = self.pg_reader();
-        let table = pg_table("DataSecurityAiProposal")?;
-        let limit = u32::try_from(arg_limit(args, 25, 100)).unwrap_or(25);
-        let skip = arg_skip(args);
-
-        let mut q = Map::new();
-        q.insert(
-            "projectId".to_string(),
-            json!(self.caller.project_id.to_string()),
-        );
-        if let Some(issue_id) = arg_uuid(args, "dataSecurityIssueId") {
-            q.insert(
-                "dataSecurityIssueId".to_string(),
-                json!(issue_id.to_string()),
-            );
-        }
-        if let Some(which) = arg_str(args, "which") {
-            match which.to_ascii_lowercase().as_str() {
-                "pending" | "proposed" => {
-                    q.insert("status".to_string(), json!("Proposed"));
-                }
-                "approved" => {
-                    q.insert("status".to_string(), json!("Approved"));
-                }
-                "rejected" | "dismissed" => {
-                    q.insert("status".to_string(), json!("Rejected"));
-                }
-                "applied" | "done" => {
-                    q.insert("status".to_string(), json!("Applied"));
-                }
-                "all" | "" => {}
-                other => {
-                    q.insert("status".to_string(), json!(other));
-                }
-            }
-        }
-        let sel = pg_select_cols(&[
-            "_id",
-            "title",
-            "status",
-            "kind",
-            "work",
-            "safety",
-            "autonomy",
-            "riskScore",
-            "planFingerprint",
-            "dataSecurityIssueId",
-            "dataStoreId",
-            "createdAt",
-        ]);
-        let sort = pg_sort("createdAt", "DESC");
-        let found = service
-            .find_by(
-                table,
-                q,
-                Some(&sel),
-                Some(&sort),
-                skip,
-                limit,
-                &props,
-                false,
-            )
-            .await
-            .map_err(|e| format_db_error("query_data_security_proposals", e))?;
-
-        let rows: Vec<Value> = found
-            .rows
-            .iter()
-            .map(|r| {
-                json!({
-                    "id": pg_str(r, "_id").unwrap_or_default(),
-                    "title": pg_str(r, "title"),
-                    "status": pg_str(r, "status"),
-                    "kind": pg_str(r, "kind"),
-                    "work": pg_str(r, "work"),
-                    "safety": pg_str(r, "safety"),
-                    "autonomy": pg_str(r, "autonomy"),
-                    "riskScore": pg_i64(r, "riskScore"),
-                    "planFingerprint": pg_str(r, "planFingerprint"),
-                    "dataSecurityIssueId": pg_str(r, "dataSecurityIssueId"),
-                    "dataStoreId": pg_str(r, "dataStoreId"),
-                    "createdAt": pg_timestamp(r, "createdAt"),
-                })
-            })
-            .collect();
-        let n = rows.len();
-        Ok(json_outcome(json!({ "rows": rows, "count": n }), n))
-    }
-
     /// `query_rum_applications`: filters by `rumApplicationId`, `search`/`name`, `limit`, `skip`,
     /// returning appIdentifier, SDK language, labels, and session replay flag.
     pub(super) async fn tool_query_rum_applications(
@@ -841,7 +746,8 @@ impl PgClickHouseToolExecutor {
         Ok(json_outcome(json!({ "rows": rows, "count": n }), n))
     }
 
-    /// `list_code_repositories`: filters by `codeRepositoryId`, `search`, `limit`, `skip`.
+    /// `list_code_repositories`: filters by `codeRepositoryId`, `search`, `limit`, `skip`. A run
+    /// whose AI rules name repositories lists those alone.
     pub(super) async fn tool_list_code_repositories(
         &self,
         args: &Value,
@@ -856,8 +762,20 @@ impl PgClickHouseToolExecutor {
             "projectId".to_string(),
             json!(self.caller.project_id.to_string()),
         );
-        if let Some(id) = arg_uuid(args, "codeRepositoryId") {
-            q.insert("_id".to_string(), json!(id.to_string()));
+        let asked = arg_uuid(args, "codeRepositoryId").map(|id| id.to_string());
+        let allowed = &self.code_repositories;
+        if !allowed.is_every_repository {
+            let mut ids = allowed.repository_ids.clone();
+            ids.retain(|id| asked.as_ref().is_none_or(|asked| asked == id));
+            if ids.is_empty() {
+                return Ok(json_outcome(json!({ "rows": [], "count": 0 }), 0));
+            }
+            q.insert(
+                "_id".to_string(),
+                json!({ "_type": "Includes", "value": ids }),
+            );
+        } else if let Some(id) = asked {
+            q.insert("_id".to_string(), json!(id));
         }
         let sel = pg_select_cols(&[
             "_id",
@@ -1120,94 +1038,6 @@ impl PgClickHouseToolExecutor {
             .collect();
         let n = items.len();
         Ok(json_outcome(json!({ "insights": items, "count": n }), n))
-    }
-
-    /// `top_exceptions`: honors `lastSeenWithinHours`, `includeResolved`, `serviceId`, `limit`, `skip`.
-    pub(super) async fn tool_top_exceptions_full(
-        &self,
-        args: &Value,
-    ) -> Result<ToolExecutionOutcome, String> {
-        let (service, props) = self.pg_reader();
-        let table = pg_table("TelemetryException")?;
-        let limit = u32::try_from(arg_limit(args, 20, 100)).unwrap_or(20);
-        let skip = arg_skip(args);
-        let include_resolved = args
-            .get("includeResolved")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let mut q = Map::new();
-        q.insert(
-            "projectId".to_string(),
-            json!(self.caller.project_id.to_string()),
-        );
-        if !include_resolved {
-            q.insert(
-                "isResolved".to_string(),
-                json!({ "_type": "EqualToOrNull", "value": false }),
-            );
-        }
-        if let Some(svc_id) = arg_uuid(args, "serviceId") {
-            q.insert("primaryEntityId".to_string(), json!(svc_id.to_string()));
-        }
-        if let Some(hours) = args
-            .get("lastSeenWithinHours")
-            .and_then(Value::as_f64)
-            .filter(|h| h.is_finite() && *h > 0.0)
-        {
-            let clamped = hours.clamp(0.05, 24.0 * 90.0);
-            let since = Utc::now() - ChronoDuration::seconds((clamped * 3600.0) as i64);
-            q.insert(
-                "lastSeenAt".to_string(),
-                json!({ "_type": "GreaterThanOrEqual", "value": since.to_rfc3339() }),
-            );
-        }
-        let sel = pg_select_cols(&[
-            "_id",
-            "primaryEntityId",
-            "exceptionType",
-            "message",
-            "occuranceCount",
-            "firstSeenAt",
-            "lastSeenAt",
-            "isResolved",
-        ]);
-        let sort = Map::from_iter([
-            ("occuranceCount".to_string(), json!("DESC")),
-            ("lastSeenAt".to_string(), json!("DESC")),
-        ]);
-        let found = service
-            .find_by(
-                table,
-                q,
-                Some(&sel),
-                Some(&sort),
-                skip,
-                limit,
-                &props,
-                false,
-            )
-            .await
-            .map_err(|e| format_db_error("top_exceptions", e))?;
-
-        let items: Vec<Value> = found
-            .rows
-            .iter()
-            .map(|r| {
-                json!({
-                    "id": pg_str(r, "_id").unwrap_or_default(),
-                    "serviceId": pg_str(r, "primaryEntityId"),
-                    "exceptionType": pg_str(r, "exceptionType"),
-                    "message": pg_str(r, "message"),
-                    "occurrenceCount": pg_i64(r, "occuranceCount"),
-                    "isResolved": pg_bool(r, "isResolved"),
-                    "firstSeenAt": pg_timestamp(r, "firstSeenAt"),
-                    "lastSeenAt": pg_timestamp(r, "lastSeenAt"),
-                })
-            })
-            .collect();
-        let n = items.len();
-        Ok(json_outcome(json!({ "exceptions": items, "count": n }), n))
     }
 
     /// `query_telemetry_resources`: honors `resourceType`, `resourceId`, `search`,

@@ -16,6 +16,7 @@
 
 use crate::{js, DashboardUrl};
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use ou_db_pg::{DbError, InteractionProps, PgRow, PgService};
 use ou_markdown::{FeedMarkdown, MarkdownArg, MarkdownText};
 use ou_schema_ir::PgTableDescriptor;
@@ -33,6 +34,8 @@ pub const RED_500: &str = "#ef4444";
 pub const GREEN_500: &str = "#22c55e";
 /// `Yellow500`.
 pub const YELLOW_500: &str = "#ffbf53";
+/// `Amber500`.
+pub const AMBER_500: &str = "#f59e0b";
 /// `Indigo500`: a fix proposed for a person's approval.
 pub const INDIGO_500: &str = "#6366f1";
 
@@ -132,7 +135,8 @@ pub async fn create_feed_item_once(
     feed: FeedTable,
     item: FeedItem,
 ) -> Option<PgRow> {
-    let is_written = has_feed_item(service, feed, &item.record_id, &item.event_type, |said| {
+    let (record_id, event_type) = (&item.record_id, &item.event_type);
+    let is_written = has_feed_item(service, feed, record_id, event_type, None, |said| {
         said == item.feed_info_in_markdown
     });
     if matches!(is_written.await, Ok(true)) {
@@ -141,18 +145,24 @@ pub async fn create_feed_item_once(
     create_feed_item(service, feed, item).await
 }
 
-/// Whether the record's feed holds an item of `event_type` whose words `is_the_one` knows.
+/// Whether the record's feed holds an item of `event_type` whose words `is_the_one` knows: one
+/// written since `since`, where that is given.
 pub async fn has_feed_item(
     service: &PgService,
     feed: FeedTable,
     record_id: &str,
     event_type: &str,
+    since: Option<DateTime<Utc>>,
     is_the_one: impl Fn(&str) -> bool,
 ) -> Result<bool, DbError> {
-    let query = Map::from_iter([
+    let mut query = Map::from_iter([
         (feed.record_column.to_string(), json!(record_id)),
         (feed.event_type_column.to_string(), json!(event_type)),
     ]);
+    if let Some(since) = since {
+        let since = json!({"_type": "GreaterThanOrEqual", "value": since.to_rfc3339()});
+        query.insert("createdAt".to_string(), since);
+    }
     let written = service
         .find_by(
             table(feed.table)?,
@@ -437,6 +447,14 @@ pub(crate) async fn find_by_id(
 /// The text `row` holds under `column`, if any.
 pub(crate) fn text_of<'a>(row: &'a PgRow, column: &str) -> Option<&'a str> {
     row.get(column).and_then(Value::as_str)
+}
+
+/// The color a state or a severity has, as a hex color.
+pub(crate) fn color_of(row: &PgRow) -> Option<&str> {
+    let color = row.get("color")?;
+    color
+        .as_str()
+        .or_else(|| color.get("value").and_then(Value::as_str))
 }
 
 /// `TeamService.findOneById(...).name`, read as OneUptime: the team's name, `None` for no such

@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## 프로브 업데이트
 
 프로브는 시작할 때 사용한 이미지의 릴리스를 실행합니다. 업데이트하려면 같은 프로브 ID와 키로, OneUptime이 실행하는 릴리스의 이미지 `oneuptime/probe:{{PROBE_IMAGE_TAG}}`에서 다시 시작하세요. `oneuptime/probe:release` 이미지는 항상 최신 릴리스이며, 자체 호스팅 OneUptime보다 새로울 수 있습니다.
@@ -636,7 +647,7 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 
 컨테이너 안에서는 호스트 네트워킹을 쓰거나 포트를 게시해야만 다른 머신에서 그 포트에 닿을 수 있습니다.
 
-Syslog 수신기는 1분에 최대 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE`개(기본값 `600`)의 메시지를 전달합니다. 그 한도를 넘어도 네트워크 이벤트로 읽은 메시지는 같은 수만큼 더 전달하고, 나머지는 버리며, 버린 개수를 로그에 남깁니다.
+Syslog 수신기는 1분에 최대 `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE`개(기본값 `600`)의 메시지를 전달합니다. 그 한도를 넘어도 그 10분의 1보다 적게 보낸 디바이스의 메시지는 같은 수만큼 더 전달하고, 네트워크 이벤트로 읽은 메시지도 같은 수만큼 더 전달합니다. 나머지는 버리고, 버린 개수와 가장 많이 보낸 주소를 로그에 남깁니다.
 
 OneUptime에 연결할 수 없는 동안, 그리고 프로브가 OneUptime보다 먼저 시작한 경우에도, 프로브는 들어오는 SNMP 트랩, syslog 메시지, 플로 레코드를 보관했다가 OneUptime이 응답하면 오래된 것부터 보냅니다. 트랩은 2,000개, 메시지는 5,000개, 플로 레코드는 15,000개까지 보관하며, 크기가 크면 더 적게 보관합니다. 그보다 많아지면 가장 오래된 것부터 버리고, 버린 개수를 로그에 남깁니다. 프로브의 메모리에만 있으므로 프로브를 다시 시작하면 사라집니다.
 
@@ -653,11 +664,11 @@ OneUptime에 연결할 수 없는 동안, 그리고 프로브가 OneUptime보다
 :::steps
 #### 시작할 때 출력되는 환경 블록 읽기
 
-모든 프로브는 시작할 때 사용 중인 OneUptime URL, 요청 기한, 프록시 설정, 물려받은 DNS 리졸버, Node/OS 버전, TLS 검증이 꺼져 있는지를 담은 JSON 블록 하나를 출력합니다. 프로브 페이지는 이를 **시작 설정** 아래에 보여 줍니다. 문제를 보고할 때는 항상 이 블록을 포함하세요.
+모든 프로브는 시작할 때 `Settings of this probe`로 시작하는 한 줄에 자신의 설정을 출력합니다. 사용 중인 OneUptime URL, 요청 기한, 프록시 설정, 물려받은 DNS 리졸버, 프로브 버전, 실행 중인 운영 체제가 들어 있습니다. 프로브 페이지는 이를 **시작 설정** 아래에 보여 줍니다. 문제를 보고할 때는 항상 이 설정을 포함하세요.
 
 #### 실패 보고서 찾기
 
-OneUptime에 보낸 요청이 실패할 때마다 `stalledAt`과 `whatThisMeans`가 담긴 블록이 기록됩니다. `stalledAt`은 요청이 끝내 넘지 못한 단계입니다.
+OneUptime에 보낸 요청이 실패할 때마다 `stalledAt`과 그 뜻이 담긴 한 줄이 기록됩니다. `stalledAt`은 요청이 끝내 넘지 못한 단계입니다.
 
 | `stalledAt` | 의미 |
 | --- | --- |
@@ -668,8 +679,6 @@ OneUptime에 보낸 요청이 실패할 때마다 `stalledAt`과 `whatThisMeans`
 | `WaitingForServerResponse` | 요청은 전달됐지만 서버가 아무것도 보내지 않았습니다. **프로브의 네트워크는 정상입니다** . OneUptime 서버, 로드 밸런서, 리버스 프록시를 확인하세요. |
 | `ResponseBody` | 서버가 응답을 시작했다가 중간에 멈췄습니다. |
 | `Unknown` | 프로브가 요청이 어디서 멈췄는지 알 수 없었습니다. 다음으로 아래의 연결 자체 테스트를 읽으세요. |
-
-같은 블록에는 `deadlineOverrunInMs`도 나옵니다. 45000ms 기한이 실제 시간으로 45000ms보다 훨씬 오래 걸렸다면 프로브 프로세스 자체가 막혀 있었던 것입니다. 네트워크를 조사하기 전에 블록의 `probeProcess.eventLoopMaxDriftInMs`를 확인하세요.
 
 #### 연결 자체 테스트 읽기
 

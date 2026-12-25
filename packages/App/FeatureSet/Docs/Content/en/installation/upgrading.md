@@ -482,12 +482,52 @@ you are still on 16, do 16 → 17 first.
    that it keeps prepared statements.** From 18.8.0, OneUptime does not
    start behind a pooler in transaction mode that keeps none. PgBouncer
    keeps them from 1.21 on, with `max_prepared_statements` above 0: its
-   default is 200 from 1.24 on, and 0 before. Ask your provider the same of
-   a pooled endpoint, or point `DATABASE_HOST`, `externalPostgres.host` on
-   Helm, at PostgreSQL itself. `npm start` asks the pooler before it
+   default is 200 from 1.24 on, and 0 before. Ask your provider the same
+   of a pooled endpoint, or point `DATABASE_HOST`, `externalPostgres.host`
+   on Helm, at PostgreSQL itself. `npm start` asks the pooler before it
    replaces the release that runs, and on Kubernetes the old pods serve
-   until a new one has connected. The PgBouncer that OneUptime brings keeps
-   them.
+   until a new one has connected. The PgBouncer that OneUptime brings
+   keeps them. Behind a pooler of yours in transaction mode, set
+   `DATABASE_DIRECT_HOST` and `DATABASE_DIRECT_PORT`,
+   `externalPostgres.direct` on Helm, to PostgreSQL's own address too:
+   OneUptime hears there of new background jobs, and without it each
+   starts up to 10 seconds late.
+6. **If the certificate of PostgreSQL, Valkey or ClickHouse stops the
+   upgrade, change what the message names.** OneUptime checks the
+   certificate of a datastore it reaches over TLS, as before. It does not
+   start while it refuses PostgreSQL's, and goes on without a Valkey or a
+   ClickHouse whose certificate it refuses. So `npm start` and
+   `npm run update` ask each datastore before they replace the release that
+   runs, and on Kubernetes the migrate Job stops and the old pods serve. The
+   message says what is wrong and which setting to change. A certificate passes when it is for a
+   server and names the host OneUptime connects to, when neither it nor the
+   CA that signed it has expired, and when the setting for the CA holds
+   that CA, marked as one (`CA:TRUE`), or the certificate itself. Leave the
+   setting empty for a public CA. For the standalone quickstart, ask before
+   you start the new release:
+
+   ```bash
+   docker compose -f compose.quickstart.yml pull app
+   docker compose -f compose.quickstart.yml run --rm --no-deps -T app migrate --check-connection
+   ```
+
+   This makes a certificate that passes, for `db.example.com`. Give the
+   datastore `server.crt` and `server.key`, and put `server.crt` in
+   `DATABASE_SSL_CA`, `VALKEY_TLS_CA` or `CLICKHOUSE_TLS_CA` (on Helm, in the
+   `ca` value of the datastore):
+
+   ```bash
+   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=db.example.com" -addext "subjectAltName=DNS:db.example.com" -keyout server.key -out server.crt
+   ```
+
+   Three things no longer pass. A CA in a `BEGIN TRUSTED CERTIFICATE` block
+   is not read in these settings: write it anew, with
+   `openssl x509 -in old.pem -out new.pem`. A certificate for `localhost` is
+   not taken for a PostgreSQL that `DATABASE_HOST` names by its IP address:
+   make one that names the address, with `IP:10.0.0.5` in place of
+   `DNS:db.example.com` above. And a CA that may sign only for certain names
+   (`nameConstraints`) is held to them whatever way the certificate names the
+   datastore: make one that may sign for it.
 
 ### Other changes in 18
 
@@ -544,6 +584,13 @@ master admin turned off ClickHouse's disk notification.
   [Audit Log Export](/docs/configuration/audit-log-export) describes, and the
   export goes on after the last entry it sent. If a job loads the files by
   their names, let it load the files from that time once more by theirs.
+- **OneUptime now does what `ssl-mode` in a MySQL connection string says.**
+  For Data Observability and Data Security, releases up to 18.7 passed over
+  that setting and connected without TLS. Where it asks for TLS, a database
+  that offers none, or whose certificate is not trusted, is refused now, and
+  the error names the setting to change.
+  [TLS to PostgreSQL, Redshift and MySQL](/docs/data-observability/connect#tls-to-postgresql-redshift-and-mysql)
+  lists what each value does.
 - **From the release after 18.7.0, the Kubernetes agent runs its log tailer,
   cost agent and AI agent from the `oneuptime/agent` image.** The
   `kubernetes-log-tailer`, `kubernetes-cost-agent` and `kubernetes-ai-agent`

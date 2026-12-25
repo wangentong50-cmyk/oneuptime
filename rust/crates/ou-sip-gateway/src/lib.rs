@@ -11,30 +11,39 @@
 //! - [`goertzel`]: keypad answers in the audio, beside RFC 4733 events, with
 //!   barge-in (1 acknowledges, 2 escalates, 3 resolves, as the app's action
 //!   links say);
-//! - [`inbound`] and [`registrar`]: inbound calls for Incoming Call Policies,
-//!   and the trunk's registration;
+//! - [`inbound`], [`webhook`] and [`registrar`]: inbound calls for Incoming
+//!   Call Policies, how OneUptime is asked what to do with them, and the
+//!   trunk's registration;
 //! - [`tts`]: Piper, eSpeak-NG, or a tone;
 //! - [`server`]: the signed control API the app calls.
 
 pub mod callbacks;
+mod calls;
 pub mod client;
 pub mod config;
 pub mod digest;
 pub mod g711;
 pub mod goertzel;
+mod in_call;
 pub mod inbound;
 pub mod js;
+mod leg;
+mod other_end;
 pub mod registrar;
 pub mod rtp;
 pub mod sdp;
 pub mod server;
 pub mod sip_message;
+mod sound;
 pub mod srtp;
+mod transaction;
 pub mod transport;
 pub mod tts;
+pub mod webhook;
 
 pub use callbacks::{sign_gateway_body, verify_gateway_signature, SIGNATURE_HEADER};
 pub use config::{run, GatewaySettings};
+pub use transaction::SipTimers;
 
 /// What went wrong, in the words the Node.js gateway used where it had them.
 #[derive(Debug, thiserror::Error)]

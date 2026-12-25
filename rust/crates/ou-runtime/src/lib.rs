@@ -1,7 +1,7 @@
 //! Core HTTP/process runtime primitives for OneUptime Rust services:
 //! - `StartupGate` (503 HTML/JSON gate until all routes and dependencies are mounted)
 //! - `/status`, `/status/live`, `/status/ready`, `/health`, `/ready`, `/app-name`, `/version`
-//! - Tracing initialization and graceful shutdown drain coordination
+//! - The process's log ([`init_tracing`], [`log_lines`]) and graceful shutdown drain coordination
 //! - OneUptime's metrics about itself ([`app_metrics`]), in Prometheus's text format and sent over
 //!   OTLP, with the requests telemetry arrives by ([`ingest_metrics`])
 //! - A log level raised for a while from the Admin Dashboard ([`log_level`])
@@ -11,13 +11,19 @@
 
 pub mod app_metrics;
 pub mod faults;
+pub mod fleet_logs;
+pub mod hidden_values;
 pub mod ingest_metrics;
 pub mod job_places;
 pub mod log_level;
+mod log_lines;
+pub mod on_their_way;
 pub mod open_files;
 pub mod own_telemetry;
 pub mod requests;
 mod start;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 use app_metrics::{database, health, http};
 use axum::{
@@ -142,6 +148,9 @@ impl StartupGate {
 /// Callback type for synchronous liveness/readiness checks.
 pub type HealthCheckFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
+/// What a server that is ready goes on without: a sentence for each, for anybody to read.
+pub type GoesOnWithoutFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
 /// Process metadata, startup gate, health checks, and Prometheus counters.
 #[derive(Clone)]
 pub struct RuntimeState {
@@ -153,6 +162,7 @@ pub struct RuntimeState {
     http_requests_total: Arc<AtomicU64>,
     live_check: HealthCheckFn,
     ready_check: HealthCheckFn,
+    goes_on_without: GoesOnWithoutFn,
 }
 
 impl std::fmt::Debug for RuntimeState {
@@ -183,6 +193,7 @@ impl RuntimeState {
             http_requests_total: Arc::new(AtomicU64::new(0)),
             live_check: Arc::new(|| Ok(())),
             ready_check: Arc::new(|| Ok(())),
+            goes_on_without: Arc::new(Vec::new),
         }
     }
 
@@ -195,6 +206,12 @@ impl RuntimeState {
     /// Installs a custom readiness check callback.
     pub fn with_ready_check(mut self, check: HealthCheckFn) -> Self {
         self.ready_check = check;
+        self
+    }
+
+    /// Has `/status/ready` say what the server goes on without.
+    pub fn with_goes_on_without(mut self, goes_on_without: GoesOnWithoutFn) -> Self {
+        self.goes_on_without = goes_on_without;
         self
     }
 
@@ -293,6 +310,15 @@ fn ok_answer() -> Response {
     no_store_response((StatusCode::OK, Json(json!({ "status": "ok" }))).into_response())
 }
 
+/// What a server that is ready answers: that it is, and in `degraded` what it goes on `without`.
+fn ready_with(without: Vec<String>) -> Response {
+    if without.is_empty() {
+        return ok_answer();
+    }
+    let answer = Json(json!({ "status": "ok", "degraded": without }));
+    no_store_response((StatusCode::OK, answer).into_response())
+}
+
 /// `/status`, counted in `status.check.success` (Node's StatusAPI).
 async fn status_ok() -> Response {
     app_metrics::health::CHECK_SUCCESS.add(1.0, &[]);
@@ -354,7 +380,7 @@ fn ready_answer(state: &RuntimeState) -> Response {
                 .into_response(),
         ),
         GateState::Open => match (state.ready_check)() {
-            Ok(()) => ok_answer(),
+            Ok(()) => ready_with((state.goes_on_without)()),
             Err(reason) => retry_after_503(
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -826,63 +852,62 @@ pub enum LogStream {
     Stderr,
 }
 
-/// Initializes structured tracing output once per process (idempotent in tests).
-pub fn init_tracing(json_logs: bool) {
-    init_tracing_on(json_logs, LogStream::Stdout);
+/// How a process's log lines look, and where they go.
+#[derive(Debug, Clone, Copy)]
+pub struct LogOutput {
+    /// The process's name in a JSON line (`service`), as its telemetry about itself names it.
+    pub service: &'static str,
+    /// One JSON object a line (`LOG_FORMAT=json`), not text.
+    pub json: bool,
+    /// Where they are written.
+    pub stream: LogStream,
 }
 
-/// `init_tracing`, writing to `stream`, at the level [`log_filter`] gives for
-/// this process's `RUST_LOG` and `LOG_LEVEL`. A `LOG_LEVEL` it cannot use is
-/// logged as a warning once the logs are set up, as Node logs it at boot.
-pub fn init_tracing_on(json_logs: bool, stream: LogStream) {
+/// Sets up this process's logs at the level [`log_filter`] gives for its `RUST_LOG` and
+/// `LOG_LEVEL`. A `LOG_LEVEL` it cannot use is logged as a warning once the logs are set up, as
+/// Node logs it at boot.
+pub fn init_tracing(output: LogOutput) {
     let rust_log = std::env::var("RUST_LOG").ok();
     let log_level = std::env::var("LOG_LEVEL").ok();
     let (directives, warning) = log_filter_directives(rust_log.as_deref(), log_level.as_deref());
-    init_tracing_with(json_logs, stream, &directives);
+    init_tracing_with_collector(output, &directives, None);
     if let Some(warning) = warning {
         tracing::warn!("{warning}");
     }
 }
 
-/// Sets up this process's logs once, as text or JSON lines on `stream`, letting through
+/// Sets up this process's logs once, printed as `output` says ([`log_lines`]), letting through
 /// what the `EnvFilter` `directives` do - and, while a raise holds, more
 /// ([`log_level::apply_raised_log_level`]): they are filtered through the process's
 /// [`log_level::LogLevelSwitch`]. A separate per-layer filtered [`sqlx_slow_query_layer`]
 /// counts `sqlx::query` slow-statement warnings in `db.client.slow_query.count` even when
 /// `LOG_LEVEL` hides `WARN` lines from stdout. A later call changes nothing.
-pub fn init_tracing_with(json_logs: bool, stream: LogStream, directives: &str) {
-    init_tracing_with_collector(json_logs, stream, directives, None);
-}
-
-/// Same as [`init_tracing_with`], additionally teeing tracing logs and spans into
-/// `collector` when provided so binaries like `oneuptime-runner` and `oneuptime-probe`
-/// can export their own OTLP logs and spans without feedback loops (`#14100`).
+///
+/// The logs and spans go into `collector` too when provided, so binaries like
+/// `oneuptime-runner` and `oneuptime-probe` can export their own OTLP logs and spans without
+/// feedback loops (`#14100`). The warnings and errors are held for OneUptime Health to show
+/// ([`fleet_logs`]).
 pub fn init_tracing_with_collector(
-    json_logs: bool,
-    stream: LogStream,
+    output: LogOutput,
     directives: &str,
     collector: Option<&own_telemetry::OwnTelemetryCollector>,
 ) {
-    let writer = match stream {
+    let writer = match output.stream {
         LogStream::Stdout => BoxMakeWriter::new(std::io::stdout),
         LogStream::Stderr => BoxMakeWriter::new(std::io::stderr),
     };
     app_metrics::process::starts_now();
     let (switch, filter) = log_level::LogLevelSwitch::new(directives);
-    let logs = tracing_subscriber::fmt::layer().with_writer(writer);
-    let inner_dispatch = if json_logs {
-        tracing::Dispatch::new(
-            Registry::default()
-                .with(LogLineCounter.and_then(logs.json()).with_filter(filter))
-                .with(sqlx_slow_query_layer()),
-        )
-    } else {
-        tracing::Dispatch::new(
-            Registry::default()
-                .with(LogLineCounter.and_then(logs).with_filter(filter))
-                .with(sqlx_slow_query_layer()),
-        )
-    };
+    let lines = log_lines::LogLines::new(
+        writer,
+        output.json.then_some(output.service),
+        Some(fleet_logs::this_process()),
+    );
+    let inner_dispatch = tracing::Dispatch::new(
+        Registry::default()
+            .with(LogLineCounter.and_then(lines).with_filter(filter))
+            .with(sqlx_slow_query_layer()),
+    );
     let tee = match collector {
         Some(collector) => collector.tee_subscriber(inner_dispatch),
         None => own_telemetry::own_telemetry_collector()
@@ -1006,6 +1031,7 @@ mod tests {
     use axum::body::Body;
     use axum::routing::post;
     use http_body_util::BodyExt;
+    use serde_json::Value;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use tower::ServiceExt;
@@ -1368,6 +1394,41 @@ mod tests {
         Ok(())
     }
 
+    /// A server that goes on without ClickHouse or Valkey is ready, and says so (#17777).
+    #[tokio::test]
+    async fn a_ready_server_says_what_it_goes_on_without() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let is_away = Arc::new(AtomicBool::new(true));
+        let away = Arc::clone(&is_away);
+        let state = RuntimeState::new("api", "OneUptime", "18.8.0", "abc1234")
+            .with_goes_on_without(Arc::new(move || {
+                let without = away.load(Ordering::SeqCst);
+                without
+                    .then(|| "ClickHouse does not answer.".to_string())
+                    .into_iter()
+                    .collect()
+            }));
+        state.gate().open();
+        let app = build_runtime_router(state, Router::new());
+        let ready = || {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .uri("/status/ready")
+                    .body(Body::empty())?;
+                let answer = app.oneshot(request).await?;
+                let status = answer.status();
+                let said: Value = serde_json::from_str(&read_body(answer).await)?;
+                Ok::<_, Box<dyn std::error::Error>>((status, said))
+            }
+        };
+        let degraded = json!({"status": "ok", "degraded": ["ClickHouse does not answer."]});
+        assert_eq!(ready().await?, (StatusCode::OK, degraded));
+        is_away.store(false, Ordering::SeqCst);
+        assert_eq!(ready().await?, (StatusCode::OK, json!({"status": "ok"})));
+        Ok(())
+    }
+
     #[test]
     fn each_line_the_logs_let_through_is_counted_by_its_severity() {
         let counted = |severity: &str| health::LOG_COUNT.sum_of(&[("severity", severity)]);
@@ -1576,11 +1637,19 @@ mod tests {
         );
         assert_eq!(parse_vm_rss_bytes("VmRSS:\tinvalid\n"), 0);
         assert_eq!(parse_vm_rss_bytes("Name:\ttest\n"), 0);
-        init_tracing(false);
+        let output = LogOutput {
+            service: "api",
+            json: false,
+            stream: LogStream::Stdout,
+        };
+        init_tracing(output);
         assert!(tracing::dispatcher::has_been_set());
         // A second call (e.g. JSON logs requested later) leaves the first subscriber in place.
-        init_tracing(true);
-        init_tracing_on(false, LogStream::Stderr);
+        init_tracing(LogOutput {
+            json: true,
+            stream: LogStream::Stderr,
+            ..output
+        });
         assert!(tracing::dispatcher::has_been_set());
     }
 

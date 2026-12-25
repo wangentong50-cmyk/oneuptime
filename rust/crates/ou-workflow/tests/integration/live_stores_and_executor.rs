@@ -140,7 +140,7 @@ fn simple_manual_workflow(wf_id: &str, project_id: &str) -> WorkflowDefinition {
             ],
             edges: vec![WorkflowEdge {
                 source_node_id: "trigger-1".to_owned(),
-                source_port_id: "out".to_owned(),
+                source_port_id: "success".to_owned(),
                 target_node_id: "log-1".to_owned(),
             }],
         },
@@ -492,7 +492,7 @@ async fn workflow_job_executor_runs_pg_queued_workflow_end_to_end_on_worker_runt
         "edges": [
             {
                 "source": "n-trigger",
-                "sourceHandle": "out",
+                "sourceHandle": "success",
                 "target": "n-email",
                 "targetHandle": "in"
             }
@@ -902,7 +902,7 @@ async fn huntress_webhook_records_state_in_pg_handles_blocked_project_403_and_re
         rv["incident-title"],
         "Huntress: Incident on SRV-09 (Contoso MSP)"
     );
-    assert_eq!(rv["incident-severity-id"], sev_crit.to_string());
+    assert_eq!(rv["incident-severity-id"], json!(sev_crit));
     let created_label_id = rv["organization-label-id"]
         .as_str()
         .ok_or("expected organization-label-id")?;

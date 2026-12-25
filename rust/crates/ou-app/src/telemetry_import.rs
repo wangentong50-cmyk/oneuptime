@@ -3,16 +3,18 @@
 //! metrics ingest as a collector's cloud receiver would have sent them, as Node's App handed
 //! the read its `OtelMetricsIngestService`.
 //!
-//! Where this process runs Telemetry, through the shared OTLP pipeline every other metric goes
-//! through - drop filters, scrub and pipeline rules, retention, the project's budgets, the
-//! catalog. Where it does not, the rows are written to the metrics store as they are, as
-//! ingest writes a stream's metrics with no pipeline at hand.
+//! It goes through the shared OTLP pipeline every other metric goes through - drop filters, scrub
+//! and pipeline rules, retention, the project's budgets, the catalog. Where that could not start,
+//! the rows are written to the metrics store as they are, as ingest writes a stream's metrics
+//! with no pipeline at hand.
 
 use crate::probes::ClickHouseInserts;
 use async_trait::async_trait;
 use ou_ingest::otlp_bridge::{ingest_otlp_logs_into, ingest_otlp_metrics_raw};
 use ou_telemetry::ingestion_keys::{IngestionKeyError, ProjectAdmission};
-use ou_telemetry::otlp_codec::{decode_logs_json, decode_metrics_json};
+use ou_telemetry::otlp_codec::{
+    decode_logs_json, decode_metrics_json, OtlpLogsRequest, OtlpMetricsRequest,
+};
 use ou_telemetry::OtlpIngestService;
 use ou_workers::TelemetryImporter;
 use serde_json::Value;
@@ -35,8 +37,8 @@ impl std::fmt::Debug for ServerTelemetryImporter {
 }
 
 impl ServerTelemetryImporter {
-    /// Through `otlp`, the process's shared ingest when it runs Telemetry, else straight into
-    /// `store`; a project admitted as `admission` admits it.
+    /// Through `otlp`, the process's shared ingest, else straight into `store`; a project
+    /// admitted as `admission` admits it.
     pub fn new(
         otlp: Option<Arc<OtlpIngestService>>,
         store: ClickHouseInserts,
@@ -60,18 +62,9 @@ impl TelemetryImporter for ServerTelemetryImporter {
     ) -> Result<usize, String> {
         let bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
         let request = decode_metrics_json(&bytes).map_err(|error| error.to_string())?;
-        ingest_otlp_metrics_raw(
-            &self.store,
-            self.otlp.as_deref(),
-            &project_id.to_string(),
-            source_id,
-            None,
-            &request,
-            false,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        )
-        .await
-        .map_err(|error| error.to_string())
+        let bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.import_decoded_metrics(project_id, source_id, &request, bytes)
+            .await
     }
 
     async fn import_logs(
@@ -82,14 +75,46 @@ impl TelemetryImporter for ServerTelemetryImporter {
     ) -> Result<usize, String> {
         let bytes = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
         let request = decode_logs_json(&bytes).map_err(|error| error.to_string())?;
+        let bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.import_decoded_logs(project_id, source_id, &request, bytes)
+            .await
+    }
+
+    async fn import_decoded_metrics(
+        &self,
+        project_id: Uuid,
+        source_id: &str,
+        request: &OtlpMetricsRequest,
+        bytes: u64,
+    ) -> Result<usize, String> {
+        ingest_otlp_metrics_raw(
+            &self.store,
+            self.otlp.as_deref(),
+            &project_id.to_string(),
+            source_id,
+            None,
+            request,
+            bytes,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    async fn import_decoded_logs(
+        &self,
+        project_id: Uuid,
+        source_id: &str,
+        request: &OtlpLogsRequest,
+        bytes: u64,
+    ) -> Result<usize, String> {
         ingest_otlp_logs_into(
             &self.store,
             self.otlp.as_deref(),
             &project_id.to_string(),
             source_id,
             None,
-            &request,
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            request,
+            bytes,
         )
         .await
         .map_err(|error| error.to_string())

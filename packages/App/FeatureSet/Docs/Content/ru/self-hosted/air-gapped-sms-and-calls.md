@@ -61,6 +61,7 @@ flowchart TB
 
 - **Сигнализация:** RFC 3261 SIP по UDP, TCP или TLS с дайджест-аутентификацией RFC 2617 MD5 и RFC 7616 SHA-256.
 - **Медиапоток:** потоковая передача RTP по RFC 3550 с кодеками 8 кГц G.711 PCMU (`PT 0`) и PCMA (`PT 8`).
+- **Время вызова:** телефон человека, которого вызывают, звонит 30 секунд. Если за это время никто не ответит, шлюз прекращает вызов и сообщает OneUptime, что никто не ответил.
 - **Интерактивный DTMF:** принимает как пакеты RFC 4733 `telephone-event`, так и внутриполосные тональные сигналы по алгоритму Гёрцеля с мгновенным прерыванием воспроизведения (`1` — подтвердить, `2` — эскалировать, `3` — устранить).
 - **Автономный синтез речи:** использует локальные нейронные голосовые модели Piper ONNX, смонтированные в `/voices`, а при их отсутствии автоматически переключается на встроенный многоязычный синтез eSpeak-NG.
 - **Аутентификация:** все запросы `/call`, `/test`, ссылки действий и вебхуки статуса звонков подписываются с помощью HMAC-SHA256 (`X-OneUptime-Signature`).
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > Каждый звонок занимает два порта аудиодиапазона, поэтому диапазона по умолчанию (от 10000 до 10200) хватает на 101 одновременный звонок. Если звонить большему числу людей сразу, следующий звонок ждёт свободного порта до минуты. После этого он использует любой другой свободный порт, и межсетевой экран, который пропускает только этот диапазон, может оставить звонок без звука. Чтобы расширить диапазон, задайте `sipVoiceGateway.rtp.portMin` и `sipVoiceGateway.rtp.portMax` либо `SIP_RTP_PORT_MIN` и `SIP_RTP_PORT_MAX` в `config.env`.
 
+> [!IMPORTANT]
+> К аудиопортам (от 10000 до 10200) нужен доступ только вашей АТС. Разрешите их в межсетевом экране только для её адреса, а также для адресов ваших телефонов, если АТС направляет их звук напрямую (direct media). Шлюз принимает звук и нажатия клавиш только с того адреса, который АТС называет для звонка. За трансляцией адресов (NAT) он узнаёт настоящий адрес один раз, в начале звонка. Если он отбрасывает что-то другое, это записывается в его журнал один раз за звонок. Если ваша АТС умеет шифровать звук, задайте `SIP_SRTP_MODE=required` в `config.env` или `sipVoiceGateway.sip.srtpMode: required`.
+
 ### Установите локальные нейронные голоса Piper
 
 Образ контейнера включает как нейронный TTS-бинарник **Piper ONNX** (`piper`), так и **eSpeak-NG** без загрузок во время работы, поэтому голосовые звонки работают офлайн сразу из коробки. Чтобы перейти с eSpeak-NG на естественные многоязычные нейронные голоса (например, французский `fr_FR`, немецкий `de_DE` или английский `en_US`), разместите пары файлов `.onnx` и `.onnx.json` в `/voices`:
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 В Docker Compose задайте `SIP_REGISTER_ENABLED=true`, `SIP_REGISTER_EXPIRES=300`, а при необходимости `SIP_AUTH_USERNAME` и `SIP_PUBLIC_HOST` в `config.env`. Текущее состояние регистрации (`disabled`, `registering`, `registered`, `failed`), срок действия и признак деградации отображаются в `GET /healthz` и `POST /test`, а при завершении работы шлюз корректно снимает регистрацию с `Expires: 0`.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### Шифрование голосового трафика (SDES-SRTP)
 

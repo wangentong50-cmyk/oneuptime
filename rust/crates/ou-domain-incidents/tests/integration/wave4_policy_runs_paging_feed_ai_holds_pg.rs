@@ -24,7 +24,7 @@
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
 use ou_cache::{CacheBackend, LocalCacheBackend};
 use ou_config::EnvSource;
-use ou_db_pg::workspace_messaging::NotPortedWorkspaceMessaging;
+use ou_db_pg::workspace_messaging::{NotPortedWorkspaceMessaging, WorkspaceMessaging};
 use ou_db_pg::{PgHookRegistry, PgService, PgServiceConfig, SqlxPgExecutor};
 use ou_domain_incidents::hooks::{register_model_hooks, IncidentsHookDeps};
 use ou_domain_incidents::live_notifications::LiveNotificationDispatcher;
@@ -67,6 +67,7 @@ use ou_domain_incidents::policy_runs::user_on_call_pending::{
     execute_pending_user_on_call_logs, run_stuck_notification_check,
     write_notification_status_while_still, UserOnCallPendingDeps,
 };
+use ou_domain_incidents::readiness::PersonReadiness;
 use ou_domain_incidents::schedule_math::HolidayDates;
 use ou_domain_incidents::state::{
     DomainError, HolidayCalendarRecord, NotificationDispatcher, OnCallStore,
@@ -158,7 +159,7 @@ impl NotificationDispatcher for FailingNotificationDispatcher {
     async fn dispatch_setup_reminder(
         &self,
         _project_id: &str,
-        _user_id: &str,
+        _person: &PersonReadiness,
     ) -> Result<(), DomainError> {
         Ok(())
     }
@@ -648,6 +649,7 @@ async fn wave4_ai_holds_review_release_and_classify_pg() -> TestResult {
         ReviewAiHoldsDeps {
             pool: &pool,
             service: &service,
+            cache: &LocalCacheBackend::new(16),
             oncall_store: Arc::clone(&oncall_store),
             dispatcher: Arc::clone(&dispatcher),
             run_message_config: &run_msg_cfg,
@@ -777,9 +779,11 @@ async fn a_held_page_is_handed_over_however_many_others_are_held() -> TestResult
     let dispatcher: Arc<dyn NotificationDispatcher> =
         Arc::new(RecordingNotificationDispatcher::default());
     let run_msg_cfg = RunMessageConfig::default();
+    let cache = LocalCacheBackend::new(16);
     let deps = || ReviewAiHoldsDeps {
         pool: &pool,
         service: &service,
+        cache: &cache,
         oncall_store: Arc::clone(&oncall_store),
         dispatcher: Arc::clone(&dispatcher),
         run_message_config: &run_msg_cfg,
@@ -1420,10 +1424,10 @@ async fn wave4_user_on_call_pending_merges_claims_and_stuck_check_pg() -> TestRe
         )
         .await?;
 
-    // Stuck UserOnCallLogTimeline rows (one 20 min ago, one 30 hours ago)
+    // Stuck UserOnCallLogTimeline rows (one 25 and a half hours ago, one 30 hours ago)
     let stuck_recent = Uuid::new_v4();
     let stuck_old = Uuid::new_v4();
-    for (nid, age_mins) in [(stuck_recent, 20i64), (stuck_old, 30 * 60)] {
+    for (nid, age_mins) in [(stuck_recent, 25 * 60 + 30i64), (stuck_old, 30 * 60)] {
         sqlx::query(
             r#"INSERT INTO "UserOnCallLogTimeline" ("_id", "version", "projectId",
                  "onCallDutyPolicyExecutionLogId", "onCallDutyPolicyExecutionLogTimelineId",
@@ -1587,12 +1591,11 @@ async fn wave4_paging_feed_runs_all_record_kinds_and_recovery_pg() -> TestResult
 
     let dashboard_url = DashboardUrl::new(true, "oneuptime.test");
     let cache = LocalCacheBackend::new(128);
-    let ws = NotPortedWorkspaceMessaging;
+    let ws: Arc<dyn WorkspaceMessaging> = Arc::new(NotPortedWorkspaceMessaging);
     let deps = PagingFeedDeps {
         pool: &pool,
         service: &service,
         dashboard_url: &dashboard_url,
-        run_messages: None,
         workspace_messaging: Some(&ws),
         cache: Some(&cache),
     };
@@ -2008,6 +2011,7 @@ async fn wave4_shift_materializer_and_reminders_sweep_and_change_pass_pg() -> Te
         cache: Some(&cache),
     };
     let stats1 = run_shift_reminder_sweep(&deps, now, &|| false).await?;
+    on_their_way::finish().await;
     assert!(stats1.sent >= 1, "stats1={stats1:?}");
     assert!(stats1.skipped_no_policy >= 1, "stats1={stats1:?}");
     assert!(stats1.watermark_written_at.is_some());
@@ -2048,6 +2052,7 @@ async fn wave4_shift_materializer_and_reminders_sweep_and_change_pass_pg() -> Te
         now + ChronoDuration::minutes(10),
     )
     .await;
+    on_their_way::finish().await;
     assert_eq!(change_stats.errors, 0, "change_stats={change_stats:?}");
     assert!(
         change_stats.reassigned_sent >= 1 || change_stats.catch_ups_sent >= 1,

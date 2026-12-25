@@ -35,7 +35,7 @@ ou-data-classifier.workspace = true
 ou-databases.workspace = true
 ou-db-ch.workspace = true
 ou-db-pg.workspace = true
-ou-http-kit.workspace = true
+ou-http-kit = { workspace = true, features = ["openssl"] }
 # The words of a record a setup action makes, in the language of the person it is made for.
 ou-i18n.workspace = true
 ou-jobs.workspace = true
@@ -88,17 +88,25 @@ futures.workspace = true
 # The tests reach a Git server on this machine, which the egress guard never lets them.
 ou-code-host = { workspace = true, features = ["testing"] }
 http-body-util.workspace = true
+# What a request to a model's server asks an outbound proxy for.
+ou-http-kit = { workspace = true, features = ["testing"] }
 ou-base-api = { workspace = true, features = ["testkit"] }
 ou-db-ch = { workspace = true, features = ["testing"] }
 ou-db-pg = { workspace = true, features = ["testing"] }
+# The reads the tests ask as Ask AI and an investigation ask them (tests only).
+ou-mcp.workspace = true
 ou-notifications = { version = "18.8.0", path = "../ou-notifications", features = ["testkit"] }
 # Test connection through a Runner runs the Runner's ingress and executor (tests only).
 ou-runbook.workspace = true
 # Test connection of an AI provider account asks a fake provider (tests only).
 ou-security-connectors = { workspace = true, features = ["testing"] }
+# What a request is answered with, and what the log says of it.
+ou-runtime = { workspace = true, features = ["testing"] }
 ou-testkit.workspace = true
 # A read of a company AI tool writes its conversations through a trace ingest whose WAL is kept
 # in a directory of the test's own (tests only).
 tempfile.workspace = true
+# A test moves the clock instead of waiting for what a run does every minute.
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 tracing-subscriber.workspace = true

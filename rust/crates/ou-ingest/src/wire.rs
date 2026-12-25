@@ -16,19 +16,24 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine as _;
 use brotli::Decompressor as BrotliDecompressor;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::bufread::GzDecoder;
+use flate2::read::ZlibDecoder;
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt as _;
 use ou_config::js_json;
 use ou_db_ch::{ClickHouseError, IngestBuffer, WalRecord};
 use ou_security::{is_private_network_address, ClientIpResolver};
+use ou_telemetry::decode_budget;
+use ou_telemetry::decode_share::{in_its_share, unpack_in_share, wait_for_share};
 use ou_telemetry::decompress::{decompress_payload_with_limit, ContentEncoding, DecompressError};
 use ou_telemetry::unpacked::{note_request_refused, Unpacked, UnpackedTooLarge};
 use serde::de::IgnoredAny;
 use serde_json::{Map, Value};
 use sha1::Sha1;
-use std::cell::{Cell, OnceCell};
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::convert::Infallible;
+use std::future::Future;
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
@@ -125,6 +130,22 @@ pub(crate) async fn log_requests_too_large(request: Request, next: Next) -> Resp
     Response::from_parts(parts, Body::from(said))
 }
 
+/// The layer that gives each request its share of the memory for those that are read at the same
+/// time (`TELEMETRY_DECODE_MAX_INFLIGHT_BYTES`). One that is refused because there is no room for
+/// it is to come again, whatever its route answers one that is too large.
+pub(crate) async fn hold_share(request: Request, next: Next) -> Response {
+    let budget = decode_budget::global();
+    let (mut response, has_no_room) = in_its_share(&budget, next.run(request)).await;
+    if has_no_room && response.status().is_client_error() {
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        let retry_after = HeaderValue::from(NO_ROOM_RETRY_AFTER_SECONDS);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, retry_after);
+    }
+    response
+}
+
 /// Formats Node's unexplained 500 error message and optional 8-hex `"reference"`
 /// matching `ou_wire::build_error_response(ExceptionCode::ServerException, "", ...)`.
 pub fn unexplained_server_error_parts(request_id: Option<&str>) -> (String, Option<String>) {
@@ -198,6 +219,9 @@ pub enum WireCodecError {
     /// ClickHouse ingest buffer write error.
     #[error("ingest buffer error: {0}")]
     Buffer(#[from] ClickHouseError),
+    /// It was read, but cannot be stored now.
+    #[error("{0}")]
+    NotStored(String),
 }
 
 // ============================================================================
@@ -424,10 +448,18 @@ pub fn snappy_compress_block(input: &[u8]) -> Vec<u8> {
 // 2. Bounded Gzip / Deflate / HTTP Content-Encoding Decoding
 // ============================================================================
 
-/// Decompresses a gzip stream up to `max_bytes`, failing fast with `TooLarge`.
+/// Decompresses a gzip stream up to `max_bytes`, failing fast with `TooLarge`. A stream may be
+/// several, one after another: all are read, as zlib does, up to zeros that only fill it up.
 pub fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, WireCodecError> {
-    let decoder = GzDecoder::new(input);
-    read_bounded(decoder, max_bytes)
+    let (mut out, mut rest) = (Vec::new(), input);
+    loop {
+        let mut decoder = GzDecoder::new(rest);
+        read_onto(&mut out, &mut decoder, max_bytes)?;
+        rest = decoder.into_inner();
+        if rest.first().is_none_or(|next| *next == 0) {
+            return Ok(out);
+        }
+    }
 }
 
 /// Decompresses a zlib/deflate stream up to `max_bytes`.
@@ -463,20 +495,40 @@ pub fn zstd_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, WireCodec
 }
 
 fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, WireCodecError> {
-    let mut limited = reader.take(max_bytes.saturating_add(1) as u64);
     let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
+    read_onto(&mut out, reader, max_bytes)?;
+    Ok(out)
+}
+
+/// Reads all of `reader` onto `out`, which holds at most `max_bytes` then.
+fn read_onto<R: Read>(
+    out: &mut Vec<u8>,
+    reader: R,
+    max_bytes: usize,
+) -> Result<(), WireCodecError> {
+    let left = max_bytes.saturating_sub(out.len());
+    reader
+        .take(left.saturating_add(1) as u64)
+        .read_to_end(out)
         .map_err(|e| WireCodecError::Decompression(e.to_string()))?;
     if out.len() > max_bytes {
         return Err(WireCodecError::TooLarge { max_bytes });
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Returns true if `bytes` start with the two-byte gzip magic header (`0x1f 0x8b`).
 pub fn is_gzip_magic(bytes: &[u8]) -> bool {
     bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+}
+
+/// What `bytes` say where they are text, with U+FFFD for a letter that is no UTF-8. `None` for
+/// what has a zero byte beside such a letter, as protobuf does.
+pub(crate) fn text_of_bytes(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some(Cow::Borrowed(text)),
+        Err(_) => (!bytes.contains(&0)).then(|| String::from_utf8_lossy(bytes)),
+    }
 }
 
 /// Decodes an HTTP body according to `Content-Encoding` (`identity`, `gzip`,
@@ -574,7 +626,7 @@ pub struct ProtoReader<'a> {
     pos: usize,
     depth: usize,
     /// What has been read takes, over all messages of the body.
-    taken: Rc<Cell<usize>>,
+    taken: Rc<RefCell<Unpacked>>,
 }
 
 impl<'a> ProtoReader<'a> {
@@ -584,7 +636,7 @@ impl<'a> ProtoReader<'a> {
             buf,
             pos: 0,
             depth: 0,
-            taken: Rc::default(),
+            taken: Rc::new(RefCell::new(Unpacked::decoded())),
         }
     }
 
@@ -604,15 +656,14 @@ impl<'a> ProtoReader<'a> {
         })
     }
 
-    /// What has been read takes, over all messages of the body.
-    pub(crate) fn taken(&self) -> usize {
-        self.taken.get()
+    /// Counts in `unpacked` what has been read with this reader and those of its parts.
+    pub(crate) fn count_in(&self, unpacked: &mut Unpacked) -> Result<(), UnpackedTooLarge> {
+        unpacked.add_part(&self.taken.borrow())
     }
 
     /// Counts `bytes` that what is read takes.
     fn take(&self, bytes: usize) -> Result<(), WireCodecError> {
-        self.taken.set(self.taken.get().saturating_add(bytes));
-        Ok(Unpacked::decoded().add(self.taken.get())?)
+        Ok(self.taken.borrow_mut().add(bytes)?)
     }
 
     /// Returns true if there are unread bytes remaining.
@@ -754,6 +805,19 @@ impl<'a> ProtoReader<'a> {
         self.take(MESSAGE_BYTES)?;
         let bytes = self.read_bytes()?;
         self.part(bytes)
+    }
+
+    /// Gives `read` the number and the wire type of each field of this message, whose value it
+    /// has to read or to skip.
+    pub fn each_field(
+        mut self,
+        mut read: impl FnMut(&mut Self, u32, u8) -> Result<(), WireCodecError>,
+    ) -> Result<(), WireCodecError> {
+        while self.has_remaining() {
+            let (field, wire_type) = self.read_tag()?;
+            read(&mut self, field, wire_type)?;
+        }
+        Ok(())
     }
 
     /// Skips an unknown field according to its wire type.
@@ -1203,18 +1267,33 @@ pub async fn write_ch_rows(
     if rows.is_empty() {
         return Ok(());
     }
+    buffer.append(&ndjson_record(table, rows)).await
+}
+
+/// [`write_ch_rows`] of what OneUptime worked out itself from what it was sent: no telemetry a
+/// project sent ([`IngestBuffer::append_own`]).
+pub(crate) async fn write_own_rows(
+    buffer: &dyn IngestBuffer,
+    table: &str,
+    rows: &[Value],
+) -> Result<(), ClickHouseError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    buffer.append_own(&ndjson_record(table, rows)).await
+}
+
+fn ndjson_record(table: &str, rows: &[Value]) -> WalRecord {
     let mut payload = Vec::with_capacity(rows.len() * 128);
     for row in rows {
         // A `Value` always serializes: its Display is its compact JSON.
         payload.extend_from_slice(row.to_string().as_bytes());
         payload.push(b'\n');
     }
-    buffer
-        .append(&WalRecord {
-            table: table.to_string(),
-            payload,
-        })
-        .await
+    WalRecord {
+        table: table.to_string(),
+        payload,
+    }
 }
 
 /// Builds a JSON `{ "message": ... }` error response with the given HTTP status.
@@ -1321,7 +1400,7 @@ pub fn map_wire_codec_error(err: WireCodecError) -> Response {
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             format!("Unsupported Content-Encoding: {enc}."),
         ),
-        WireCodecError::Buffer(_) => {
+        WireCodecError::Buffer(_) | WireCodecError::NotStored(_) => {
             json_refusal_with_retry_after(StatusCode::SERVICE_UNAVAILABLE, "Ingest buffer busy.", 5)
         }
         other => json_refusal(StatusCode::BAD_REQUEST, other.to_string()),
@@ -1403,6 +1482,68 @@ pub fn decode_body_http(
     .map_err(map_wire_codec_error)
 }
 
+/// How soon a request that there is no room for may come again.
+pub(crate) const NO_ROOM_RETRY_AFTER_SECONDS: u64 = 5;
+/// What a request takes for each byte of its unpacked body, as far as that can be told before it
+/// is read: its JSON or its messages, and the records made of them. What smaller records take
+/// beyond that is counted as they are read.
+const SHARE_PER_BYTE: usize = 12;
+
+/// Waits until there is room for a request whose unpacked body is `bytes` long.
+pub(crate) async fn wait_for_room(bytes: usize) -> Result<(), UnpackedTooLarge> {
+    let share = bytes.saturating_mul(SHARE_PER_BYTE);
+    Ok(wait_for_share(share).await?)
+}
+
+/// Unpacks a body with `unpacking`, which says how long it is then, and waits until there is room
+/// for its request.
+pub(crate) async fn unpack_in_room<T, E>(
+    unpacking: impl Future<Output = Result<(T, usize), E>>,
+) -> Result<Result<T, E>, UnpackedTooLarge> {
+    let unpacking = async {
+        let unpacked = unpacking.await;
+        unpacked.map(|(unpacked, bytes)| (unpacked, bytes.saturating_mul(SHARE_PER_BYTE)))
+    };
+    Ok(unpack_in_share(unpacking).await?)
+}
+
+/// An HTTP request's body, unpacked, once there is room for the request, or the answer to one
+/// that cannot be read. It may be `max_bytes` long as it is sent and as it is unpacked.
+pub(crate) async fn read_body_http(
+    headers: &HeaderMap,
+    raw: &[u8],
+    max_bytes: usize,
+    allow_snappy: bool,
+) -> Result<Vec<u8>, Response> {
+    let encoding = header_str(headers, "content-encoding").unwrap_or("").trim();
+    let unpack = || decode_http_body(headers, raw, max_bytes, max_bytes, allow_snappy);
+    let body = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        wait_for_room(raw.len()).await.map(|()| unpack())
+    } else {
+        unpack_in_room(async { unpack().map(with_its_length) }).await
+    };
+    body.map_err(too_large_http)?.map_err(map_wire_codec_error)
+}
+
+/// [`read_body_http`] of a body that is packed with snappy though its headers do not say so, or
+/// is taken as it is where it is not.
+pub(crate) async fn read_snappy_or_raw_http(
+    raw: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, Response> {
+    let unpacking = async {
+        let unpacked = snappy_decompress(raw, max_bytes);
+        Ok(with_its_length(unpacked.unwrap_or_else(|_| raw.to_vec())))
+    };
+    let body = unpack_in_room(unpacking).await.map_err(too_large_http)?;
+    body.map_err(map_wire_codec_error)
+}
+
+fn with_its_length(body: Vec<u8>) -> (Vec<u8>, usize) {
+    let bytes = body.len();
+    (body, bytes)
+}
+
 /// Writes ClickHouse `JSONEachRow` records via `IngestBuffer`, returning `503`
 /// with `Retry-After: 5` on buffer failure.
 pub async fn write_rows_http(
@@ -1415,12 +1556,27 @@ pub async fn write_rows_http(
         .map_err(|err| map_wire_codec_error(WireCodecError::Buffer(err)))
 }
 
+/// [`write_rows_http`] of what OneUptime worked out itself ([`write_own_rows`]).
+pub(crate) async fn write_own_rows_http(
+    buffer: &dyn IngestBuffer,
+    table: &str,
+    rows: &[Value],
+) -> Result<(), Response> {
+    write_own_rows(buffer, table, rows)
+        .await
+        .map_err(|err| map_wire_codec_error(WireCodecError::Buffer(err)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::HeaderValue;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use ou_telemetry::decode_budget::TelemetryDecodeByteBudget;
     use serde_json::json;
+    use std::io::Write as _;
 
     #[tokio::test]
     async fn wire_compression_body_limits_protobuf_reader_and_error_responses_cover_edges() {
@@ -1545,6 +1701,39 @@ mod tests {
     }
 
     /// A body of many brackets is no JSON for that, and is taken as the text it is.
+    /// Its share is told by its unpacked body, packed or not.
+    #[tokio::test]
+    async fn a_request_waits_for_what_its_body_comes_to() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const MB: usize = 1024 * 1024;
+        let budget = TelemetryDecodeByteBudget::new(64 * MB);
+        let body = vec![b' '; 3 * MB];
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&body)?;
+        let packed = gzip.finish()?;
+        for (encoding, sent) in [("identity", &body), ("gzip", &packed)] {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-encoding", HeaderValue::from_static(encoding));
+            for (max_bytes, answer) in [
+                (3 * MB, Ok(3 * MB)),
+                (3 * MB - 1, Err(StatusCode::PAYLOAD_TOO_LARGE)),
+            ] {
+                let request = async {
+                    let read = read_body_http(&headers, sent, max_bytes, false).await;
+                    if read.is_ok() {
+                        assert_eq!(budget.in_flight_bytes(), 3 * MB * SHARE_PER_BYTE);
+                    }
+                    read.map(|body| body.len())
+                        .map_err(|refusal| refusal.status())
+                };
+                let read = in_its_share(&budget, request).await;
+                assert_eq!(read, (answer, false), "{encoding}");
+                assert_eq!(budget.in_flight_bytes(), 0);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn json_is_counted_before_it_is_read() {
         let read = |text: &str| read_json(text.as_bytes(), &mut Unpacked::default());
@@ -1575,7 +1764,11 @@ mod tests {
         reader.read_tag()?;
         assert_eq!(reader.read_packed_varints()?, [1, 2, 3]);
         let read = MESSAGE_BYTES + TEXT_BYTES + "shop".len() + LIST_BYTES + 3 * NUMBER_BYTES;
-        assert_eq!((reader.taken(), label.taken()), (read, read));
+        for counted in [reader, label] {
+            let mut unpacked = Unpacked::default();
+            counted.count_in(&mut unpacked)?;
+            assert_eq!(unpacked.bytes(), read);
+        }
 
         let messages = [0x0a, 0].repeat(2_200_000);
         let mut reader = ProtoReader::new(&messages);

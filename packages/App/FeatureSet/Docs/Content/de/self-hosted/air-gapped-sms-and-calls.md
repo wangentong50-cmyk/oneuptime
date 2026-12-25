@@ -61,6 +61,7 @@ Das eigenständige **SIP Voice Gateway** (`rust/crates/ou-sip-gateway`) macht je
 
 - **Signalisierung:** RFC 3261 SIP über UDP, TCP oder TLS mit Digest-Authentifizierung nach RFC 2617 MD5 und RFC 7616 SHA-256.
 - **Medien:** RTP-Streaming nach RFC 3550 mit 8 kHz G.711 PCMU (`PT 0`) und PCMA (`PT 8`).
+- **Klingeldauer:** Das Telefon der Person, die alarmiert wird, klingelt 30 Sekunden lang. Nimmt in dieser Zeit niemand ab, beendet das Gateway das Klingeln und meldet OneUptime, dass niemand geantwortet hat.
 - **Interaktives DTMF:** Erfasst sowohl `telephone-event`-Pakete nach RFC 4733 als auch In-Band-Goertzel-Audiotöne mit sofortigem Barge-in während der Wiedergabe (`1` Bestätigen, `2` Eskalieren, `3` Beheben).
 - **Offline-Sprachsynthese:** Verwendet lokale neuronale Piper-ONNX-Stimmmodelle, wenn diese unter `/voices` gemountet sind, und greift automatisch auf die integrierte mehrsprachige eSpeak-NG-Synthese zurück.
 - **Authentifizierung:** Alle `/call`-, `/test`-, Aktionslink- und Anrufstatus-Webhook-Anfragen werden mit HMAC-SHA256 (`X-OneUptime-Signature`) signiert.
@@ -124,6 +125,9 @@ callProvider:
 > [!NOTE]
 > Jeder Anruf belegt zwei Ports des Audiobereichs, der Standardbereich (10000 bis 10200) reicht also für 101 Anrufe gleichzeitig. Werden mehr Personen auf einmal angerufen, wartet der nächste Anruf bis zu einer Minute auf einen Port. Danach nutzt er einen beliebigen anderen freien Port, und eine Firewall, die nur den Bereich durchlässt, kann den Anruf stumm lassen. Den Bereich erweitern Sie mit `sipVoiceGateway.rtp.portMin` und `sipVoiceGateway.rtp.portMax` oder mit `SIP_RTP_PORT_MIN` und `SIP_RTP_PORT_MAX` in `config.env`.
 
+> [!IMPORTANT]
+> Nur Ihre PBX muss die Audioports (10000 bis 10200) erreichen. Lassen Sie diese in Ihrer Firewall nur für die Adresse der PBX durch, und für die Adressen Ihrer Telefone, wenn die PBX sie ihren Ton direkt senden lässt (Direct Media). Das Gateway nimmt Ton und Tasten nur von der Adresse an, die die PBX für einen Anruf nennt. Hinter einer Adressübersetzung (NAT) lernt es die wirkliche Adresse einmal, zu Beginn des Anrufs. Verwirft es etwas anderes, steht das einmal pro Anruf in seinem Protokoll. Wenn Ihre PBX den Ton verschlüsseln kann, setzen Sie `SIP_SRTP_MODE=required` in `config.env` oder `sipVoiceGateway.sip.srtpMode: required`.
+
 ### Neuronale Offline-Piper-Stimmen installieren
 
 Das Container-Image enthält sowohl die neuronale **Piper ONNX**-TTS-Binärdatei (`piper`) als auch **eSpeak-NG** ohne Downloads zur Laufzeit, sodass Sprachanrufe sofort offline funktionieren. Um von eSpeak-NG auf natürliche mehrsprachige neuronale Stimmen (z. B. Französisch `fr_FR`, Deutsch `de_DE` oder Englisch `en_US`) umzustellen, legen Sie zusammengehörige `.onnx`- und `.onnx.json`-Dateien in `/voices` ab:
@@ -173,6 +177,14 @@ sipVoiceGateway:
 ```
 
 Setzen Sie für Docker Compose `SIP_REGISTER_ENABLED=true`, `SIP_REGISTER_EXPIRES=300` sowie optional `SIP_AUTH_USERNAME` und `SIP_PUBLIC_HOST` in `config.env`. Der aktuelle Registrierungsstatus (`disabled`, `registering`, `registered`, `failed`), der Ablaufzeitpunkt und ein beeinträchtigter Zustand werden über `GET /healthz` und `POST /test` gemeldet, und das Gateway sendet beim Herunterfahren eine geordnete Abmeldung mit `Expires: 0`.
+
+### When OneUptime Does Not Answer the Gateway
+
+While OneUptime restarts, for example during an upgrade, the gateway asks it again for half a minute. The caller hears that they should hold the line, and is put through once OneUptime answers.
+
+When it does not answer in that time, the caller hears that the call cannot be put through and that they should try again later. The gateway reports the call once OneUptime answers again, for up to a day, and the policy's owners are told of the missed call. A gateway that is itself restarted before that loses the report: only its log then names the call.
+
+A gateway that is stopped takes no new calls and lets those in progress go on for up to a minute. Docker Compose and the Helm chart give it 90 seconds. In Kubernetes, `sipVoiceGateway.terminationGracePeriodSeconds` changes that time.
 
 ### Verschlüsselte Sprachmedien (SDES-SRTP)
 

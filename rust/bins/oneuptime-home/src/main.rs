@@ -6,7 +6,10 @@ use ou_home::{
     build_home_router, spawn_home_background_jobs, HomeJobsConfig, HomeServerConfig, HomeState,
     DEFAULT_HSTS_MAX_AGE_SECONDS, DEFAULT_TRUSTED_PROXY_HOPS,
 };
-use ou_runtime::{init_tracing, RuntimeState, ShutdownController, ShutdownSignal, StartupGate};
+use ou_runtime::{
+    init_tracing, LogOutput, LogStream, RuntimeState, ShutdownController, ShutdownSignal,
+    StartupGate,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -327,7 +330,11 @@ async fn run_home_cli(
 
     let config =
         AppConfig::from_env(env, Some(AppRole::Home), cli.port).map_err(|e| e.to_string())?;
-    init_tracing(config.json_logs);
+    init_tracing(LogOutput {
+        service: "home",
+        json: config.json_logs,
+        stream: LogStream::Stdout,
+    });
     if cli.check_config {
         return Ok(serde_json::to_string(&config).unwrap_or_default());
     }
@@ -335,6 +342,7 @@ async fn run_home_cli(
     let mut warnings = config.warnings.clone();
     let home_cfg = build_home_config(&config, env, &cli, &mut warnings);
     let jobs_cfg = build_jobs_config(env, &cli, &mut warnings);
+    ou_http_kit::warn_if_nothing_is_checked();
     // Each setting that fell back to its default is said once at boot, as StartServer.ts does.
     for warning in &warnings {
         tracing::warn!("{}: {}", warning.key, warning.message);

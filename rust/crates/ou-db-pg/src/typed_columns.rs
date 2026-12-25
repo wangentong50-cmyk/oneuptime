@@ -1,11 +1,14 @@
 //! The columns Node reads through a type of its own (`DatabaseProperty`): an email address, a phone
-//! number, a link, a domain, a version, a color and a person's name.
+//! number, a link, a domain, a version, a color and a person's name. And whole numbers, which
+//! JavaScript reads as such however they are written.
 //!
 //! A write sends such a value as text or as `{"_type": "Email", "value": "..."}`. The typed form is
 //! read before anything looks at the write ([`read_typed_values`]), as the request that holds it
 //! is; the text once the hooks have run ([`store_typed_values`]), for some of them have their own
-//! words for a value they cannot use.
+//! words for a value they cannot use. A filter is compared with what a write of the same text
+//! stores ([`compared_as_stored`]).
 
+use crate::id_values::is_blank_id;
 use crate::metadata::{find_column, keeps_its_value_when_sent_empty};
 use crate::props::DbError;
 use crate::query::unwrap_typed_wire_scalar;
@@ -13,7 +16,9 @@ use crate::typed_values::{domain, email, phone, refused_value, url_from_string, 
 use ou_config::js;
 use ou_crypto::ENCRYPTED_VALUE_PREFIX;
 use ou_schema_ir::{PgColumnDescriptor, PgTableDescriptor};
+use ou_wire::{read_whole_numbers, ObjectType};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 /// How a column reads its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,8 +55,8 @@ const STORED_AS_TYPED: [(&str, &str); 17] = [
     ("WorkflowVariable", "oauthTokenUrl"),
 ];
 
-fn kind_of(table: &PgTableDescriptor, column: &PgColumnDescriptor) -> Option<Kind> {
-    let named = (table.table_name, column.name);
+fn kind_of(table_name: &str, column: &PgColumnDescriptor) -> Option<Kind> {
+    let named = (table_name, column.name);
     if STORED_AS_TYPED.contains(&named) {
         return None;
     }
@@ -82,6 +87,66 @@ impl Kind {
             Kind::Text => Ok(text.to_string()),
         }
     }
+
+    /// `text` as the column stores it. A text the column would refuse is in none of its rows, but
+    /// an address may have been stored before it was refused, in small letters as every other.
+    fn compared(self, text: &str) -> String {
+        self.read(text).unwrap_or_else(|_| match self {
+            Kind::Email => js::trim(text).to_lowercase(),
+            _ => text.to_string(),
+        })
+    }
+}
+
+/// The filters that hold a column's whole value, or a list of such values. Every other one looks
+/// for a part of it, or for more or less than it.
+const HOLD_WHOLE_VALUES: [ObjectType; 13] = [
+    ObjectType::Domain,
+    ObjectType::Email,
+    ObjectType::EqualTo,
+    ObjectType::EqualToOrNull,
+    ObjectType::Includes,
+    ObjectType::IncludesAll,
+    ObjectType::IncludesNone,
+    ObjectType::IncludesNoneOrNull,
+    ObjectType::NotEqual,
+    ObjectType::NotEqualOrNull,
+    ObjectType::Phone,
+    ObjectType::URL,
+    ObjectType::Version,
+];
+
+/// A filter on `column` with each value it is compared with as a write of the same text stores it,
+/// so that somebody is found by the address they were added with, whatever its case.
+pub(crate) fn compared_as_stored<'a>(
+    table_name: &str,
+    column: &PgColumnDescriptor,
+    filter: &'a Value,
+) -> Cow<'a, Value> {
+    fn compared(kind: Kind, filter: &Value) -> Value {
+        match filter {
+            Value::String(text) => Value::String(kind.compared(text)),
+            Value::Array(values) => values.iter().map(|value| compared(kind, value)).collect(),
+            Value::Object(operator) => {
+                let mut operator = operator.clone();
+                let tag = operator.get("_type").and_then(Value::as_str);
+                if tag
+                    .and_then(ObjectType::parse)
+                    .is_some_and(|tag| HOLD_WHOLE_VALUES.contains(&tag))
+                {
+                    if let Some(value) = operator.get_mut("value") {
+                        *value = compared(kind, value);
+                    }
+                }
+                Value::Object(operator)
+            }
+            _ => filter.clone(),
+        }
+    }
+    match kind_of(table_name, column) {
+        None | Some(Kind::Text) => Cow::Borrowed(filter),
+        Some(kind) => Cow::Owned(compared(kind, filter)),
+    }
 }
 
 /// The value inside a typed one (`{"_type": "Phone", "value": ...}`), and `None` for any other. A
@@ -107,13 +172,19 @@ fn text_of(value: &Value) -> String {
 /// Reads the values a write sends typed (Node's `JSONFunctions.deserialize`): each becomes what its
 /// column stores, or is refused. An address that is none, of a person or of a page, and a domain
 /// without a name stay as they were sent, for a hook that has its own words for one and for
-/// [`store_typed_values`].
+/// [`store_typed_values`]. A whole number written as a decimal one, `10.0`, becomes one.
 pub(crate) fn read_typed_values(
     table: &PgTableDescriptor,
     data: &mut Map<String, Value>,
 ) -> Result<(), DbError> {
     for (name, value) in data.iter_mut() {
-        let Some(kind) = find_column(table, name).and_then(|column| kind_of(table, column)) else {
+        let Some(column) = find_column(table, name) else {
+            continue;
+        };
+        if matches!(column.sql_type, "integer" | "int4" | "smallint" | "bigint") {
+            read_whole_numbers(value);
+        }
+        let Some(kind) = kind_of(table.table_name, column) else {
             continue;
         };
         if kind == Kind::Text {
@@ -135,9 +206,9 @@ pub(crate) fn read_typed_values(
 }
 
 /// Makes every typed column of a write what it stores (Node's `toDatabase`), or refuses the write.
-/// An empty text is no value, and so is an address of nothing but `https://`, which is what an
-/// empty one is completed to. In an update of a secret it stays empty, which leaves the secret as
-/// it is.
+/// An empty text is no value, an ID too, and so is an address of nothing but `https://`, which is
+/// what an empty one is completed to. In an update of a secret it stays empty, which leaves the
+/// secret as it is.
 pub(crate) fn store_typed_values(
     table: &PgTableDescriptor,
     data: &mut Map<String, Value>,
@@ -147,13 +218,17 @@ pub(crate) fn store_typed_values(
         let Some(column) = find_column(table, name) else {
             continue;
         };
-        let Some(kind) = kind_of(table, column) else {
-            continue;
-        };
         let nothing = if is_update && keeps_its_value_when_sent_empty(column) {
             Value::String(String::new())
         } else {
             Value::Null
+        };
+        if column.sql_type == "uuid" && !value.is_null() && is_blank_id(value) {
+            *value = nothing;
+            continue;
+        }
+        let Some(kind) = kind_of(table.table_name, column) else {
+            continue;
         };
         let stored_value = |stored: String| {
             if kind == Kind::Url && stored == "https://" {
@@ -332,7 +407,7 @@ mod tests {
         let mut links = 0;
         for table in ou_schema_ir::pg_tables() {
             for column in table.columns() {
-                if kind_of(table, column) != Some(Kind::Url) {
+                if kind_of(table.table_name, column) != Some(Kind::Url) {
                     continue;
                 }
                 links += 1;
@@ -355,6 +430,19 @@ mod tests {
             }
         }
         assert!(links >= 28, "{links}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_id_is_stored_as_nothing() -> TestResult {
+        let table = find_table("Incident").ok_or("Incident")?;
+        for sent in [json!(""), json!({ "_type": "ObjectID", "value": "" })] {
+            for is_update in [false, true] {
+                let mut data = Map::from_iter([("incidentSeverityId".to_string(), sent.clone())]);
+                store_typed_values(table, &mut data, is_update)?;
+                assert_eq!(data["incidentSeverityId"], Value::Null, "{sent}");
+            }
+        }
         Ok(())
     }
 

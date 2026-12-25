@@ -1,29 +1,15 @@
 //! High-level `UserNotificationService` dispatching across enabled user notification channels.
 
+use super::methods::NoticeMethods;
+use super::notice::{Notice, NoticeOnItsWay};
+use super::*;
 use crate::executors::support::ExecutorDeps;
-use chrono::Utc;
-use ou_delivery_ledger::{
-    CustomChannelIdentity, DeliveryChannel, DeliveryDispatch, DeliveryProvider,
-};
-use ou_notifications::custom_channel::{
-    build_custom_channel_notification_payload, build_personal_webhook_payload,
-    record_custom_channel_health, send_custom_channel, CustomChannelNotificationInput,
-    CustomChannelReference, PersonalWebhookRecord,
-};
+use chrono::{DateTime, SecondsFormat, Utc};
 use ou_notifications::email::EmailFileAttachment;
 use ou_notifications::email_templates::EmailEnvelope;
-use ou_notifications::messaging_push::{ExpoPlatform, ExpoPushTarget, PushDeliveryLevel};
-// A project's paid messaging - its channel switches, its balance and what each message costs -
-// which the Notification service's internal send routes and the workflows check too.
-use super::methods::NoticeMethods;
-use super::settings_tab::tab_query;
-use super::*;
-use ou_notifications::telephony_config::{
-    fit_notification_sms_for_sending, record_or_defer_owner_email, EmailRollupDecision,
-};
-use ou_notifications::voice_sms::TwimlStep;
-use serde_json::Value;
-use sqlx::{PgPool, Row};
+use ou_notifications::workspace_bot_posts::MattermostDirectMessage;
+use serde_json::{json, Map, Value};
+use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
@@ -75,13 +61,16 @@ pub struct SendUserNotificationRequest {
     pub about: NotificationAbout,
 }
 
-/// Interactive Slack / Microsoft Teams direct message payload (e.g. playbook step approval buttons).
+/// A direct message with buttons, as each workspace takes it (e.g. a playbook step's approval).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceDirectMessageBlocks {
     /// Slack Block Kit JSON blocks.
     pub slack_blocks: Vec<Value>,
     /// Microsoft Teams Adaptive Card JSON.
     pub teams_card: Value,
+    /// The message in Mattermost. Without it, Mattermost is sent the text alone, which is not
+    /// kept.
+    pub mattermost: Option<MattermostDirectMessage>,
     /// Fallback / notification preview text.
     pub notification_text: String,
     /// Optional `WorkspaceLiveMessage.messageKey` to persist the sent DM for in-place refresh.
@@ -93,11 +82,14 @@ pub struct WorkspaceDirectMessageBlocks {
 /// Extra delivery options for [`UserNotificationService::send_user_notification_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct UserNotificationDeliveryOptions {
-    /// Never hold emails back for a rollup (`forceImmediate`).
+    /// Never hold emails back for a rollup, nor count them towards one (`forceImmediate`): for a
+    /// message that is urgent although its event type can be rolled up, such as a critical
+    /// security case's. An event type that cannot wait needs no asking
+    /// (`ou_notifications::rollup_category::NEVER_ROLLED_UP_EVENT_TYPES`).
     pub at_once: bool,
     /// File attachments on every sent email.
     pub attachments: Vec<EmailFileAttachment>,
-    /// Optional interactive Slack & Microsoft Teams direct-message card payload.
+    /// The direct message with buttons sent in place of the text alone.
     pub workspace_dm_blocks: Option<WorkspaceDirectMessageBlocks>,
 }
 
@@ -266,9 +258,7 @@ impl UserNotificationService {
 
     /// [`Self::send_user_notification`], with `attachments` on each of its
     /// emails. An email with an attachment is sent at once, never held back
-    /// for a rollup, whose rows have no room for a file (Node's
-    /// `NEVER_ROLLED_UP_EVENT_TYPES` keeps a cost report, which carries its
-    /// figures as a CSV, out of rollups for that reason).
+    /// for a rollup, whose rows have no room for a file.
     pub async fn send_user_notification_with_attachments(
         &self,
         req: &SendUserNotificationRequest,
@@ -284,24 +274,6 @@ impl UserNotificationService {
         .await
     }
 
-    /// [`Self::send_user_notification`], sent at once: its emails are never held back for a
-    /// rollup, nor counted towards one (Node's `forceImmediate`) - for a message that is urgent
-    /// although its event type can be rolled up, such as a critical security case's, or a
-    /// deadline's.
-    pub async fn send_user_notification_at_once(
-        &self,
-        req: &SendUserNotificationRequest,
-    ) -> Result<SendUserNotificationSummary, sqlx::Error> {
-        self.send_user_notification_with_options(
-            req,
-            &UserNotificationDeliveryOptions {
-                at_once: true,
-                ..UserNotificationDeliveryOptions::default()
-            },
-        )
-        .await
-    }
-
     /// [`Self::send_user_notification`] with full delivery options (rollup bypass, attachments,
     /// browser push `tag`/`requireInteraction`, and interactive Slack/Teams DM blocks).
     pub async fn send_user_notification_with_options(
@@ -309,16 +281,45 @@ impl UserNotificationService {
         req: &SendUserNotificationRequest,
         options: &UserNotificationDeliveryOptions,
     ) -> Result<SendUserNotificationSummary, sqlx::Error> {
-        self.send_user_notification_as(req, options).await
+        let on_its_way = self
+            .start_user_notification_with_options(req, options)
+            .await?;
+        Ok(on_its_way.ended().outside().await)
     }
 
-    async fn send_user_notification_as(
+    /// Tells `req` to its person behind whoever asks for it, by every method they have switched
+    /// on at the same time: a provider that does not answer holds up neither the others nor
+    /// whoever tells them. What they have switched on is read first; when it cannot be read,
+    /// nothing is sent.
+    pub async fn start_user_notification(
+        &self,
+        req: &SendUserNotificationRequest,
+    ) -> Result<NoticeOnItsWay, sqlx::Error> {
+        self.start_user_notification_with_options(req, &UserNotificationDeliveryOptions::default())
+            .await
+    }
+
+    /// [`Self::start_user_notification`] for each of `messages`. One that fails keeps none of the
+    /// others from their people; the first failure is the answer.
+    pub(crate) async fn start_each(
+        &self,
+        messages: &[SendUserNotificationRequest],
+    ) -> Result<(), sqlx::Error> {
+        let mut started = Ok(());
+        for message in messages {
+            if let Err(error) = self.start_user_notification(message).await {
+                started = started.and(Err(error));
+            }
+        }
+        started
+    }
+
+    /// [`Self::start_user_notification`] with full delivery options.
+    pub async fn start_user_notification_with_options(
         &self,
         req: &SendUserNotificationRequest,
         options: &UserNotificationDeliveryOptions,
-    ) -> Result<SendUserNotificationSummary, sqlx::Error> {
-        let attachments = options.attachments.as_slice();
-        let at_once = options.at_once;
+    ) -> Result<NoticeOnItsWay, sqlx::Error> {
         let pool = self.dispatcher.pool();
         let row = sqlx::query(
             r#"SELECT s."alertByEmail", s."alertBySMS", s."alertByCall", s."alertByPush",
@@ -346,418 +347,21 @@ impl UserNotificationService {
         .await?;
 
         let Some(setting) = row else {
-            return Ok(SendUserNotificationSummary::default());
+            return Ok(NoticeOnItsWay::default());
         };
-
-        let mut summary = SendUserNotificationSummary {
-            setting_found: true,
-            ..SendUserNotificationSummary::default()
-        };
-        let mut about = req.about.clone();
-        about.project_id = Some(req.project_id);
-        about.user_id = Some(req.user_id);
-
         let active = self.dispatcher.custom_channels_are_active();
         let methods = NoticeMethods::read(pool, req, &setting, active).await?;
-
-        self.deliver_user_email_notifications(
-            req,
-            &methods,
-            &about,
-            attachments,
-            at_once,
-            &mut summary,
-        )
-        .await;
-        self.deliver_user_sms_and_call_notifications(req, &methods, &about, &mut summary)
-            .await;
-        self.deliver_user_push_whatsapp_telegram_notifications(req, &methods, &about, &mut summary)
-            .await;
-        self.deliver_user_workspace_chat_notifications(
-            req,
-            &methods,
-            &about,
-            options.workspace_dm_blocks.as_ref(),
-            &mut summary,
-        )
-        .await;
-        self.deliver_user_webhook_notifications(req, &methods, &about, &mut summary)
-            .await;
-        self.deliver_user_custom_channel_notifications(req, &methods, &about, &mut summary)
-            .await;
-
-        Ok(summary)
-    }
-
-    fn record_summary_outcome(
-        summary: &mut SendUserNotificationSummary,
-        out: &ChannelDeliveryOutcome,
-    ) {
-        summary.attempted = summary.attempted.saturating_add(1);
-        if out.sent {
-            summary.succeeded = summary.succeeded.saturating_add(1);
-        } else {
-            summary.failed = summary.failed.saturating_add(1);
-        }
-    }
-
-    async fn deliver_user_email_notifications(
-        &self,
-        req: &SendUserNotificationRequest,
-        methods: &NoticeMethods,
-        about: &NotificationAbout,
-        attachments: &[EmailFileAttachment],
-        at_once: bool,
-        summary: &mut SendUserNotificationSummary,
-    ) {
-        // 1. Email (with EmailRollupWriter burst bundling for eligible owner notices, #14422 Finding 4)
-        let pool = self.dispatcher.pool();
-        let prefs_url = format!(
-            "{}/dashboard/{}/user-settings/notification-settings{}",
-            self.dispatcher.public_base_url(),
-            req.project_id,
-            tab_query(&req.event_type)
-        );
-
-        for to_email in &methods.emails {
-            let mut env = req.email_envelope.clone();
-            env.vars
-                .entry("notificationPreferencesUrl".to_string())
-                .or_insert_with(|| Value::String(prefs_url.clone()));
-
-            if !at_once
-                && attachments.is_empty()
-                && record_or_defer_owner_email(
-                    pool,
-                    req.project_id,
-                    req.user_id,
-                    to_email,
-                    &req.event_type,
-                    &env,
-                    Utc::now(),
-                )
-                .await
-                    == EmailRollupDecision::DeferredToRollup
-            {
-                Self::record_summary_outcome(
-                    summary,
-                    &ChannelDeliveryOutcome {
-                        sent: true,
-                        log_status: "Deferred".to_string(),
-                        status_message: "Deferred to email rollup.".to_string(),
-                        provider_id: None,
-                        cost_cents: 0,
-                    },
-                );
-                continue;
-            }
-
-            let out = self
-                .dispatcher
-                .send_email_with_attachments(to_email, env, attachments.to_vec(), about, None)
-                .await;
-            Self::record_summary_outcome(summary, &out);
-        }
-    }
-
-    async fn deliver_user_sms_and_call_notifications(
-        &self,
-        req: &SendUserNotificationRequest,
-        methods: &NoticeMethods,
-        about: &NotificationAbout,
-        summary: &mut SendUserNotificationSummary,
-    ) {
-        // 2. SMS (shortened via GSM-7 NotificationSms to keep long owner texts within SMS budget, #14422 Finding 4)
-        let fitted_sms = fit_notification_sms_for_sending(&req.sms_message);
-        for phone in &methods.sms_phones {
-            let out = self.dispatcher.send_sms(phone, &fitted_sms, about).await;
-            Self::record_summary_outcome(summary, &out);
-        }
-
-        // 3. Call
-        let steps = [TwimlStep::Say {
-            message: req.call_message.clone(),
-        }];
-        for phone in &methods.call_phones {
-            let out = self
-                .dispatcher
-                .make_call(phone, &req.call_message, &steps, "en", None, about)
-                .await;
-            Self::record_summary_outcome(summary, &out);
-        }
-    }
-
-    async fn deliver_user_push_whatsapp_telegram_notifications(
-        &self,
-        req: &SendUserNotificationRequest,
-        methods: &NoticeMethods,
-        about: &NotificationAbout,
-        summary: &mut SendUserNotificationSummary,
-    ) {
-        // 4. Push (never Critical for UserNotificationSetting; DND bypass is exclusive to on-call paging;
-        //    includes entityType / entityId / projectId in data for mobile/web navigation, #14422 Finding 2)
-        let push_data = derive_push_entity_data(req, about);
-        let push_presentation = PushPresentation::from_email_vars(&req.email_envelope.vars);
-        for (token, device_type, device_name) in &methods.devices {
-            let platform = if device_type.eq_ignore_ascii_case("ios") {
-                ExpoPlatform::Ios
-            } else {
-                ExpoPlatform::Android
-            };
-            let target = ExpoPushTarget {
-                to: token.clone(),
-                title: req.push_title.clone(),
-                body: req.push_body.clone(),
-                url: req.push_url.clone(),
-                level: PushDeliveryLevel::Standard,
-                sound_name: None,
-                volume: None,
-                platform,
-                category_id: None,
-                data: push_data.clone(),
-            };
-            let out = self
-                .dispatcher
-                .send_push_with_presentation(
-                    target,
-                    Some(device_type),
-                    device_name.as_deref(),
-                    about,
-                    &push_presentation,
-                )
-                .await;
-            Self::record_summary_outcome(summary, &out);
-        }
-
-        // 5. WhatsApp (only when a Meta-approved template payload is provided)
-        if let Some(ref wa) = req.whatsapp {
-            for phone in &methods.whatsapp_phones {
-                let out = self
-                    .dispatcher
-                    .send_whatsapp(
-                        phone,
-                        &wa.template_key,
-                        "en",
-                        &wa.body_template,
-                        &wa.var_order,
-                        &wa.vars,
-                        &wa.preview_text,
-                        about,
-                    )
-                    .await;
-                Self::record_summary_outcome(summary, &out);
-            }
-        }
-
-        // 6. Telegram
-        let html = req.telegram_html.clone().unwrap_or_else(|| {
-            let subj = if req.email_envelope.subject.trim().is_empty() {
-                "OneUptime notification"
-            } else {
-                req.email_envelope.subject.trim()
-            };
-            format!(
-                "🔔 <b>{}</b>\n\n{}",
-                escape_html_basic(subj),
-                escape_html_basic(&req.sms_message)
-            )
-        });
-        for chat_id in &methods.telegram_chats {
-            let out = self
-                .dispatcher
-                .send_telegram(chat_id, &html, Some("HTML"), about)
-                .await;
-            Self::record_summary_outcome(summary, &out);
-        }
-    }
-
-    async fn deliver_user_workspace_chat_notifications(
-        &self,
-        req: &SendUserNotificationRequest,
-        methods: &NoticeMethods,
-        about: &NotificationAbout,
-        workspace_dm_blocks: Option<&WorkspaceDirectMessageBlocks>,
-        summary: &mut SendUserNotificationSummary,
-    ) {
-        // 7. Workspace Chat (Slack, Microsoft Teams, Mattermost)
-        let md = req.workspace_markdown.clone().unwrap_or_else(|| {
-            let subj = if req.email_envelope.subject.trim().is_empty() {
-                "OneUptime notification"
-            } else {
-                req.email_envelope.subject.trim()
-            };
-            format!("🔔 **{subj}**\n\n{}", req.sms_message)
-        });
-        let accounts = [
-            ("Slack", &methods.slack_users),
-            ("MicrosoftTeams", &methods.teams_users),
-        ];
-        for (workspace, users) in accounts {
-            for user in users {
-                let out = self
-                    .dispatcher
-                    .send_workspace_dm_with_blocks(
-                        workspace,
-                        user,
-                        &req.push_title,
-                        &md,
-                        workspace_dm_blocks,
-                        about,
-                    )
-                    .await;
-                Self::record_summary_outcome(summary, &out);
-            }
-        }
-        for user in &methods.mattermost_users {
-            let out = self
-                .dispatcher
-                .send_workspace_dm("Mattermost", user, &req.push_title, &md, about)
-                .await;
-            Self::record_summary_outcome(summary, &out);
-        }
-    }
-
-    async fn deliver_user_webhook_notifications(
-        &self,
-        req: &SendUserNotificationRequest,
-        methods: &NoticeMethods,
-        about: &NotificationAbout,
-        summary: &mut SendUserNotificationSummary,
-    ) {
-        // 8. User Webhooks (no isVerified column — always eligible)
-        if methods.webhooks.is_empty() {
-            return;
-        }
-        let record = load_personal_webhook_record(self.dispatcher.pool(), about).await;
-        let policy_id_str = about.on_call_duty_policy_id.map(|id| id.to_string());
-        let rule_id_str = about
-            .on_call_duty_policy_escalation_rule_id
-            .map(|id| id.to_string());
-        let mut payload = build_personal_webhook_payload(
-            &req.event_type,
-            Utc::now(),
-            &req.project_id.to_string(),
-            &req.user_id.to_string(),
-            record.as_ref(),
-            policy_id_str.as_deref(),
-            rule_id_str.as_deref(),
-            Some(&req.email_envelope.subject),
-            Some(&req.sms_message),
-        );
-        if let (Some(case_id), Some(fields)) = (about.security_case_id, payload.as_object_mut()) {
-            fields.insert(
-                "securityCaseId".to_string(),
-                Value::String(case_id.to_string()),
-            );
-        }
-        for (stored_url, raw_secret) in &methods.webhooks {
-            // The address is kept encrypted at rest, as the secret is.
-            let Some(url) = self.dispatcher.decrypt_secret(Some(stored_url.clone())) else {
-                tracing::error!(
-                    user_id = %req.user_id,
-                    project_id = %req.project_id,
-                    "A webhook notification method was not sent to: its address cannot be read with this server's ENCRYPTION_SECRET."
-                );
-                continue;
-            };
-            let secret = self.dispatcher.decrypt_secret(raw_secret.clone());
-            let out = self
-                .dispatcher
-                .send_webhook(
-                    &url,
-                    secret.as_deref(),
-                    Some(&req.event_type),
-                    &payload,
-                    about,
-                )
-                .await;
-            Self::record_summary_outcome(summary, &out);
-        }
-    }
-
-    async fn deliver_user_custom_channel_notifications(
-        &self,
-        req: &SendUserNotificationRequest,
-        methods: &NoticeMethods,
-        about: &NotificationAbout,
-        summary: &mut SendUserNotificationSummary,
-    ) {
-        // 9. Custom Notification Channels (server-scoped, HTTP + MQTT, v1 payload, deliveryHealth;
-        //    NEVER writes the channel's private URL into project-visible WebhookLog — #14456 F1/F2)
-        let Some(channels) = &methods.custom_channels else {
-            return;
+        let notice = Notice {
+            dispatcher: self.dispatcher.clone(),
+            req: req.clone(),
+            about: NotificationAbout {
+                project_id: Some(req.project_id),
+                user_id: Some(req.user_id),
+                ..req.about.clone()
+            },
+            options: options.clone(),
         };
-        let pool = self.dispatcher.pool();
-        for row in &channels.rows {
-            let Ok(cid) = row.try_get::<Uuid, _>("_id") else {
-                continue;
-            };
-            let cfg = self.dispatcher.custom_channel_config_from_row(cid, row);
-            let identity = CustomChannelIdentity::of(cid.to_string(), Some(cfg.name.as_str()));
-            let about_channel = NotificationAbout {
-                custom_channel: identity.clone(),
-                ..about.clone()
-            };
-            if let Some(refused) = self
-                .dispatcher
-                .refuse_for_blocked_project(DeliveryChannel::CustomChannel, &about_channel)
-                .await
-            {
-                Self::record_summary_outcome(summary, &refused);
-                continue;
-            }
-            let payload =
-                build_custom_channel_notification_payload(&CustomChannelNotificationInput {
-                    sent_at: Utc::now(),
-                    channel: CustomChannelReference {
-                        id: cid.to_string(),
-                        name: cfg.name.clone(),
-                    },
-                    title: req.push_title.clone(),
-                    message: req.push_body.clone(),
-                    project: Some(CustomChannelReference {
-                        id: req.project_id.to_string(),
-                        name: channels.project_name.clone(),
-                    }),
-                    user: channels.person.clone(),
-                    notification_type: req.event_type.clone(),
-                    url: req.push_url.clone(),
-                });
-            // A custom channel is the server's own (`CustomNotificationChannelDeliveryService`).
-            let mut dispatch = DeliveryDispatch::start(DeliveryChannel::CustomChannel)
-                .via(DeliveryProvider::CustomChannel)
-                .to_custom_channel(identity)
-                .for_project(Some(req.project_id));
-            let delivery = send_custom_channel(
-                &self.dispatcher.webhook_ssrf_policy,
-                &cfg,
-                "notification",
-                &payload,
-                None,
-            )
-            .await;
-            dispatch.end_as_sent(delivery.delivered);
-            record_custom_channel_health(
-                pool,
-                cid,
-                cfg.delivery_health.as_ref(),
-                &delivery,
-                Utc::now(),
-            )
-            .await;
-            let out = ChannelDeliveryOutcome {
-                sent: delivery.delivered,
-                log_status: if delivery.delivered {
-                    "Success".to_string()
-                } else {
-                    "Error".to_string()
-                },
-                status_message: delivery.status_message,
-                provider_id: delivery.mqtt_topic,
-                cost_cents: 0,
-            };
-            Self::record_summary_outcome(summary, &out);
-        }
+        Ok(NoticeOnItsWay::start(notice, methods))
     }
 
     /// Ensures `user_id` has a `"UserNotificationSetting"` row for `event_type` with
@@ -802,7 +406,7 @@ impl UserNotificationService {
 
 /// Derives push notification navigation metadata (`entityType`, `entityId`, `projectId`)
 /// from `req.email_envelope.vars` or `about` (`#14422` Finding 2).
-fn derive_push_entity_data(
+pub(super) fn derive_push_entity_data(
     req: &SendUserNotificationRequest,
     about: &NotificationAbout,
 ) -> BTreeMap<String, String> {
@@ -864,187 +468,50 @@ fn derive_push_entity_data(
     data
 }
 
-async fn load_personal_webhook_record(
-    pool: &PgPool,
+/// What a person's own webhook receives of a notification that is no page
+/// (`UserNotificationSettingService.sendUserNotification`): what happened, in short, and the ids
+/// of what it is about.
+pub(super) fn webhook_summary(
+    req: &SendUserNotificationRequest,
     about: &NotificationAbout,
-) -> Option<PersonalWebhookRecord> {
-    if let Some(inc_id) = about.incident_id {
-        if let Ok(Some(row)) = sqlx::query(
-            r#"SELECT i."title", i."description", i."incidentNumber",
-                      i."incidentNumberWithPrefix",
-                      sev."name" AS "severityName",
-                      st."name" AS "stateName"
-               FROM "Incident" i
-               LEFT JOIN "IncidentSeverity" sev ON sev."_id" = i."incidentSeverityId"
-               LEFT JOIN "IncidentState" st ON st."_id" = i."currentIncidentStateId"
-               WHERE i."_id" = $1 AND i."deletedAt" IS NULL"#,
-        )
-        .bind(inc_id)
-        .fetch_optional(pool)
-        .await
-        {
-            return Some(PersonalWebhookRecord::Incident {
-                id: inc_id.to_string(),
-                title: row
-                    .try_get::<Option<String>, _>("title")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                description: row
-                    .try_get::<Option<String>, _>("description")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                number: row
-                    .try_get::<Option<i32>, _>("incidentNumber")
-                    .ok()
-                    .flatten()
-                    .map(i64::from),
-                number_with_prefix: row
-                    .try_get::<Option<String>, _>("incidentNumberWithPrefix")
-                    .ok()
-                    .flatten(),
-                severity: row
-                    .try_get::<Option<String>, _>("severityName")
-                    .ok()
-                    .flatten(),
-                state: row.try_get::<Option<String>, _>("stateName").ok().flatten(),
-            });
+    now: DateTime<Utc>,
+) -> Value {
+    let mut summary = Map::from_iter([
+        ("eventType".to_string(), json!(req.event_type)),
+        (
+            "timestamp".to_string(),
+            json!(now.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        ),
+        ("projectId".to_string(), json!(req.project_id)),
+        ("userId".to_string(), json!(req.user_id)),
+        ("subject".to_string(), json!(req.email_envelope.subject)),
+        ("message".to_string(), json!(req.sms_message)),
+    ]);
+    let ids = [
+        ("incidentId", about.incident_id),
+        ("alertId", about.alert_id),
+        ("incidentEpisodeId", about.incident_episode_id),
+        ("alertEpisodeId", about.alert_episode_id),
+        ("monitorId", about.monitor_id),
+        ("scheduledMaintenanceId", about.scheduled_maintenance_id),
+        ("statusPageId", about.status_page_id),
+        (
+            "statusPageAnnouncementId",
+            about.status_page_announcement_id,
+        ),
+        ("securityCaseId", about.security_case_id),
+        ("onCallPolicyId", about.on_call_duty_policy_id),
+        (
+            "onCallPolicyEscalationRuleId",
+            about.on_call_duty_policy_escalation_rule_id,
+        ),
+    ];
+    for (key, id) in ids {
+        if let Some(id) = id {
+            summary.insert(key.to_string(), json!(id));
         }
     }
-    if let Some(alert_id) = about.alert_id {
-        if let Ok(Some(row)) = sqlx::query(
-            r#"SELECT a."title", a."description", a."alertNumber",
-                      a."alertNumberWithPrefix",
-                      sev."name" AS "severityName",
-                      st."name" AS "stateName"
-               FROM "Alert" a
-               LEFT JOIN "AlertSeverity" sev ON sev."_id" = a."alertSeverityId"
-               LEFT JOIN "AlertState" st ON st."_id" = a."currentAlertStateId"
-               WHERE a."_id" = $1 AND a."deletedAt" IS NULL"#,
-        )
-        .bind(alert_id)
-        .fetch_optional(pool)
-        .await
-        {
-            return Some(PersonalWebhookRecord::Alert {
-                id: alert_id.to_string(),
-                title: row
-                    .try_get::<Option<String>, _>("title")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                description: row
-                    .try_get::<Option<String>, _>("description")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                number: row
-                    .try_get::<Option<i32>, _>("alertNumber")
-                    .ok()
-                    .flatten()
-                    .map(i64::from),
-                number_with_prefix: row
-                    .try_get::<Option<String>, _>("alertNumberWithPrefix")
-                    .ok()
-                    .flatten(),
-                severity: row
-                    .try_get::<Option<String>, _>("severityName")
-                    .ok()
-                    .flatten(),
-                state: row.try_get::<Option<String>, _>("stateName").ok().flatten(),
-            });
-        }
-    }
-    if let Some(ep_id) = about.incident_episode_id {
-        if let Ok(Some(row)) = sqlx::query(
-            r#"SELECT e."title", e."description", e."episodeNumber",
-                      e."episodeNumberWithPrefix",
-                      sev."name" AS "severityName",
-                      st."name" AS "stateName"
-               FROM "IncidentEpisode" e
-               LEFT JOIN "IncidentSeverity" sev ON sev."_id" = e."incidentSeverityId"
-               LEFT JOIN "IncidentState" st ON st."_id" = e."currentIncidentStateId"
-               WHERE e."_id" = $1 AND e."deletedAt" IS NULL"#,
-        )
-        .bind(ep_id)
-        .fetch_optional(pool)
-        .await
-        {
-            return Some(PersonalWebhookRecord::IncidentEpisode {
-                id: ep_id.to_string(),
-                title: row
-                    .try_get::<Option<String>, _>("title")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                description: row
-                    .try_get::<Option<String>, _>("description")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                number: row
-                    .try_get::<Option<i32>, _>("episodeNumber")
-                    .ok()
-                    .flatten()
-                    .map(i64::from),
-                number_with_prefix: row
-                    .try_get::<Option<String>, _>("episodeNumberWithPrefix")
-                    .ok()
-                    .flatten(),
-                severity: row
-                    .try_get::<Option<String>, _>("severityName")
-                    .ok()
-                    .flatten(),
-                state: row.try_get::<Option<String>, _>("stateName").ok().flatten(),
-            });
-        }
-    }
-    if let Some(ep_id) = about.alert_episode_id {
-        if let Ok(Some(row)) = sqlx::query(
-            r#"SELECT e."title", e."description", e."episodeNumber",
-                      e."episodeNumberWithPrefix",
-                      sev."name" AS "severityName",
-                      st."name" AS "stateName"
-               FROM "AlertEpisode" e
-               LEFT JOIN "AlertSeverity" sev ON sev."_id" = e."alertSeverityId"
-               LEFT JOIN "AlertState" st ON st."_id" = e."currentAlertStateId"
-               WHERE e."_id" = $1 AND e."deletedAt" IS NULL"#,
-        )
-        .bind(ep_id)
-        .fetch_optional(pool)
-        .await
-        {
-            return Some(PersonalWebhookRecord::AlertEpisode {
-                id: ep_id.to_string(),
-                title: row
-                    .try_get::<Option<String>, _>("title")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                description: row
-                    .try_get::<Option<String>, _>("description")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                number: row
-                    .try_get::<Option<i32>, _>("episodeNumber")
-                    .ok()
-                    .flatten()
-                    .map(i64::from),
-                number_with_prefix: row
-                    .try_get::<Option<String>, _>("episodeNumberWithPrefix")
-                    .ok()
-                    .flatten(),
-                severity: row
-                    .try_get::<Option<String>, _>("severityName")
-                    .ok()
-                    .flatten(),
-                state: row.try_get::<Option<String>, _>("stateName").ok().flatten(),
-            });
-        }
-    }
-    None
+    Value::Object(summary)
 }
 
 #[cfg(test)]

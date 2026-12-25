@@ -17,7 +17,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use aws_lc_rs::hmac as lc_hmac;
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
@@ -32,15 +31,10 @@ use ou_config::EnvSource;
 use ou_db_pg::{PgService, PgServiceConfig, SqlxPgExecutor};
 use ou_delivery_ledger::DeliveryConfig;
 use ou_http_kit::{AllowlistEntry, SsrfPolicy};
-use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
-use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
-use ou_notifications::email_settings::{
-    EmailServer, EmailServerType, SendGridConfig, ServerEmailEnvironmentReading,
-    ServerEmailSettings,
-};
-use ou_notifications::email_store::PgEmailStore;
-use ou_notifications::email_templates::{EmailEnvelope, EmailRenderSettings};
+use ou_i18n::ServerTranslator;
+use ou_notifications::email_templates::EmailEnvelope;
 use ou_notifications::messaging_push::TelegramClient;
+use ou_notifications::on_call_answers::{OnCallKeypadAnswers, OnCallKeypadAnswersRelay};
 use ou_notifications::router::alt_callbacks::{
     apply_smpp_delivery_receipt, project_call_sms_config_to_alternative_config,
     AltProviderCallbackSecrets, SinchVoiceAppSecret, StoreSmppReceipts,
@@ -69,7 +63,6 @@ use ou_notifications::voice_sms::{
     sign_sinch_voice_request, AlternativeProviderConfig, AlternativeTelephonyDispatcher,
     CallAndSmsGatewayClient, TelephonyError, TelephonyProviderKind, TwimlStep,
 };
-use parking_lot::Mutex;
 use rcgen::{CertificateParams, CertifiedIssuer, DnType, KeyPair as RcgenKeyPair, SanType};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -83,50 +76,10 @@ use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 use crate::router_support::{
-    post_json, post_json_with_headers, router, send, FakeProvider, TestAuthFixture, TestResult,
+    post_json, post_json_with_headers, router, send, FakeProvider, RecordedAnswers,
+    TestAuthFixture, TestResult,
 };
 use crate::telephony_support::project_config;
-
-#[derive(Debug)]
-struct Batch4MailTransport {
-    sent: Arc<Mutex<Vec<EmailMessage>>>,
-}
-
-#[async_trait]
-impl MailTransport for Batch4MailTransport {
-    fn provider_name(&self) -> &'static str {
-        "Batch4Test"
-    }
-
-    async fn send_mail(&self, message: &EmailMessage) -> Result<Option<String>, EmailError> {
-        self.sent.lock().push(message.clone());
-        Ok(Some("b4-msg-1".to_owned()))
-    }
-}
-
-#[derive(Debug)]
-struct Batch4MailTransports {
-    sent: Arc<Mutex<Vec<EmailMessage>>>,
-}
-
-#[async_trait]
-impl MailTransports for Batch4MailTransports {
-    async fn transport(
-        &self,
-        _server: &EmailServer,
-        _timeout: Option<Duration>,
-    ) -> Result<Box<dyn MailTransport>, EmailSendError> {
-        Ok(Box::new(Batch4MailTransport {
-            sent: Arc::clone(&self.sent),
-        }))
-    }
-
-    fn server_sendgrid(&self, _config: &SendGridConfig) -> Box<dyn MailTransport> {
-        Box::new(Batch4MailTransport {
-            sent: Arc::clone(&self.sent),
-        })
-    }
-}
 
 const PUBLIC_BASE: &str = "https://oneuptime.test";
 
@@ -425,24 +378,28 @@ async fn telephony_config_loaders_email_rollup_and_sms_helpers_end_to_end() -> T
     // The subject is the title in the email too.
     assert_eq!(ver_email.subject, "Verify this email address");
     assert_eq!(ver_email.vars["subject"], "Verify this email address");
+    let in_english = ServerTranslator::plain(None);
     assert_eq!(
-        build_channel_verification_sms(" 654321 "),
+        build_channel_verification_sms(in_english, " 654321 "),
         "This message is from OneUptime. Your verification code is 654321"
     );
     assert_eq!(
-        build_incoming_call_number_verification_sms(" 654321 "),
+        build_incoming_call_number_verification_sms(in_english, " 654321 "),
         "This message is from OneUptime. Your verification code for incoming call routing is 654321"
     );
-    // A call says the code three times.
-    let (plain_call, steps) = build_channel_verification_call("9876");
+    // A call says the code three times, a digit at a time.
+    let (plain_call, steps) = build_channel_verification_call(in_english, "9876");
     let said: Vec<&str> = steps
         .iter()
         .filter_map(|step| match step {
-            TwimlStep::Say { message } => Some(message.as_str()),
+            TwimlStep::SaySpoken { message, code, .. } => {
+                assert_eq!(code.as_deref(), Some("9  8  7  6"));
+                Some(message.as_str())
+            }
             _ => None,
         })
         .collect();
-    let the_code = "Your verification code is 9  8  7  6";
+    let the_code = "Your verification code is 9  8  7  6.";
     assert_eq!(
         said,
         [
@@ -1376,7 +1333,14 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
     ));
     let cache = Arc::new(LocalCacheBackend::new(1024));
     let replay_guard = Arc::new(CacheKeypadReplayGuard::new(cache, "kp-test:"));
-    let keypad = PgCallKeypadHandler::new(pool.clone(), Arc::clone(&data_store), replay_guard);
+    let domain = Arc::new(RecordedAnswers {
+        acknowledges: true,
+        ..RecordedAnswers::default()
+    });
+    let relay = OnCallKeypadAnswersRelay::default();
+    assert!(relay.fill(Arc::clone(&domain) as Arc<dyn OnCallKeypadAnswers>));
+    let keypad = PgCallKeypadHandler::new(pool.clone(), Arc::clone(&data_store), replay_guard)
+        .with_keypad_answers(relay);
 
     let make_timeline = |col: &'static str, rec_id: Uuid| {
         let pool = pool.clone();
@@ -1440,6 +1404,7 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
         json!({ "sayMessage": "Incident acknowledged." }),
     );
     keypad_answers.insert("2".to_owned(), json!({ "sayMessage": "Alert escalated." }));
+    let mut asked = Vec::new();
     for (col, rec_id) in [
         ("triggeredByIncidentId", incident_id),
         ("triggeredByAlertId", alert_id),
@@ -1458,24 +1423,12 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
         .ok_or("failed to sign keypad token")?;
         let resp = keypad.handle_keypad_press(send_kp(tl_id, "1", &tok)).await;
         assert_eq!(resp.status, StatusCode::OK, "body={}", resp.body);
+        assert!(resp.body.contains("acknowledged"), "{}", resp.body);
+        asked.push(("acknowledge", tl_id));
         // Replay rejected with 403
         let replay = keypad.handle_keypad_press(send_kp(tl_id, "1", &tok)).await;
         assert_eq!(replay.status, StatusCode::FORBIDDEN);
     }
-
-    // Verify Incident & Alert actually transitioned to Acknowledged state!
-    let inc_st: Uuid =
-        sqlx::query_scalar(r#"SELECT "currentIncidentStateId" FROM "Incident" WHERE "_id" = $1"#)
-            .bind(incident_id)
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(inc_st, inc_a);
-    let al_st: Uuid =
-        sqlx::query_scalar(r#"SELECT "currentAlertStateId" FROM "Alert" WHERE "_id" = $1"#)
-            .bind(alert_id)
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(al_st, alert_a);
 
     // DTMF "2" pass-on & wrong digit retry
     let tl_pass = make_timeline("triggeredByIncidentId", incident_id).await?;
@@ -1502,6 +1455,9 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
         .await;
     assert_eq!(pass_r.status, StatusCode::OK);
     assert!(pass_r.body.contains("escalated"), "{}", pass_r.body);
+    asked.push(("pass on", tl_pass));
+    // The incidents domain was asked once for each page a key answered, and for nothing else.
+    assert_eq!(*domain.asked.lock(), asked);
 
     // 2) Incoming Call Policy webhook + dial-status (escalation -> repeat -> completed + missed-call owner email + query variant)
     let team_id = Uuid::new_v4();
@@ -1536,32 +1492,10 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
 
     let auth_fix = TestAuthFixture::build()?;
     let tg_mock = FakeProvider::start(StatusCode::OK, r#"{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"OU","username":"ou_test_bot","url":"https://oneuptime.test/notification/telegram/webhook"}}"#).await?;
-    let sent_emails = Arc::new(Mutex::new(Vec::<EmailMessage>::new()));
-    let mail_service = Arc::new(MailService::new(
-        Arc::new(PgEmailStore::new(Arc::clone(&service))),
-        Arc::new(Batch4MailTransports {
-            sent: Arc::clone(&sent_emails),
-        }),
-        ServerEmailEnvironmentReading {
-            is_set: true,
-            server_type: Some(EmailServerType::Sendgrid),
-            settings: Some(ServerEmailSettings {
-                email_server_type: Some(EmailServerType::Sendgrid.as_str().to_owned()),
-                sendgrid_api_key: Some("SG.batch4-key".to_owned()),
-                sendgrid_from_email: Some("noreply@oneuptime.test".to_owned()),
-                sendgrid_from_name: Some("OneUptime".to_owned()),
-                ..ServerEmailSettings::default()
-            }),
-            ..ServerEmailEnvironmentReading::default()
-        },
-        EmailRenderSettings::default(),
-        PUBLIC_BASE.to_owned(),
-    ));
     let app = router(
         NotificationRouterState {
             twilio_public_base_url: PUBLIC_BASE.to_owned(),
             twilio_webhook_auth_token: Some("inc-tw-tok".to_owned()),
-            mail_service: Some(mail_service),
             telegram_client: Some(Arc::new(TelegramClient::new(tg_mock.base_url.clone()))),
             ..NotificationRouterState::default()
         }
@@ -1678,7 +1612,7 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
         StatusCode::BAD_REQUEST
     );
 
-    // Exhaust repeat limit -> Missed Call owner email sent!
+    // Nobody answers, also when the rules are tried again: the policy's owners are told, once.
     let r_miss_start = post_tw(
         "/incoming-call/voice",
         &[
@@ -1715,13 +1649,13 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
             .fetch_one(&pool)
             .await?;
     assert_eq!(miss_st, "NoAnswer");
-    assert!(
-        sent_emails
-            .lock()
-            .iter()
-            .any(|m| m.subject.contains("Missed incoming call")),
-        "expected missed-call owner email"
-    );
+    let told_of: Vec<Option<String>> = sqlx::query_scalar(
+        r#"SELECT "payload" #>> '{data,incomingCallLogId}' FROM "ou_jobs"
+           WHERE "payload" ->> 'jobName' = 'IncomingCallPolicyOwner:SendMissedCallNotification'"#,
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(told_of, [Some(miss_log_id.to_string())]);
 
     // 3) Telegram Master Admin routes: connect, verify-bot, register-webhook (create + rotate), webhook-info, test
     let ma_headers = auth_fix.master_admin_headers();
@@ -1732,7 +1666,7 @@ async fn pg_call_keypad_incoming_call_and_telegram_routes_end_to_end() -> TestRe
             &app,
             "/telegram/connect",
             &hdr_refs,
-            &json!({ "botToken": "12345:AAtest" })
+            &json!({ "botToken": "123456:ABCdefGhIJKlmnoPQRstuVWxyz-0123456789" })
         )
         .await?
         .status,

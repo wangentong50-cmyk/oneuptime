@@ -4,23 +4,25 @@
 //! `/server-test/*` and `/subscriber-notification-preview/*`, and status-page subscriber
 //! preview queries.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ou_config::EnvSource;
-use ou_db_pg::on_call_run_feed::OnCallRunFeedRelay;
 use ou_db_pg::{DbError, InteractionProps, PgRow, PgService};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::delivery_health::ServerDeliveryReport;
+use crate::email_events::EmailEvent;
 use crate::email_log::clip_text;
 use crate::email_settings::js_text;
 use crate::on_call_answers::OnCallKeypadAnswersRelay;
 use crate::push_support::VapidKeyPair;
 use crate::router::EmailEventSecrets;
-use crate::sending_health::{ProjectSendingOutcome, ServerSendingOutcome};
+use crate::sending_health::ServerSendingOutcome;
 use crate::telegram_updates::TelegramVerificationOutcome;
 use crate::telephony_config::ServerTelephonyConfig;
 use crate::voice_sms::TelephonyProviderKind;
@@ -124,6 +126,9 @@ pub struct SmsLogCallbackRecord {
     pub status: Option<String>,
     pub status_callback_token: Option<String>,
     pub user_on_call_log_timeline_id: Option<String>,
+    /// The number it went out from, or the name in its place, and the number it was for.
+    pub from_number: Option<String>,
+    pub to_number: Option<String>,
     /// When the log was written, as its provider took the message: how long its final status
     /// took (`getMillisecondsSince(smsLog.createdAt)`).
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -163,8 +168,13 @@ pub struct CallLogCallbackRecord {
     /// The provider that placed the call.
     pub provider_type: Option<String>,
     pub status: Option<String>,
+    /// The same in words.
+    pub status_message: Option<String>,
     pub status_callback_token: Option<String>,
     pub user_on_call_log_timeline_id: Option<String>,
+    /// The number it was made from, and the number it was made to.
+    pub from_number: Option<String>,
+    pub to_number: Option<String>,
     /// When the log was written, as the call was placed: how long its outcome took.
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -638,17 +648,16 @@ pub trait NotificationDataStore: Send + Sync + fmt::Debug {
         Ok(false)
     }
 
-    /// Returns whether a `UserOnCallLogTimeline` row is already acknowledged.
-    async fn is_on_call_timeline_acknowledged(&self, _timeline_id: &str) -> Result<bool, DbError> {
+    /// Whether the person answered a page from this notification of it: acknowledged it, or
+    /// passed it on.
+    async fn is_on_call_timeline_answered(&self, _timeline_id: &str) -> Result<bool, DbError> {
         Ok(false)
     }
 
-    /// Applies a provider keypress (`"1"` acknowledge, `"2"`/`"3"` pass on) as a key pressed on
-    /// Twilio's call is applied: by the incidents domain once the server has set it
-    /// ([`PgNotificationDataStore::with_keypad_answers`]); else to `UserOnCallLogTimeline`
-    /// through the records' service - so its hooks draw the run's chat message and the step's
-    /// channel list again - then to `UserOnCallLog` and `OnCallDutyPolicyExecutionLog` (used by
-    /// Sinch `pie`, Azure ACS `RecognizeCompleted`, and SIP Voice Gateway DTMF).
+    /// Applies a provider keypress (`"1"` acknowledge, `"2"` pass on) as a key pressed on
+    /// Twilio's call is applied: by the incidents domain, which the server sets
+    /// ([`PgNotificationDataStore::with_keypad_answers`]). Used by Sinch `pie`, Azure ACS
+    /// `RecognizeCompleted`, and SIP Voice Gateway DTMF.
     async fn apply_on_call_keypad_digit(
         &self,
         _timeline_id: &str,
@@ -657,17 +666,15 @@ pub trait NotificationDataStore: Send + Sync + fmt::Debug {
         Ok(false)
     }
 
+    /// Resolves the incident or alert a page is about, as its person, which the calls through a
+    /// SIP voice gateway offer as well. Nothing when it is resolved then, else why not.
+    async fn resolve_record_of_page(&self, _timeline_id: &str) -> Result<Option<String>, DbError> {
+        Ok(None)
+    }
+
     /// Records a verified provider email delivery/bounce/spam event on `EmailLog`,
     /// `UserOnCallLogTimeline` (for bounces), and `GlobalConfig.serverSendingHealth`.
-    async fn record_email_delivery_event(
-        &self,
-        _provider: &str,
-        _kind: EmailDeliveryEventKind,
-        _message_ids: &[String],
-        _recipient: Option<&str>,
-        _detail: Option<&str>,
-        _code: Option<&str>,
-    ) -> Result<u64, DbError> {
+    async fn record_email_delivery_event(&self, _event: &EmailEvent) -> Result<u64, DbError> {
         Ok(0)
     }
 
@@ -679,13 +686,9 @@ pub trait NotificationDataStore: Send + Sync + fmt::Debug {
         Ok(())
     }
 
-    /// Records a project telephony provider outcome on `ProjectCallSMSConfig.sendingHealth`.
-    async fn record_project_call_sms_sending_health(
-        &self,
-        _project_id: &str,
-        _config_id: &str,
-        _outcome: &ProjectSendingOutcome,
-    ) -> Result<(), DbError> {
+    /// Records on `GlobalConfig.serverSendingHealth` whether a message that the server's own
+    /// account sent arrived.
+    async fn record_server_delivery(&self, _report: &ServerDeliveryReport) -> Result<(), DbError> {
         Ok(())
     }
 
@@ -718,7 +721,6 @@ pub struct PgNotificationDataStore {
     pool: PgPool,
     service: Arc<PgService>,
     keypad_answers: OnCallKeypadAnswersRelay,
-    run_feed: OnCallRunFeedRelay,
 }
 
 impl fmt::Debug for PgNotificationDataStore {
@@ -736,7 +738,6 @@ impl PgNotificationDataStore {
             pool,
             service,
             keypad_answers: OnCallKeypadAnswersRelay::default(),
-            run_feed: OnCallRunFeedRelay::default(),
         }
     }
 
@@ -748,20 +749,22 @@ impl PgNotificationDataStore {
         self
     }
 
-    /// Relays on-call run endings written directly by this store into `ou-domain-incidents`'
-    /// record feed (`OnCallDutyPolicyExecutionLogService.addRunStatusToFeed`).
-    #[must_use]
-    pub fn with_run_feed(mut self, run_feed: OnCallRunFeedRelay) -> Self {
-        self.run_feed = run_feed;
-        self
-    }
-
     /// Reads what sets the server's own SMS and calls up in `env`, and not in the environment of
-    /// the process.
+    /// the process. The keys of its browser push too.
     #[must_use]
     pub fn with_env(mut self, env: EnvSource) -> Self {
         self.env = Some(env);
         self
+    }
+
+    /// The server's settings, each secret that is given as a file read from it.
+    fn settings(&self) -> Result<Cow<'_, EnvSource>, DbError> {
+        if let Some(env) = &self.env {
+            return Ok(Cow::Borrowed(env));
+        }
+        EnvSource::from_process_env()
+            .map(Cow::Owned)
+            .map_err(|error| DbError::Database(format!("Could not read the settings: {error}")))
     }
 
     /// Underlying PostgreSQL pool.

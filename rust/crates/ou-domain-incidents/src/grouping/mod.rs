@@ -2,9 +2,9 @@
 //! single-episode membership enforcement `RecordInAnotherEpisode`, waiting buffer,
 //! reopen window, inactivity auto-resolution, and flapping detection).
 
-use crate::hooks::episode_members_added_post;
+use crate::hooks::{episode_members_added_post, raise_episode_severity_via_service};
 use crate::record_locks::RecordLocks;
-use crate::record_on_call::is_paged_by_episode;
+use crate::record_on_call::{is_paged_by_episode, queue_pages_of_new_texts};
 use crate::rules::{
     episode_grouping_lock, episode_membership_lock, load_rule_subject, load_state_definitions,
     matches_rule, record_grouping_lock, LegacyRuleFilter, RuleLocks, RuleRecordKind,
@@ -1100,8 +1100,8 @@ pub use pg_grouping::{
     group_record_in_postgres, group_record_in_postgres_with_grouping_options,
     group_record_in_postgres_with_options, PgGroupingOptions,
 };
-pub(crate) use pg_helpers::sorted_ids;
 use pg_helpers::*;
+pub(crate) use pg_helpers::{read_episode_reopened_for, sorted_ids};
 pub use pg_helpers::{
     EPISODE_MEMBERS_ADDED_TOGETHER, EPISODE_REOPENED_BY_NEW_ALERT,
     EPISODE_REOPENED_BY_NEW_INCIDENT, GROUPING_RULE_ADDITIONS_KEY, GROUPING_RULE_REOPEN_KEY,

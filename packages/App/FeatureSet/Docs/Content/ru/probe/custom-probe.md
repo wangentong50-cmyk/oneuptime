@@ -314,6 +314,17 @@ volumes:
 ```
 :::
 
+## What a probe needs to ping
+
+The probe's image runs as user `65532`, not as root. Docker, and Kubernetes with most container runtimes, give a container the `NET_RAW` capability, and the image hands it on to `ping`, network discovery and packet captures. A probe started with one of the commands above needs nothing more.
+
+A probe that cannot ping says so on its page, under **Self-Checks**, with the reason. It needs one of these:
+
+- **The `NET_RAW` capability.** Add it with `--cap-add NET_RAW` in Docker, `cap_add` in Docker Compose or `securityContext.capabilities.add` in Kubernetes. With a Docker release before 26, leave out `no-new-privileges`: it keeps the capability from any user but root.
+- **A `net.ipv4.ping_group_range` that includes its user.** With host networking the host's value counts: `sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`. In Kubernetes, set it under `securityContext.sysctls` of the probe's pod. This is enough for Ping and IP monitors and for discovery, not for packet captures.
+
+A receiver on a port below 1024, such as UDP 162 for SNMP traps, needs the `NET_BIND_SERVICE` capability in the same way, or a `net.ipv4.ip_unprivileged_port_start` no higher than the port.
+
 ## Обновите зонд
 
 Зонд работает на выпуске того образа, из которого он запущен. Чтобы обновить его, запустите его снова с теми же ID и ключом зонда из образа выпуска, на котором работает OneUptime, — `oneuptime/probe:{{PROBE_IMAGE_TAG}}`. Образ `oneuptime/probe:release` — всегда самый новый выпуск, который может быть новее самостоятельно размещённого OneUptime.
@@ -636,7 +647,7 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 
 Внутри контейнера порт доступен с других машин только при сети хоста или если вы его опубликуете.
 
-Приёмник syslog пересылает не более `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` сообщений в минуту, по умолчанию `600`. Сверх этого он всё равно пересылает сообщения, которые читает как сетевые события, — ещё столько же, отбрасывает остальные и пишет в журнал, сколько отбросил.
+Приёмник syslog пересылает не более `PROBE_SYSLOG_RATE_LIMIT_PER_MINUTE` сообщений в минуту, по умолчанию `600`. Сверх этого он всё равно пересылает сообщения устройства, которое отправило меньше десятой этой части, — ещё столько же, и сообщения, которые читает как сетевые события, — ещё столько же. Остальные он отбрасывает и пишет в журнал, сколько отбросил и какой адрес отправил больше всех.
 
 Пока OneUptime недоступен, в том числе когда зонд запускается раньше OneUptime, зонд хранит приходящие SNMP-трапы, сообщения syslog и записи потоков и отправляет их, как только OneUptime ответит, начиная с самых старых. Он хранит до 2 000 трапов, 5 000 сообщений и 15 000 записей потоков, меньше, если они большие; сверх этого отбрасывает самые старые и пишет в журнал, сколько отбросил. Они находятся только в памяти зонда, поэтому при его перезапуске теряются.
 
@@ -653,11 +664,11 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 :::steps
 #### Прочитайте блок окружения, который выводится при запуске
 
-При запуске каждый зонд выводит один блок JSON с URL OneUptime, который он использует, сроком ожидания запроса, настройками прокси, унаследованными DNS-резолверами, версией Node/ОС и тем, отключена ли проверка TLS. Его страница показывает этот блок в разделе **Настройки запуска**. Прикладывайте этот блок к каждому сообщению о проблеме.
+При запуске каждый зонд выводит свои настройки в строке, которая начинается с `Settings of this probe`: URL OneUptime, который он использует, срок ожидания запроса, настройки прокси, унаследованные DNS-резолверы, свою версию и операционную систему, на которой он работает. Его страница показывает их в разделе **Настройки запуска**. Прикладывайте их к каждому сообщению о проблеме.
 
 #### Найдите отчёт о сбое
 
-Каждый неудавшийся запрос к OneUptime записывает блок с `stalledAt` и `whatThisMeans`. `stalledAt` — это фаза, которую запрос так и не прошёл:
+Каждый неудавшийся запрос к OneUptime записывает строку с `stalledAt` и пояснением, что это значит. `stalledAt` — это фаза, которую запрос так и не прошёл:
 
 | `stalledAt` | Что это означает |
 | --- | --- |
@@ -668,8 +679,6 @@ For the probes a self-hosted OneUptime runs, `PROBE_SEND_RECENT_LOGS` is `GLOBAL
 | `WaitingForServerResponse` | Запрос доставлен, а сервер ничего не прислал в ответ. **Сеть зонда в порядке**: проверьте сервер OneUptime, его балансировщик нагрузки и обратный прокси. |
 | `ResponseBody` | Сервер начал отвечать и застрял на полпути. |
 | `Unknown` | Зонд не смог определить, где остановился запрос. Дальше читайте самопроверку подключения ниже. |
-
-Тот же блок также сообщает `deadlineOverrunInMs`. Если срок в 45000ms занял намного больше 45000ms реального времени, был заблокирован сам процесс зонда: проверьте `probeProcess.eventLoopMaxDriftInMs` в блоке, прежде чем разбираться с сетью.
 
 #### Прочитайте самопроверку подключения
 

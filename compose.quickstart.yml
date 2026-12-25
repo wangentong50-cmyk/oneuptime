@@ -14,10 +14,10 @@
 # When something does not work, run its doctor beside this file. It runs on
 # OneUptime's own image, so it needs neither the repository nor Node.js:
 #   docker compose -f compose.quickstart.yml run --rm doctor
-# It checks PostgreSQL, Valkey, ClickHouse and the app, asks OneUptime what
-# it sees of itself, and gives the fix for each thing it finds (--json and
-# --quiet for a script). To have it read the containers' states too, hand
-# it the Docker socket, read-only, for that run:
+# It checks PostgreSQL, ClickHouse, the app, and Valkey when .env names one,
+# asks OneUptime what it sees of itself, and gives the fix for each thing it
+# finds (--json and --quiet for a script). To have it read the containers'
+# states too, hand it the Docker socket, read-only, for that run:
 #   docker compose -f compose.quickstart.yml run --rm -u root \
 #     -v /var/run/docker.sock:/var/run/docker.sock:ro doctor
 #
@@ -359,7 +359,6 @@ x-app-env: &app-env
   CLICKHOUSE_BACKGROUND_MAX_RESULT_ROWS: null
   CLICKHOUSE_BACKGROUND_MAX_ROWS_TO_READ: null
   CLICKHOUSE_CLUSTER_NAME: null
-  CLICKHOUSE_CONNECT_NON_FATAL: null
   CLICKHOUSE_DISTRIBUTED_DDL_TASK_TIMEOUT_SECONDS: null
   CLICKHOUSE_EXPORT_MAX_BYTES_TO_READ: null
   CLICKHOUSE_EXPORT_MAX_RESULT_ROWS: null
@@ -393,6 +392,8 @@ x-app-env: &app-env
   COMPATIBLE_QUERY_RATE_LIMIT_PER_MINUTE: null
   DATABASE_CONNECTION_MAX_LIFETIME_MS: null
   DATABASE_CONNECTION_TIMEOUT_MS: null
+  DATABASE_DIRECT_HOST: null
+  DATABASE_DIRECT_PORT: null
   DATABASE_DISABLE_JIT: null
   DATABASE_IDLE_IN_TRANSACTION_TIMEOUT_MS: null
   DATABASE_IDLE_SESSION_TIMEOUT_MS: null
@@ -1133,8 +1134,10 @@ services:
         condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      # The app starts without ClickHouse: checks, incidents and paging need
+      # only PostgreSQL.
       clickhouse:
-        condition: service_healthy
+        condition: service_started
     environment:
       <<: *app-env
       # How OneUptime tells this install from the full one, whose app says
@@ -1232,14 +1235,14 @@ services:
     shm_size: ${GLOBAL_PROBE_1_SHM_SIZE:-512m}
     # As the full install's probe (docker-compose.base.yml): nonroot 65532:65532
     # (synthetic browsers run in browser-runner), with every capability dropped
-    # except NET_RAW for ping/traceroute/packet-capture monitors, and no new
-    # privileges.
+    # except NET_RAW for its pings, traceroutes and packet captures, and
+    # NET_BIND_SERVICE for receivers on ports below 1024.
     cap_drop:
       - ALL
     cap_add:
       - NET_RAW
+      - NET_BIND_SERVICE
     security_opt:
-      - no-new-privileges:true
       - seccomp=./compose.quickstart.seccomp.json
     networks:
       - oneuptime

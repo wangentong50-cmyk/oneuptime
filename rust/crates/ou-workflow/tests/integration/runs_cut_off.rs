@@ -34,7 +34,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::AbortHandle;
 
-use crate::workflow_engine_suite::{edge, log_record, node, request, workflow};
+use crate::workflow_engine_suite::{edge, lines_of_step, log_record, node, request, workflow};
 use crate::workflow_store::{
     built_step, engine_on, seed_project, seed_workflow, start, start_of, RunRow, Store,
 };
@@ -44,7 +44,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// How long a test waits for what workers do: far more than they take on a busy machine.
 const WITHIN: Duration = Duration::from_secs(60);
 /// A lease no busy machine lets lapse, and a look for lost jobs that never comes in a test.
-const LONG: Duration = Duration::from_secs(600);
+pub(crate) const LONG: Duration = Duration::from_secs(600);
 
 /// Waits until `look` finds what it looks for.
 async fn eventually<F, Fut>(what: &str, look: F) -> TestResult
@@ -117,11 +117,16 @@ impl Target {
 fn chain(steps: Vec<Value>) -> Value {
     let mut nodes = vec![built_step("start", "manual", json!({}))];
     nodes.extend(steps);
+    chain_of(nodes)
+}
+
+/// [`chain`] of steps that begin with their trigger.
+pub(crate) fn chain_of(nodes: Vec<Value>) -> Value {
     let edges: Vec<Value> = nodes
         .windows(2)
         .map(|pair| {
             let port = match pair[0]["data"]["metadataId"].as_str() {
-                Some("api-get") => "success",
+                Some("manual" | "api-get" | "javascript" | "json-to-text") => "success",
                 _ => "out",
             };
             json!({ "source": pair[0]["id"], "sourceHandle": port, "target": pair[1]["id"] })
@@ -133,7 +138,7 @@ fn chain(steps: Vec<Value>) -> Value {
 /// Has a worker named `name` take the workflows' jobs, until the test ends or it is killed. Its
 /// jobs are its own for `lease` at a time, and it looks for those of workers that are gone each
 /// `look_for_lost`.
-async fn work(
+pub(crate) async fn work(
     store: &Store,
     name: &str,
     (lease, look_for_lost): (Duration, Duration),
@@ -189,7 +194,7 @@ async fn queue_run(store: &Store, steps: Vec<Value>) -> TestResult<String> {
     }
 }
 
-async fn is(store: &Store, run: &str, status: &str) -> TestResult<RunRow> {
+pub(crate) async fn is(store: &Store, run: &str, status: &str) -> TestResult<RunRow> {
     eventually(&format!("the run is {status}"), || async {
         Ok(RunRow::read(&store.pool, run).await?.workflow_status == status)
     })
@@ -224,7 +229,10 @@ async fn a_run_whose_server_is_killed_is_run_again() -> TestResult {
     target.held.send_replace(None);
     let row = is(&store, &run, "Success").await?;
     assert_eq!(target.asked(), ["/first", "/second", "/first", "/second"]);
-    assert_eq!(row.logs.matches("both answered").count(), 1, "{}", row.logs);
+    let last = lines_of_step(&row.logs, "say");
+    assert_eq!(last, ["Value: ", "both answered"], "{}", row.logs);
+    let started = "Executing Component: say";
+    assert_eq!(row.logs.matches(started).count(), 1, "{}", row.logs);
     assert_eq!(row.resume_data, None);
     Ok(())
 }
@@ -253,8 +261,10 @@ async fn a_run_cut_off_after_its_wait_goes_on_from_its_wait() -> TestResult {
     target.held.send_replace(None);
     let row = is(&store, &run, "Success").await?;
     assert_eq!(target.asked(), ["/before", "/after", "/after"]);
-    let said = row.logs.matches("asked before the wait").count();
-    assert_eq!(said, 1, "{}", row.logs);
+    for step in ["found", "wait"] {
+        let started = format!("Executing Component: {step}");
+        assert_eq!(row.logs.matches(&started).count(), 1, "{}", row.logs);
+    }
     assert_eq!(row.resume_data, None);
     Ok(())
 }
@@ -305,7 +315,9 @@ async fn a_run_the_clean_up_gave_up_runs_when_its_job_is_taken() -> TestResult {
     work(&store, "back", (LONG, Duration::from_millis(100))).await?;
     for run in [&not_taken, &lost] {
         let row = is(&store, run, "Success").await?;
-        assert_eq!(row.logs, "Value: \nlate, but done");
+        let steps = lines_of_step(&row.logs, "say");
+        assert_eq!(steps, ["Value: ", "late, but done"], "{}", row.logs);
+        assert!(!row.logs.contains("timed out"), "{}", row.logs);
     }
     Ok(())
 }
@@ -341,9 +353,10 @@ async fn a_job_runs_nothing_a_second_time() -> TestResult {
     let nothing: [Option<&str>; 3] = [None, None, None];
     let (starts, wakes, unsaid) = (Some(false), Some(true), None);
     let (again, first) = (true, false);
-    let error = "Step 'x' failed: no answer";
-    let lost = "Workflow execution timed out because the worker stopped before completing it.";
-    let late = "Workflow was not picked up by the runner and has timed out.";
+    let error = "Dec 3, 2026, 09:05:01 UTC: Step 'x' failed: no answer";
+    let lost = "Dec 3, 2026, 09:05:01 UTC: Workflow execution timed out because the worker stopped before completing it.";
+    let late =
+        "Dec 3, 2026, 09:05:01 UTC: Workflow was not picked up by the runner and has timed out.";
 
     type Case<'a> = (
         (WorkflowStatus, &'a str, Option<Value>),
@@ -400,7 +413,7 @@ async fn a_job_runs_nothing_a_second_time() -> TestResult {
                 node("wait", "sleep", json!({ "minutes": 5 })),
                 node("after", "log", json!({ "value": "after" })),
             ],
-            vec![edge("t", "out", "wait"), edge("wait", "out", "after")],
+            vec![edge("t", "success", "wait"), edge("wait", "out", "after")],
         ));
         let mut log = log_record("run", "wf", status);
         log.logs = logs.to_string();

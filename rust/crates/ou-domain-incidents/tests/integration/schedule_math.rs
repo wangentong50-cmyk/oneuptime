@@ -4,14 +4,16 @@
 //! expected values are what the Node code gives for the same input.
 
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use ou_domain_incidents::schedule_math::OnCallTimeTally;
 use ou_domain_incidents::schedule_math::{
     align_to_rotation_grid, apply_restrictions, group_events_into_timeline_shifts, is_turn_pausing,
-    is_turn_resuming, parse_timezone, roster_turn_key, schedule_on_call_hours, step_rotation,
-    subtract_holidays, DailyRestriction, DayOfWeek, HolidayDates, LayerConfig, LayerInput,
-    LayerUtil, RestrictionTimes, RestrictionType, RotationCheckpoint, RotationInterval,
-    RotationUnit, ScheduleEvent, ScheduleLayersSaveUtil, ScheduleLayersState,
+    is_turn_resuming, off_hours_until, parse_timezone, roster_turn_key, schedule_on_call_hours,
+    step_rotation, subtract_holidays, DailyRestriction, DayOfWeek, HolidayDates, LayerConfig,
+    LayerInput, LayerUtil, NextInRotation, RestrictionTimes, RestrictionType, RotationCheckpoint,
+    RotationInterval, RotationUnit, ScheduleEvent, ScheduleLayersSaveUtil, ScheduleLayersState,
     ScheduleLayersStateLayer, ScheduleLayersStateLayerUser, ScheduleResolution, SimulationCaps,
     TimeLogStint, UserOverrideRecord, WallClockTime, WeeklyRestriction,
+    ON_CALL_HOURS_SETTLE_SECONDS,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -29,6 +31,20 @@ fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Result<DateTime<Utc>
 /// An instant on 2026-06-01, the day the minutes tests run on.
 fn jun1(h: u32, mi: u32, s: u32) -> Result<DateTime<Utc>, AnyError> {
     utc(2026, 6, 1, h, mi, s)
+}
+
+/// Each person's minutes on call from `from` to `until`.
+fn minutes_by_user(
+    stints: &[TimeLogStint],
+    from: DateTime<Utc>,
+    until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> HashMap<String, i64> {
+    let mut tally = OnCallTimeTally::new((from, until), now);
+    for (place, stint) in stints.iter().enumerate() {
+        tally.add(&place.to_string(), stint);
+    }
+    tally.minutes_by_person().into_iter().collect()
 }
 
 /// The minutes by person, as `(person, minutes)` sorted by person.
@@ -328,12 +344,7 @@ fn minutes_by_user_rounds_each_stretch_down_as_node_does() -> TestResult {
         ),
     ];
 
-    let minutes = ScheduleResolution::minutes_by_user(
-        &stints,
-        jun1(10, 0, 0)?,
-        jun1(14, 0, 0)?,
-        jun1(15, 0, 0)?,
-    );
+    let minutes = minutes_by_user(&stints, jun1(10, 0, 0)?, jun1(14, 0, 0)?, jun1(15, 0, 0)?);
     assert_eq!(
         sorted(minutes),
         pairs(&[("a", 2), ("f", 90), ("g", 1), ("j", 1)])
@@ -351,12 +362,11 @@ fn minutes_by_user_cuts_a_closed_stint_at_the_range_not_at_now() -> TestResult {
     ];
     let now = jun1(12, 30, 30)?;
 
-    let minutes =
-        ScheduleResolution::minutes_by_user(&stints, jun1(10, 0, 0)?, jun1(14, 0, 0)?, now);
+    let minutes = minutes_by_user(&stints, jun1(10, 0, 0)?, jun1(14, 0, 0)?, now);
     assert_eq!(sorted(minutes), pairs(&[("b", 40)]));
 
     // A range that starts after now counts the stints that end in it.
-    let later = ScheduleResolution::minutes_by_user(&stints, jun1(13, 0, 0)?, jun1(14, 0, 0)?, now);
+    let later = minutes_by_user(&stints, jun1(13, 0, 0)?, jun1(14, 0, 0)?, now);
     assert_eq!(sorted(later), pairs(&[("b", 10)]));
     Ok(())
 }
@@ -399,17 +409,16 @@ fn minutes_by_user_lists_everyone_with_a_stint_the_range_reads() -> TestResult {
     let stints = minute_stints()?;
     let now = jun1(12, 30, 30)?;
 
-    let minutes =
-        ScheduleResolution::minutes_by_user(&stints, jun1(10, 0, 0)?, jun1(14, 0, 0)?, now);
+    let minutes = minutes_by_user(&stints, jun1(10, 0, 0)?, jun1(14, 0, 0)?, now);
     assert_eq!(
         sorted(minutes),
         pairs(&[("a", 2), ("b", 40), ("c", 0), ("e", 0), ("f", 90), ("g", 1)])
     );
 
-    let later = ScheduleResolution::minutes_by_user(&stints, jun1(13, 0, 0)?, jun1(14, 0, 0)?, now);
+    let later = minutes_by_user(&stints, jun1(13, 0, 0)?, jun1(14, 0, 0)?, now);
     assert_eq!(sorted(later), pairs(&[("b", 10), ("c", 0), ("e", 0)]));
 
-    let after = ScheduleResolution::minutes_by_user(&stints, jun1(15, 0, 0)?, jun1(16, 0, 0)?, now);
+    let after = minutes_by_user(&stints, jun1(15, 0, 0)?, jun1(16, 0, 0)?, now);
     assert_eq!(sorted(after), pairs(&[("b", 0), ("e", 0), ("i", 0)]));
     Ok(())
 }
@@ -423,13 +432,63 @@ fn minutes_by_user_reads_a_person_in_any_case_as_one() -> TestResult {
         ("ABC".to_string(), jun1(10, 0, 0)?, Some(jun1(10, 10, 0)?)),
         ("abc".to_string(), jun1(10, 5, 0)?, Some(jun1(10, 20, 0)?)),
     ];
-    let minutes = ScheduleResolution::minutes_by_user(
-        &stints,
-        jun1(10, 0, 0)?,
-        jun1(11, 0, 0)?,
-        jun1(12, 0, 0)?,
-    );
+    let minutes = minutes_by_user(&stints, jun1(10, 0, 0)?, jun1(11, 0, 0)?, jun1(12, 0, 0)?);
     assert_eq!(sorted(minutes), pairs(&[("abc", 20)]));
+    Ok(())
+}
+
+#[test]
+fn minutes_by_user_list_whoever_was_first_on_call_first() -> TestResult {
+    // In whatever order the logs are read: by the first stint of each person, the one before
+    // the range too, and of two at one moment by the smaller id.
+    let stints = [
+        ("5", "late", jun1(11, 0, 0)?),
+        ("4", "second", jun1(9, 30, 0)?),
+        ("1", "late", jun1(12, 0, 0)?),
+        ("2", "early", jun1(12, 0, 0)?),
+        ("3", "first", jun1(9, 30, 0)?),
+        ("6", "early", jun1(9, 0, 0)?),
+    ];
+    let mut read = stints.to_vec();
+    for _ in 0..stints.len() {
+        read.rotate_left(1);
+        for read in [read.clone(), read.iter().rev().copied().collect()] {
+            let mut tally =
+                OnCallTimeTally::new((jun1(10, 0, 0)?, jun1(14, 0, 0)?), jun1(15, 0, 0)?);
+            for (id, person, starts_at) in read {
+                let stint = (person.to_string(), starts_at, Some(jun1(12, 30, 0)?));
+                tally.add(id, &stint);
+            }
+            let listed: Vec<(String, i64)> = tally.minutes_by_person();
+            let people: Vec<&str> = listed.iter().map(|(person, _)| person.as_str()).collect();
+            assert_eq!(people, ["early", "first", "second", "late"]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn minutes_by_user_are_the_same_however_many_stints_there_are() -> TestResult {
+    let from = utc(2026, 1, 1, 0, 0, 0)?;
+    let until = utc(2026, 12, 31, 0, 0, 0)?;
+    let mut stints: Vec<TimeLogStint> = Vec::new();
+    let mut read_in_any_order = |person: &str, count: i64, every: i64, lasts: Duration| {
+        for place in 0..count {
+            // 7919 is a prime that divides neither count: each stint comes once.
+            let starts_at = from + Duration::minutes((place * 7_919) % count * every);
+            stints.push((person.to_string(), starts_at, Some(starts_at + lasts)));
+        }
+    };
+    // Each overlaps the next: one stretch, however often they are merged.
+    read_in_any_order("overlapping", 5_017, 5, Duration::minutes(10));
+    // None touches the next: each is rounded down by itself.
+    let almost_six_minutes = Duration::milliseconds(6 * 60_000 - 1);
+    read_in_any_order("apart", 2_500, 10, almost_six_minutes);
+
+    assert_eq!(
+        sorted(minutes_by_user(&stints, from, until, until)),
+        pairs(&[("overlapping", 5_016 * 5 + 10), ("apart", 2_500 * 5)])
+    );
     Ok(())
 }
 
@@ -1648,6 +1707,165 @@ fn a_higher_layer_carves_the_lower_one_with_a_second_either_side() -> TestResult
     Ok(())
 }
 
+/// A schedule in which a higher layer takes over from the one below: what makes it take over,
+/// its layers, who is away, and when.
+type TakeOver = (
+    &'static str,
+    Vec<LayerInput>,
+    Vec<UserOverrideRecord>,
+    DateTime<Utc>,
+);
+
+/// A and C on the higher layer, B and D around the clock below.
+fn take_overs() -> Result<Vec<TakeOver>, AnyError> {
+    let start = "2026-05-30T00:00:00Z";
+    let below = rotating("below", 9, &[B, D], start, RotationUnit::Week, 1)?;
+    let above = rotating("above", 1, &[A, C], start, RotationUnit::Week, 1)?;
+    let mut office = above.clone();
+    office.config.restriction_times = daily((9, 0, 0), (17, 0, 0));
+    let mut evening = rotating("evening", 5, &[C, A], start, RotationUnit::Week, 1)?;
+    evening.config.restriction_times = daily((17, 0, 0), (21, 0, 0));
+    let mut on_holiday = above.clone();
+    on_holiday.holidays = vec![HolidayDates::new(None, "2026-05-31", "2026-05-31")];
+    let mut later = above.clone();
+    later.config.start_date_time_of_layer = jun1(9, 0, 0)?;
+    later.config.hand_off_time = jun1(9, 0, 0)?;
+    let away = vec![away(A, None, 6, 9, None)?, away(C, None, 6, 9, None)?];
+    let nine = jun1(9, 0, 0)?;
+    let two = |above: &LayerInput| vec![above.clone(), below.clone()];
+    let three = vec![office.clone(), evening, below.clone()];
+    Ok(vec![
+        ("office hours begin", two(&office), Vec::new(), nine),
+        (
+            "so do those of the first of three layers",
+            three.clone(),
+            Vec::new(),
+            nine,
+        ),
+        ("the evening follows", three, Vec::new(), jun1(17, 0, 0)?),
+        (
+            "a holiday ends",
+            two(&on_holiday),
+            Vec::new(),
+            jun1(0, 0, 0)?,
+        ),
+        ("everybody is back", two(&above), away, nine),
+        ("the layer starts", two(&later), Vec::new(), nine),
+    ])
+}
+
+/// A schedule whose layers cover the whole day has somebody on call at every moment, and
+/// somebody who comes next: also in the last second before a higher layer takes over.
+#[test]
+fn somebody_is_on_call_in_the_second_before_a_layer_takes_over() -> TestResult {
+    for (what, layers, overrides, at) in take_overs()? {
+        for before in [2000, 1000, 999, 500, 1, 0, -1] {
+            let moment = at - Duration::milliseconds(before);
+            let on_call =
+                ScheduleResolution::current_on_call_user(&layers, &overrides, None, moment);
+            let on_call = on_call.ok_or(format!("{what}: nobody {before} ms before"))?;
+            if before <= 0 {
+                assert!([A, C].contains(&on_call.as_str()), "{what}: {on_call}");
+            }
+            // Whoever is on call, the other person of the same layer comes next.
+            let next = match on_call.as_str() {
+                A => C,
+                C => A,
+                B => D,
+                _ => B,
+            };
+            assert_eq!(
+                ScheduleResolution::next_in_rotation(&layers, &overrides, None, moment),
+                NextInRotation::Person(next.to_string()),
+                "{what}: {before} ms before, with {on_call} on call"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whatever second of a minute people hand off at, the roster changes hands when the pages do, and
+/// whom it names next is whom they go to.
+#[test]
+fn the_roster_changes_hands_when_the_pages_do() -> TestResult {
+    for start in [
+        "2026-06-01T16:01:00.000Z",
+        "2026-06-01T16:01:00.234Z",
+        "2026-06-01T16:01:01.000Z",
+        "2026-06-01T16:01:01.234Z",
+        "2026-06-01T16:01:30.500Z",
+        "2026-06-01T16:01:59.000Z",
+        "2026-06-01T16:01:59.234Z",
+    ] {
+        let turns = [rotating("L1", 1, &[A, B, C], start, RotationUnit::Day, 1)?];
+        let day = Duration::days(1);
+        let hand_off = t(start)? + day * 2;
+        let now = hand_off - Duration::hours(3);
+        let roster = ScheduleResolution::roster_snapshot(&turns, &[], None, false, now);
+        let person = |user: &str| Some(user.to_string());
+        assert_eq!(
+            (
+                roster.current_user_id,
+                roster.roster_start_at,
+                roster.roster_handoff_at
+            ),
+            (person(B), Some(hand_off - day), Some(hand_off)),
+            "{start}"
+        );
+        assert_eq!(
+            (
+                roster.next_user_id,
+                roster.roster_next_start_at,
+                roster.roster_next_handoff_at
+            ),
+            (person(C), Some(hand_off), Some(hand_off + day)),
+            "{start}"
+        );
+        let paged = |at| ScheduleResolution::current_on_call_user(&turns, &[], None, at);
+        assert_eq!(
+            [paged(hand_off - Duration::milliseconds(1)), paged(hand_off)],
+            [person(B), person(C)],
+            "{start}"
+        );
+    }
+    Ok(())
+}
+
+/// Nobody is on call in a schedule outside its hours, up to the second in which they begin.
+#[test]
+fn nobody_is_on_call_outside_the_hours_of_a_schedule() -> TestResult {
+    let mut office = rotating(
+        "L1",
+        1,
+        &[A, B],
+        "2026-05-30T00:00:00Z",
+        RotationUnit::Week,
+        1,
+    )?;
+    office.config.restriction_times = daily((9, 0, 0), (17, 0, 0));
+    let layers = [office];
+    let nine = jun1(9, 0, 0)?;
+    let five = jun1(17, 0, 0)?;
+    for at in [
+        nine - Duration::hours(1),
+        nine - Duration::milliseconds(1001),
+        five,
+        five + Duration::hours(1),
+    ] {
+        assert_eq!(
+            ScheduleResolution::current_on_call_user(&layers, &[], None, at),
+            None,
+            "{at}"
+        );
+        assert_eq!(
+            ScheduleResolution::next_in_rotation(&layers, &[], None, at),
+            NextInRotation::NobodyOnCall,
+            "{at}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn the_merge_drops_a_turn_with_no_time_in_it() -> TestResult {
     let mut events = LayerUtil::get_layer_events_with_meta(
@@ -1686,31 +1904,240 @@ fn a_cover_takes_its_stretch_of_the_turn() -> TestResult {
     Ok(())
 }
 
+/// The roster looks as far as a calendar feed does.
 #[test]
-fn the_next_time_somebody_is_on_call_is_now_or_the_next_shift() -> TestResult {
-    let mut office_hours = week_of_a()?;
-    office_hours.config.restriction_times = daily((9, 0, 0), (17, 0, 0));
-    let layers = [office_hours];
-    let next = |at: DateTime<Utc>, lookahead: Duration| {
-        ScheduleResolution::next_active_start_after(&layers, &[], None, at, lookahead)
-    };
-    assert_eq!(
-        next(jun1(10, 0, 0)?, Duration::days(1)),
-        Some(jun1(10, 0, 0)?)
-    );
-    assert_eq!(
-        next(jun1(18, 0, 0)?, Duration::days(1)),
-        Some(t("2026-06-02T09:00:00Z")?)
-    );
-    assert_eq!(next(jun1(18, 0, 0)?, Duration::hours(1)), None);
-
-    // It looks as far as a calendar feed does.
+fn a_calendar_feed_looks_at_two_hundred_thousand_turns_before_and_in_its_window() {
     assert_eq!(
         SimulationCaps::calendar_feed(),
         SimulationCaps {
             pre_window_cap: 200_000,
             in_window_cap: 200_000,
         }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Whether nobody on call is off hours or a gap (ScheduleOnCallHours.getOffHoursAt)
+// ---------------------------------------------------------------------------
+
+/// A and B on call Monday to Friday from 08:00 to 16:00 in Copenhagen, a week each from Monday.
+fn office() -> Result<LayerInput, AnyError> {
+    let mut layer = rotating(
+        "office",
+        1,
+        &[A, B],
+        "2026-01-05T07:00:00Z",
+        RotationUnit::Week,
+        1,
+    )?;
+    layer.config.timezone = Some("Europe/Copenhagen".to_string());
+    let day = |day| (day, (8, 0, 0), day, (16, 0, 0));
+    layer.config.restriction_times = weekly(&[
+        day(DayOfWeek::Monday),
+        day(DayOfWeek::Tuesday),
+        day(DayOfWeek::Wednesday),
+        day(DayOfWeek::Thursday),
+        day(DayOfWeek::Friday),
+    ]);
+    Ok(layer)
+}
+
+/// The same, off from `from` through `until`.
+fn office_off(from: &str, until: &str) -> Result<LayerInput, AnyError> {
+    let holidays = vec![HolidayDates::new(None, from, until)];
+    Ok(LayerInput {
+        holidays,
+        ..office()?
+    })
+}
+
+/// When the off hours of a schedule of `layers`, which covers only their active hours and has
+/// nobody on call at `at`, end. `None` when that is a gap.
+fn off_hours(layers: &[LayerInput], at: &str) -> Result<Option<String>, AnyError> {
+    Ok(off_hours_until(true, layers, t(at)?).map(iso))
+}
+
+#[test]
+fn a_schedule_is_in_its_off_hours_until_the_active_hours_it_covers_only_begin() -> TestResult {
+    let monday = Some("2026-12-14T07:00:00.000Z");
+    let with_nobody_in_it = LayerInput {
+        users: Vec::new(),
+        ..office()?
+    };
+    for layer in [office()?, with_nobody_in_it] {
+        let layers = [layer];
+        for (at, until) in [
+            // Tuesday at 17:30, the weekend, Friday at 16:00, Monday at 07:59.
+            ("2026-12-08T16:30:00Z", Some("2026-12-09T07:00:00.000Z")),
+            ("2026-12-12T02:00:00Z", monday),
+            ("2026-12-11T15:00:00Z", monday),
+            ("2026-12-14T06:59:00Z", monday),
+            // Within the hours, up to their last minute, nobody on call is a gap.
+            ("2026-12-11T14:59:00Z", None),
+            ("2026-12-14T11:00:00Z", None),
+            // But for their first seconds, in which the first person of a turn comes on call.
+            ("2026-12-14T07:00:00Z", Some("2026-12-14T07:00:05.000Z")),
+            ("2026-12-14T07:00:04Z", Some("2026-12-14T07:00:05.000Z")),
+            ("2026-12-14T07:00:05Z", None),
+        ] {
+            assert_eq!(off_hours(&layers, at)?.as_deref(), until, "{at}");
+        }
+        // A schedule that covers around the clock has no off hours.
+        assert_eq!(
+            off_hours_until(false, &layers, t("2026-12-12T02:00:00Z")?),
+            None
+        );
+    }
+    // Monday is the day the office changes hands.
+    let settled = t("2026-12-14T07:00:00Z")? + Duration::seconds(ON_CALL_HOURS_SETTLE_SECONDS);
+    assert!(ScheduleResolution::current_on_call_user(&[office()?], &[], None, settled).is_some());
+    Ok(())
+}
+
+#[test]
+fn off_hours_end_past_holidays_and_on_the_clock_of_the_day_they_end_on() -> TestResult {
+    let christmas = || office_off("2026-12-25", "2026-12-25");
+    for (layer, at, until) in [
+        // Christmas Eve at 17:00, and the middle of Christmas Day.
+        (
+            christmas()?,
+            "2026-12-24T16:00:00Z",
+            "2026-12-28T07:00:00.000Z",
+        ),
+        (
+            christmas()?,
+            "2026-12-25T09:00:00Z",
+            "2026-12-28T07:00:00.000Z",
+        ),
+        (
+            office()?,
+            "2026-12-24T16:00:00Z",
+            "2026-12-25T07:00:00.000Z",
+        ),
+        // A shutdown over Christmas and New Year.
+        (
+            office_off("2026-12-19", "2027-01-10")?,
+            "2026-12-18T15:30:00Z",
+            "2027-01-11T07:00:00.000Z",
+        ),
+        // The weekends on which the clocks go back and forward.
+        (
+            office()?,
+            "2026-10-24T10:00:00Z",
+            "2026-10-26T07:00:00.000Z",
+        ),
+        (
+            office()?,
+            "2026-03-28T11:00:00Z",
+            "2026-03-30T06:00:00.000Z",
+        ),
+    ] {
+        assert_eq!(off_hours(&[layer], at)?.as_deref(), Some(until), "{at}");
+    }
+    Ok(())
+}
+
+#[test]
+fn off_hours_wait_for_nights_weekends_and_a_layer_s_start() -> TestResult {
+    let mut nights = office()?;
+    nights.config.timezone = Some("America/New_York".to_string());
+    nights.config.restriction_times = daily((22, 0, 0), (6, 0, 0));
+    // 02:00 and 06:00 in New York.
+    let nights = [nights];
+    assert_eq!(off_hours(&nights, "2026-12-09T07:00:00Z")?, None);
+    assert_eq!(
+        off_hours(&nights, "2026-12-09T11:00:00Z")?.as_deref(),
+        Some("2026-12-10T03:00:00.000Z")
+    );
+
+    let mut weekends = office()?;
+    weekends.config.timezone = Some("Europe/London".to_string());
+    weekends.config.restriction_times =
+        weekly(&[(DayOfWeek::Friday, (18, 0, 0), DayOfWeek::Monday, (8, 0, 0))]);
+    let weekends = [weekends];
+    assert_eq!(
+        off_hours(&weekends, "2026-12-08T12:00:00Z")?.as_deref(),
+        Some("2026-12-11T18:00:00.000Z")
+    );
+    assert_eq!(off_hours(&weekends, "2026-12-13T12:00:00Z")?, None);
+
+    let next_week = [rotating(
+        "L1",
+        1,
+        &[A],
+        "2026-12-14T08:00:00Z",
+        RotationUnit::Week,
+        1,
+    )?];
+    assert_eq!(
+        off_hours(&next_week, "2026-12-08T09:00:00Z")?.as_deref(),
+        Some("2026-12-14T08:00:00.000Z")
+    );
+    Ok(())
+}
+
+/// Nobody is on call in it at any time, so nobody on call is a gap and no page waits.
+#[test]
+fn a_schedule_whose_hours_do_not_come_has_no_off_hours() -> TestResult {
+    let at = "2026-12-12T02:00:00Z";
+    assert_eq!(off_hours(&[], at)?, None);
+    let closed = office_off("2026-12-01", "2027-03-31")?;
+    assert_eq!(off_hours(&[closed], at)?, None);
+    // Beside a layer that is on call around the clock, every moment is within its hours.
+    let around_the_clock = rotating("L2", 2, &[], "2026-01-05T07:00:00Z", RotationUnit::Week, 1)?;
+    assert_eq!(off_hours(&[office()?, around_the_clock], at)?, None);
+    Ok(())
+}
+
+/// A is the only person in the office. While A is away and covered by nobody, the roster has a gap
+/// within the hours of the office, and off hours outside them that end as the hours begin, whoever
+/// is there then.
+#[test]
+fn nobody_on_call_within_the_hours_is_a_gap_in_the_roster() -> TestResult {
+    let mut alone = office()?;
+    alone.users = vec![A.to_string()];
+    let layers = [alone];
+    let away = |from: &str, until: &str| -> Result<_, AnyError> {
+        Ok([UserOverrideRecord {
+            override_user_id: A.to_string(),
+            route_alerts_to_user_id: None,
+            on_call_duty_policy_id: None,
+            starts_at: t(from)?,
+            ends_at: t(until)?,
+        }])
+    };
+    // Whether A is on call, until when nobody is meant to be, and when A is on call next.
+    let minute = |at: DateTime<Utc>| at.format("%Y-%m-%dT%H:%M").to_string();
+    let roster = |away: &[UserOverrideRecord], at: &str| -> Result<_, AnyError> {
+        let roster = ScheduleResolution::roster_snapshot(&layers, away, None, true, t(at)?);
+        assert_eq!(roster.next_user_id.as_deref(), Some(A), "{at}");
+        Ok((
+            roster.current_user_id.is_some(),
+            roster.roster_off_hours_until.map(minute),
+            roster.roster_next_start_at.map(minute),
+        ))
+    };
+    let some = |at: &str| Some(at.to_string());
+
+    // From Wednesday at 09:00 to Friday evening.
+    let days = away("2026-12-16T08:00:00Z", "2026-12-18T20:00:00Z")?;
+    let monday = some("2026-12-21T07:00");
+    for (at, is_on_call, off_hours) in [
+        ("2026-12-16T07:30:00Z", true, None),
+        ("2026-12-16T09:00:00Z", false, None),
+        ("2026-12-16T19:00:00Z", false, some("2026-12-17T07:00")),
+        ("2026-12-17T09:00:00Z", false, None),
+        ("2026-12-19T09:00:00Z", false, monday.clone()),
+    ] {
+        let expected = (is_on_call, off_hours, monday.clone());
+        assert_eq!(roster(&days, at)?, expected, "{at}");
+    }
+
+    // The whole week after: the weekend before it ends as the hours begin, not a week later.
+    let week = away("2026-12-19T00:00:00Z", "2026-12-26T00:00:00Z")?;
+    assert_eq!(
+        roster(&week, "2026-12-19T09:00:00Z")?,
+        (false, monday, some("2026-12-28T07:00"))
     );
     Ok(())
 }

@@ -163,7 +163,10 @@ impl AzureCall<'_> {
                 let message = format!("The call was answered, but nothing was read out: {error}");
                 let written = self.said_nothing(&message).await;
                 // Azure may have been asked all the same when only its answer was lost.
-                if !matches!(error, TelephonyError::Transport(_)) {
+                if !matches!(
+                    error,
+                    TelephonyError::NotReached(_) | TelephonyError::Transport(_)
+                ) {
                     self.hang_up(connection).await;
                 }
                 if written.is_err() {
@@ -290,6 +293,6 @@ impl AzureCall<'_> {
     /// The person heard nothing, so nobody was paged, whatever was written down before.
     async fn said_nothing(&self, message: &str) -> Result<(), DbError> {
         let report = self.report("Error", message, None);
-        overrule_call_report(self.store, &self.log.id, &report).await
+        overrule_call_report(self.store, self.log, &report).await
     }
 }

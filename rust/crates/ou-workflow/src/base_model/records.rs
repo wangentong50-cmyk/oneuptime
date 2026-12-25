@@ -2,25 +2,7 @@
 
 use super::*;
 use crate::components::CustomFieldMergeUpdate;
-
-/// The IDs of the records a Many step acts on.
-async fn page_ids(
-    store: &dyn BaseModelStore,
-    table: Table,
-    principal: &RunPrincipal,
-    query: &Map<String, Value>,
-    page: Page,
-) -> Result<Vec<Value>, StepError> {
-    let found = store
-        .find_many(table.name(), principal, query, None, page.end())
-        .await
-        .map_err(store_failed)?;
-    Ok(found
-        .into_iter()
-        .skip(page.skip)
-        .map(|record| record.get("_id").cloned().unwrap_or(Value::Null))
-        .collect())
-}
+use crate::step_log::StepLog;
 
 pub(super) async fn find(
     many: bool,
@@ -28,7 +10,7 @@ pub(super) async fn find(
     args: &Map<String, Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<Value, StepError> {
     let project_id = principal.project_id.as_str();
     let query = read_query(args, table, project_id)?;
@@ -298,7 +280,7 @@ async fn read_owners_on_create(
     args: &Map<String, Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> (Vec<String>, Vec<String>) {
     let mut user_ids = Vec::new();
     let mut user_emails = Vec::new();
@@ -424,7 +406,7 @@ pub(super) async fn create_one(
     args: &Map<String, Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<Value, StepError> {
     let project_id = principal.project_id.as_str();
     let template_id = read_incident_template_id(table, args)?;
@@ -522,10 +504,10 @@ pub(super) async fn create_many(
     args: &Map<String, Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<Value, StepError> {
     let project_id = principal.project_id.as_str();
-    let Some(list) = args.get("json-array").filter(|list| js::is_truthy(list)) else {
+    let Some(list) = args.get("json-array").filter(js::is_truthy) else {
         return Err(StepError::Refused("json-array is undefined.".to_string()));
     };
     let list = match list {
@@ -563,7 +545,7 @@ pub(super) async fn update(
     args: &Map<String, Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<Value, StepError> {
     let project_id = principal.project_id.as_str();
     let data = read_record(args, "data", "Data (JSON Object)", table)?;
@@ -579,41 +561,28 @@ pub(super) async fn update(
         None
     };
 
+    let Page { skip, limit } = if many {
+        PageNumbers::read(args, logs).page()?
+    } else {
+        Page::FIRST
+    };
     let updated = if let Some(written_cf) = custom_fields_to_merge {
-        let page = if many {
-            PageNumbers::read(args, logs).page()?
-        } else {
-            Page::FIRST
-        };
         let merged = CustomFieldMergeUpdate {
             table_name: table.name(),
             principal,
             query: &query,
             data: &data,
             written_custom_fields: &written_cf,
-            skip: page.skip,
-            limit: page.limit,
+            skip,
+            limit,
         };
-        store
-            .update_many_merging_custom_fields(merged, logs)
-            .await
-            .map_err(store_failed)?
-    } else if many {
-        let page = PageNumbers::read(args, logs).page()?;
-        let mut updated = 0;
-        for id in page_ids(store, table, principal, &query, page).await? {
-            updated += store
-                .update_many(table.name(), principal, &by_id(id), &data, 1)
-                .await
-                .map_err(store_failed)?;
-        }
-        updated
+        store.update_many_merging_custom_fields(merged, logs).await
     } else {
         store
-            .update_many(table.name(), principal, &query, &data, 1)
+            .update_many(table.name(), principal, &query, &data, skip, limit)
             .await
-            .map_err(store_failed)?
-    };
+    }
+    .map_err(store_failed)?;
     logs.push(format!(
         "Updated {updated} {}(s).",
         table.singular_or("record")
@@ -627,29 +596,34 @@ pub(super) async fn delete(
     args: &Map<String, Value>,
     store: &dyn BaseModelStore,
     principal: &RunPrincipal,
-    logs: &mut Vec<String>,
+    logs: &mut StepLog,
 ) -> Result<Value, StepError> {
     let project_id = principal.project_id.as_str();
     let query = read_query(args, table, project_id)?;
-    let deleted = if many {
-        let page = PageNumbers::read(args, logs).page()?;
-        let mut deleted = 0;
-        for id in page_ids(store, table, principal, &query, page).await? {
-            deleted += store
-                .delete_many(table.name(), principal, &by_id(id), 1)
-                .await
-                .map_err(store_failed)?;
-        }
-        deleted
+    let page = if many {
+        PageNumbers::read(args, logs).page()?
     } else {
-        store
-            .delete_many(table.name(), principal, &query, 1)
-            .await
-            .map_err(store_failed)?
+        Page::FIRST
     };
+    let deleted = store
+        .delete_many(table.name(), principal, &query, page.skip, page.limit)
+        .await
+        .map_err(store_failed)?;
     logs.push(format!(
         "Deleted {deleted} {}(s).",
         table.singular_or("record")
     ));
+    // Without this line a step that deleted fewer records than it matched would not say why. A
+    // count that fails is OneUptime's to look at: the delete is done.
+    match store
+        .count_kept_on_delete(table.name(), principal, &query)
+        .await
+    {
+        Ok(kept) => logs.extend(table.kept_on_delete(kept)),
+        Err(error) => tracing::error!(
+            table = table.name(),
+            "could not count the records a workflow's delete left: {error}"
+        ),
+    }
     Ok(json!({ "items-deleted": deleted }))
 }

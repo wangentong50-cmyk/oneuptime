@@ -1,7 +1,7 @@
 //! Wave 10B live PostgreSQL integration tests for `#16204`:
 //! - `hooks/postmortem_hooks.rs` + `hooks/feeds.rs` + `hooks/paging.rs` + `hooks/lifecycle/mod.rs`
 //!   + `hooks/episode_roles.rs`: `IncidentPostmortemActionItem` create/update hitting
-//!     `read_user_display_name` & `read_monitor_name`; API-key incident feed entry; episode template
+//!     the names of a person and a monitor; API-key incident feed entry; episode template
 //!     rendering + severity raise + member deletion; `UserOnCallLogTimeline` status=`Sent` inside
 //!     `run_in_page_start` + `run_as_scheduled_send` across Alert/IncidentEpisode/AlertEpisode/CustomChannel;
 //!     `AlertStateTimeline`/`IncidentEpisodeStateTimeline`/`AlertEpisodeStateTimeline` with
@@ -72,9 +72,12 @@ use ou_domain_incidents::state::{
 };
 use ou_domain_incidents::twilio::InMemoryTwilioAccounts;
 use ou_domain_incidents::who_is_told::levels::LevelReader;
-use ou_domain_incidents::who_is_told::model::{Channel, NotPagedCode};
+use ou_domain_incidents::who_is_told::model::Channel;
 use ou_domain_incidents::who_is_told::people::read_fallback_channels;
-use ou_model_hooks::{register_model_hooks as register_base_model_hooks, ModelHookDeps};
+use ou_domain_incidents::who_is_told::targets::NotPaged;
+use ou_model_hooks::{
+    register_model_hooks as register_base_model_hooks, DashboardUrl, ModelHookDeps,
+};
 use ou_notifications::email::{EmailError, EmailMessage, MailTransport};
 use ou_notifications::email_service::{EmailSendError, MailService, MailTransports};
 use ou_notifications::email_settings::{
@@ -1396,7 +1399,7 @@ async fn wave10_policy_runs_shift_reminders_and_record_on_call_pg() -> TestResul
             .await?;
     assert_eq!(
         obs_msg.as_deref(),
-        Some("Execution completed because this page is already acknowledged.")
+        Some("Execution completed because this page is acknowledged.")
     );
     let del_msg: Option<String> =
         sqlx::query_scalar(r#"SELECT "statusMessage" FROM "UserOnCallLog" WHERE "_id" = $1"#)
@@ -1555,6 +1558,7 @@ async fn wave10_policy_runs_shift_reminders_and_record_on_call_pg() -> TestResul
         .execute(&pool)
         .await?;
     let _stats_reclaim_fail = run_shift_reminder_sweep(&sr_deps_fail, now, &|| false).await?;
+    on_their_way::finish().await;
 
     // Now run with a working mail transport -> sends & stamps sentAt!
     let sent_counter = Arc::new(AtomicUsize::new(0));
@@ -1579,6 +1583,7 @@ async fn wave10_policy_runs_shift_reminders_and_record_on_call_pg() -> TestResul
         cache: Some(&cache),
     };
     let _stats_sent = run_shift_reminder_sweep(&sr_deps_ok, now, &|| false).await?;
+    on_their_way::finish().await;
     // Second sweep immediately after hits Claim::AlreadySent!
     let stats_again = run_shift_reminder_sweep(&sr_deps_ok, now, &|| false).await?;
     assert_eq!(stats_again.sent, 0);
@@ -2145,11 +2150,17 @@ async fn wave10_who_is_told_rules_sla_and_custom_channel_actions_pg() -> TestRes
 
     let mut reader = LevelReader::new(&pool, &state, s.project_id, now);
     assert!(format!("{reader:?}").contains("LevelReader"));
-    let level = reader.read_level(policy_id, rule_id).await?;
-    assert!(level.targets.contains(&s.user2.to_string()));
-    assert!(level
-        .not_paged
-        .contains(&NotPagedCode::NobodyNextInRotation));
+    let level = reader.read_level(policy_id, rule_id, 1).await?;
+    let paged: Vec<&str> = level
+        .targets
+        .iter()
+        .map(|target| target.user_id.as_str())
+        .collect();
+    assert_eq!(paged, vec![s.user2.to_string()]);
+    assert_eq!(
+        level.not_paged,
+        vec![NotPaged::NobodyNextInRotation("Sched".to_string())]
+    );
 
     // 2. who_is_told/people.rs: read_fallback_channels across broken Slack workspace, unverified admin SMS, WhatsApp, Webhook
     sqlx::query(
@@ -2415,8 +2426,14 @@ async fn wave10_who_is_told_rules_sla_and_custom_channel_actions_pg() -> TestRes
         .execute(&pool)
         .await?;
 
-    let lbl_added =
-        apply_label_rules(&pool, RuleRecordKind::Incident, s.project_id, rule_inc).await?;
+    let lbl_added = apply_label_rules(
+        &pool,
+        &svc,
+        RuleRecordKind::Incident,
+        s.project_id,
+        rule_inc,
+    )
+    .await?;
     assert!(lbl_added >= 1);
     let own_added = apply_owner_rules(
         &pool,
@@ -2456,8 +2473,14 @@ async fn wave10_who_is_told_rules_sla_and_custom_channel_actions_pg() -> TestRes
     .bind(s.label1)
     .execute(&pool)
     .await?;
-    let aep_lbl_added =
-        apply_label_rules(&pool, RuleRecordKind::AlertEpisode, s.project_id, aep_id).await?;
+    let aep_lbl_added = apply_label_rules(
+        &pool,
+        &svc,
+        RuleRecordKind::AlertEpisode,
+        s.project_id,
+        aep_id,
+    )
+    .await?;
     assert!(aep_lbl_added >= 1);
 
     // AlertIncidentRule with incidentSeverityId = NULL -> matches alert_sev_minor (order 2) to inc_sev_minor (order 2)!
@@ -2482,8 +2505,16 @@ async fn wave10_who_is_told_rules_sla_and_custom_channel_actions_pg() -> TestRes
     .bind(s.alert_sev_minor)
     .execute(&pool)
     .await?;
-    let air =
-        evaluate_alert_incident_rules(&pool, &svc, SECRET, s.project_id, ord_alert, now).await?;
+    let air = evaluate_alert_incident_rules(
+        &pool,
+        &svc,
+        SECRET,
+        &DashboardUrl::default(),
+        s.project_id,
+        ord_alert,
+        now,
+    )
+    .await?;
     assert!(matches!(air, AlertIncidentRuleResult::DeclaredIncident(_)));
 
     // 5. custom_channel_actions.rs: Escalate when user not paged (NotPaged), Resolve on project with NO resolved state!

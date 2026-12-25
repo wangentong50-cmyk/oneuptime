@@ -16,12 +16,15 @@ use crate::props::{DatabaseRequestType, DbError, InteractionProps};
 use crate::query::{
     extract_uuid, quote_ident, quote_table_ident, FindStrategy, ScopePredicate, ScopedQueryBranch,
 };
-use crate::rbac::{effective_column_permissions, ColumnWithholdingPlan, RbacEngine};
+use crate::rbac::{
+    effective_column_permissions, stamp_tenant_on_create, ColumnWithholdingPlan, RbacEngine,
+};
 use crate::read_replica::ReadReplicaRouter;
 use crate::record_memory::RecordMemory;
 use crate::record_privacy::{
     read_through, service_narrowing, write_narrowing, PrivateRecordColumn, ServiceRequest,
 };
+use crate::rows_kept::{rows_kept, RowsKept};
 use crate::server_products::ServerProducts;
 use crate::table_permission::column_write_refusal;
 use crate::written_rows::RowsWritten;
@@ -56,6 +59,7 @@ mod slug_and_errors;
 #[cfg(test)]
 mod tests;
 mod uniqueness;
+mod updates_with_create;
 mod write;
 
 pub use aggregate::{AggregateBy, NamedSql};
@@ -70,8 +74,8 @@ pub use emitters::{RecordingAuditEmitter, RecordingRealtimeEmitter, RecordingWor
 pub use executor::{
     bind_sqlx_params, compile_list_lock, compile_list_write, CountByGroupExecRequest,
     CountByGroupResult, CountByGroupRow, CountExecRequest, DeleteExecRequest, FindExecRequest,
-    InsertExecRequest, ListPlace, LockListExecRequest, LockedList, M2mWrite, PgExecutor,
-    SqlxPgExecutor, UpdateExecRequest,
+    InsertExecRequest, InsertExecResult, ListPlace, LockListExecRequest, LockedList, M2mWrite,
+    PgExecutor, SqlxPgExecutor, UpdateExecRequest,
 };
 #[cfg(any(test, feature = "testkit"))]
 pub use in_memory::InMemoryPgExecutor;
@@ -82,20 +86,20 @@ pub use slug_and_errors::{
 
 use emitters::{is_record_being_created, CreateInProgressGuard};
 use events_and_diff::{
-    enforce_tenant_relation_matches_scalar, extract_m2m_writes, extract_m2m_writes_with_names,
-    fill_id_columns_from_relations, is_row_changing_before_write, valid_row_write_sql_columns,
-    PreparedRowUpdate, RowUpdateChange, UpdateDiffSnapshot, UpdateWriteSpec, WorkflowUpdateMeta,
+    enforce_tenant_relation_matches_scalar, extract_m2m_writes, fill_id_columns_from_relations,
+    is_row_changing_before_write, valid_row_write_sql_columns, PreparedRowUpdate, RowUpdateChange,
+    UpdateDiffSnapshot, UpdateWriteSpec, WorkflowUpdateMeta,
 };
 use executor::{
-    check_required_fields, compiled_sql, database_error, is_rule_switch_on,
-    normalize_bytea_base64_for_hooks, normalize_bytea_for_wire,
+    check_emptied_fields, check_required_fields, check_required_lists, compiled_sql,
+    database_error, is_rule_switch_on, normalize_bytea_base64_for_hooks, normalize_bytea_for_wire,
 };
 /// The record `row`'s `column` names, if it names one.
 fn id_in(row: &PgRow, column: &str) -> Option<Uuid> {
     row.get(column).and_then(|id| extract_uuid(id).ok())
 }
 use slug_and_errors::{
-    extract_list_entry_id, humanize_column_name, is_js_space, move_of_held_list, random_name,
+    extract_list_entry_id, is_js_space, move_of_held_list, random_name,
     sent_whole_and_by_entry_message,
 };
 
@@ -126,6 +130,12 @@ pub struct PgServiceConfig {
     pub realtime_emitter: Option<Arc<dyn RealtimeEventEmitter>>,
     /// Every model's hooks, run where Node's `DatabaseService` runs them.
     pub hooks: PgHookRegistry,
+}
+
+impl Default for PgServiceConfig {
+    fn default() -> Self {
+        Self::without_key()
+    }
 }
 
 impl std::fmt::Debug for PgServiceConfig {
@@ -344,6 +354,16 @@ fn pin_query_to_rows(
 fn ids_condition(ids: &[Uuid]) -> Value {
     let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
     json!({ "_type": "Includes", "value": ids })
+}
+
+/// What a delete of `table` by `query` leaves (`rows_kept`): nothing when the query names one row
+/// by its id, which the table's own hooks judge (Node's `getOneRowIdNamedBy`).
+fn rows_a_delete_leaves(
+    table: &PgTableDescriptor,
+    query: &Map<String, Value>,
+) -> Option<&'static RowsKept> {
+    let names_one_row = query.get("_id").is_some_and(|id| extract_uuid(id).is_ok());
+    rows_kept(table.table_name).filter(|_| !names_one_row)
 }
 
 /// `branches`, each held to what the request is narrowed by too (`FindBy::narrowed_by`).
@@ -569,6 +589,15 @@ impl PgService {
     /// Returns the active `ENCRYPTION_SECRET` configured on this service.
     pub fn encryption_secret(&self) -> &str {
         &self.config.encryption_secret
+    }
+
+    /// The same, and the secret it replaced while one is set: for what reads an encrypted column
+    /// in a transaction of its own.
+    pub fn encryption_secrets(&self) -> (&str, Option<&str>) {
+        (
+            &self.config.encryption_secret,
+            self.config.previous_encryption_secret.as_deref(),
+        )
     }
 
     /// Registers `PgHooks` for `table_name`, over any hooks it had.

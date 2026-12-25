@@ -780,7 +780,7 @@ Ta till en när:
 
 Två saker att veta innan du kör en:
 
-- Sonden behöver en körmiljö som tillåter ICMP. Skanningen pingar med `fping`, en process för tusentals adresser, och ger varje adress de två ekona med en sekunds mellanrum som `ping` skulle ge den. När `fping` saknas eller misslyckas kör den i stället operativsystemets `ping` en gång per adress, vilket kostar sonden mer CPU. Hur som helst behöver sondens container kapabiliteten `NET_RAW`. OneUptimes egna driftsättningar har den: `docker-compose.base.yml` och Helm-diagrammets `probeContainerSecurityContext` lägger till `NET_RAW`, och sondens avbildning installerar `fping` och `iputils-ping`. Ett fel här betyder oftast att en härdad Kubernetes-`securityContext` har tagit bort `NET_RAW`, eller att en anpassad sondavbildning har utelämnat både `fping` och `ping`. En ICMP-skanning har då inget mer att prova, så den misslyckas med ett meddelande som säger det, i stället för att rapportera ett tomt intervall. Om ping slutar fungera halvvägs behåller skanningen de värdar den redan har bekräftat och säger att intervallet inte kontrollerades helt.
+- Sonden behöver en körmiljö som tillåter ICMP. Skanningen pingar med `fping`, en process för tusentals adresser, och ger varje adress de två ekona med en sekunds mellanrum som `ping` skulle ge den. När `fping` saknas eller misslyckas kör den i stället operativsystemets `ping` en gång per adress, vilket kostar sonden mer CPU. `fping` behöver kapabiliteten `NET_RAW`; `ping` behöver den eller ett `net.ipv4.ping_group_range` som omfattar sondens användare. OneUptimes egna driftsättningar har den: `docker-compose.base.yml` och Helm-diagrammets `probeContainerSecurityContext` lägger till `NET_RAW`, och sondens avbildning installerar `fping` och `iputils-ping`. Ett fel här betyder oftast att en härdad Kubernetes-`securityContext` har tagit bort `NET_RAW`, eller att en anpassad sondavbildning har utelämnat både `fping` och `ping`. En ICMP-skanning har då inget mer att prova, så den misslyckas med ett meddelande som säger det, i stället för att rapportera ett tomt intervall. Om ping slutar fungera halvvägs behåller skanningen de värdar den redan har bekräftat och säger att intervallet inte kontrollerades helt.
 - Allt den hittar importeras som en sondavsökt enhet utan autentiseringsuppgifter, som pingas av skanningens sond från sin första avsökning. Lägg till autentiseringsuppgifter, på enheten eller som en profil på den eller dess plats, när du har dem, så börjar sonden också walka enheten.
 
 En ICMP-skanning hittar bara värdar som svarar på ICMP-eko. Värdar som kastar ping (Windows-värdar som standard, och ofta hanterings-VLAN:er) förblir osynliga för den även när de svarar på SNMP. En SNMP-skanning täcker det fallet: när dess pingomgång inte hittar någon SNMP-svarare alls går den tillbaka och frågar även de tysta adresserna via SNMP. Så om du förväntar dig hanterade enheter i ett intervall och en ICMP-skanning kommer tillbaka tom, byter du dess **Skanningsmetod** till **SNMP**.
@@ -952,7 +952,7 @@ När du har lagt till paketet väljer du allvarlighetsgrader och jourpolicyer f�
 
 ## SNMP-traps
 
-Avsökning fångar ett problem vid nästa avsökning; traps fångar det inom sekunder. Varje sond kör en SNMP-trapmottagare som tar emot v1-, v2c- och v3-traps och -informs och vidarebefordrar dem till OneUptime. Den kvitterar varje inform, så att enheten slutar skicka den igen.
+Avsökning fångar ett problem vid nästa avsökning; traps fångar det inom sekunder. Varje sond kör en SNMP-trapmottagare som tar emot v1-, v2c- och v3-traps och -informs och vidarebefordrar dem till OneUptime. Den kvitterar varje inform som den tar emot, så att enheten slutar skicka den igen.
 
 ```mermaid title="Från en trap till en incident"
 flowchart TB
@@ -978,6 +978,8 @@ Mottagaren är påslagen som standard och lyssnar på UDP 162. Konfigurera den p
 | `PROBE_SNMP_TRAP_RATE_LIMIT_PER_MINUTE` | Hur många traps den vidarebefordrar per minut innan den kastar resten. | `300` |
 | `PROBE_SNMP_ENGINE_ID` | Sondens SNMPv3-motor-ID i hex (5 till 32 oktetter). Ange det bara för att behålla motor-ID:t för en mottagare som den här sonden ersätter. | Härlett från sondens ID |
 
+Gränsen gäller för alla enheter tillsammans. När den är förbrukad kommer traps från en enhet som skickat mindre än en tiondel av den fortfarande fram, upp till lika många till för alla sådana enheter, så att en enda högljudd enhet inte tystar de andra. Sonden kastar resten och loggar hur många, och vilken adress som skickade flest. Den kvitterar inte en inform som den kastar, så enheten skickar den igen.
+
 Med värdnätverk, som varje installation på sidan [Anpassade sonder](/docs/probe/custom-probe) använder, tar sonden emot traps på värdens egen adress. Utan det publicerar du UDP-porten så att traps kan nå den:
 
 ```bash
@@ -986,7 +988,7 @@ docker run ... -p 162:162/udp oneuptime/probe
 
 Utanför Docker kräver en port under 1024 förhöjda behörigheter: kör sonden med dem, eller sätt `PROBE_SNMP_TRAP_RECEIVER_PORT` till en port över 1024 och skicka dina enheters traps dit. En misslyckad bindning loggas och påverkar aldrig avsökningen. Sondens sida anger en port som den inte kan öppna, och sonden försöker igen var 30:e sekund.
 
-`probe-1`, sonden som en självhostad OneUptime kör med Docker Compose, använder serverns eget nätverk och har ingen behörighet för port 162. Sätt `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` i `config.env`, kör `npm start` och skicka dina enheters traps till port 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` stänger av dess trapmottagare.
+`probe-1`, sonden som en självhostad OneUptime kör med Docker Compose, använder serverns eget nätverk och tar emot traps på dess port 162. Om ett annat program på servern använder den porten sätter du `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_PORT=1162` i `config.env`, kör `npm start` och skickar dina enheters traps till port 1162. `GLOBAL_PROBE_1_SNMP_TRAP_RECEIVER_ENABLED=false` stänger av dess trapmottagare.
 
 Peka sedan dina enheters trapdestination mot sonden; på Cisco IOS till exempel:
 

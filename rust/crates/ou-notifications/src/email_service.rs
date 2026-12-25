@@ -14,7 +14,7 @@
 //! a blocked project; on the project's own mail server when the caller handed one.
 //!
 //! Operator-uploaded product branding and status-page logos are carried inline as CID
-//! attachments (`EmailCarriedLogos` + `EmailSize::attach_within_limit`), and Amazon SES
+//! attachments (`EmailLogos`, `EmailCarriedLogos` + `EmailSize::attach_within_limit`), and Amazon SES
 //! project IAM roles are assumed with same-account refusal and `#10405` ExternalId checks.
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,15 +24,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use chrono::Utc;
 use ou_cache::CacheBackend;
 use ou_db_pg::DbError;
 use ou_delivery_ledger::{
     reason, DeliveryChannel, DeliveryConfig, DeliveryDispatch, DeliveryProvider,
 };
 use ou_markdown::{
-    parse_inline_image_data_uri, to_carried_logo, CarriedLogo, EmailCarriedLogos, EmailInlineImage,
-    EmailInlineImages, EmailPlainText, EmailSize, InlineImageMimeType, MAX_CARRIED_LOGOS_PER_EMAIL,
-    MAX_CARRIED_LOGO_BYTES, MAX_EMAIL_BYTES,
+    parse_inline_image_data_uri, CarriedLogo, EmailCarriedLogos, EmailInlineImage,
+    EmailInlineImages, EmailPlainText, EmailSize, MAX_CARRIED_LOGOS_PER_EMAIL, MAX_EMAIL_BYTES,
 };
 use ou_runtime::job_places::WaitsOutside;
 use ou_wire::ExceptionCode;
@@ -59,6 +61,7 @@ use crate::email_log::{
     failure_status_message, is_kept_in_server_email_log, sent_status_message, server_email_log_row,
     EmailAbout, EmailLogRow, MailStatus, ServerEmailLogFacts,
 };
+use crate::email_logos::{EmailLogos, Logo};
 use crate::email_providers::{
     AmazonSesTransport, GraphOAuth, MailgunTransport, MicrosoftGraphTransport, PostmarkTransport,
     ResendTransport, SendGridTransport, MICROSOFT_GRAPH_ORIGIN, POSTMARK_ORIGIN, RESEND_ORIGIN,
@@ -78,7 +81,10 @@ use crate::email_templates::{
     RenderedEmail,
 };
 use crate::handlebars::{escape_html, is_js_space};
+use crate::project_sending::{ProjectFailure, ProjectMessage, ProjectSendingOutcome};
+use crate::sending_health::ServerSendingChannel;
 use crate::smtp_egress::{allowed_addresses, EgressPolicy, HostResolver, SMTP_SERVER_LABEL};
+use crate::whose_failure::{went_out, FailedSend};
 
 /// Maximum concurrent SMTP connections per mail server configuration (matches Node's
 /// nodemailer pool `maxConnections = 100`, `#14452` Finding 6).
@@ -206,6 +212,10 @@ pub enum EmailSendError {
     /// A `BadDataException`: a setting or a field the caller can fix.
     #[error("{0}")]
     BadData(String),
+    /// Answered as [`Self::BadData`], for a reason that passes: the mail server's name was not
+    /// found, or what signs the email in was not reached.
+    #[error("{0}")]
+    NotNow(String),
     /// The mail service's refusal, or a failure to reach it.
     #[error("{}", mail_error_message(.0))]
     Mail(EmailError),
@@ -230,8 +240,12 @@ impl EmailSendError {
     pub const fn exception_code(&self) -> Option<ExceptionCode> {
         match self {
             Self::BadData(_)
+            | Self::NotNow(_)
             | Self::Mail(
-                EmailError::Validation(_) | EmailError::Provider { .. } | EmailError::OAuth(_),
+                EmailError::Validation(_)
+                | EmailError::Provider { .. }
+                | EmailError::OAuth(_)
+                | EmailError::SignInNotAnswered(_),
             ) => Some(ExceptionCode::BadDataException),
             Self::ProjectBlocked(_) => Some(ExceptionCode::ForbiddenException),
             Self::Mail(_) | Self::Render(_) | Self::Failed(_) => None,
@@ -246,15 +260,58 @@ fn mail_error_message(error: &EmailError) -> &str {
         EmailError::Template(message)
         | EmailError::Validation(message)
         | EmailError::OAuth(message)
+        | EmailError::SignInNotAnswered(message)
         | EmailError::Transport(message)
+        | EmailError::Unanswered(message)
         | EmailError::Provider { message, .. }
         | EmailError::Smtp { message, .. } => message,
+    }
+}
+
+/// An email that was not sent.
+struct Unsent {
+    why: Box<EmailSendError>,
+    /// The address it was sent from, once its mail service was asked to take it.
+    asked_from: Option<String>,
+}
+
+impl<E: Into<EmailSendError>> From<E> for Unsent {
+    /// It failed before a mail service was asked.
+    fn from(why: E) -> Self {
+        Self {
+            why: Box::new(why.into()),
+            asked_from: None,
+        }
+    }
+}
+
+impl Unsent {
+    /// The mail service was asked to take it from this address, and it failed.
+    fn asked(why: EmailSendError, from: &str) -> Self {
+        Self {
+            why: Box::new(why),
+            asked_from: Some(from.to_owned()),
+        }
+    }
+}
+
+/// Why an email cannot be handed to its mail service, in these `words`: for good, or for now.
+fn not_ready(passes: bool, words: String) -> EmailSendError {
+    if passes {
+        EmailSendError::NotNow(words)
+    } else {
+        EmailSendError::BadData(words)
     }
 }
 
 /// What an email that was not sent says of itself (the `catch` of `sendInternal`).
 fn failure_status(error: &EmailSendError) -> String {
     failure_status_message(&error.to_string())
+}
+
+/// The server's log says it when nothing else can.
+fn not_written(what: &str, error: &DbError) {
+    tracing::error!(%error, "It could not be written down that {what}");
 }
 
 /// A setting JavaScript reads as filled in: set, and not empty.
@@ -374,7 +431,7 @@ impl ProviderMailTransports {
         }
         allowed_addresses(host, SMTP_SERVER_LABEL, self.egress, self.resolver.as_ref())
             .await
-            .map_err(EmailSendError::BadData)
+            .map_err(|refusal| not_ready(refusal.may_pass, refusal.words))
     }
 
     /// The OAuth settings a server signs in with (`SMTPOAuthService.getAccessToken`'s
@@ -514,7 +571,7 @@ impl ProviderMailTransports {
                 .resolve_server_credentials(&region)
                 .await
                 .map_err(|problem| {
-                    EmailSendError::BadData(format!(
+                    EmailSendError::NotNow(format!(
                         "Amazon SES could not sign in with this server's IAM role. {problem}"
                     ))
                 })?;
@@ -546,7 +603,7 @@ impl ProviderMailTransports {
                     checks_afresh,
                 })
                 .await
-                .map_err(|err| EmailSendError::BadData(err.message))?;
+                .map_err(|err| not_ready(err.is_retryable, err.message))?;
             return Ok(AmazonSesTransport {
                 region,
                 access_key_id: creds.access_key_id,
@@ -695,83 +752,6 @@ struct CachedBranding {
     white_label_active: bool,
 }
 
-/// The template the server's test email is rendered with (`SMTPTest.hbs`).
-pub const SERVER_TEST_EMAIL_TEMPLATE: &str = "SMTPTest.hbs";
-
-/// What the server's test email says when no mail server is set up.
-pub const SERVER_TEST_EMAIL_NOT_SET_UP: &str =
-    "No mail server is configured on this OneUptime server.";
-
-/// How a test send went, as the server's test sends answer it
-/// (`ServerTestSendAnswer`): its channel, its result (`accepted`, `refused`,
-/// `not-set-up`), whom it went to, what sent it and what was said.
-pub fn server_test_send_answer(
-    channel: &str,
-    result: &str,
-    to: &str,
-    sent_through: Option<&str>,
-    message: Option<&str>,
-) -> Value {
-    serde_json::json!({
-        "channel": channel,
-        "result": result,
-        "to": to,
-        "sentThrough": sent_through,
-        "message": message,
-    })
-}
-
-/// The server's test email to `to`, through the server's email settings
-/// (`ServerTestSendService.sendEmail`), as Settings > Emails and OneUptime
-/// Health send it: not sent when no mail server is set up, else taken or
-/// refused by it within 10 seconds.
-pub async fn send_server_test_email(mail_service: &MailService, to: &str) -> Value {
-    let configured = mail_service
-        .is_server_email_configured()
-        .await
-        .unwrap_or(false);
-    if !configured {
-        return server_test_send_answer(
-            "Email",
-            "not-set-up",
-            to,
-            None,
-            Some(SERVER_TEST_EMAIL_NOT_SET_UP),
-        );
-    }
-    let outgoing = OutgoingEmail {
-        to_email: to.to_owned(),
-        envelope: EmailEnvelope {
-            subject: "Test Email from OneUptime".to_owned(),
-            is_subject_literal: true,
-            template_type: Some(SERVER_TEST_EMAIL_TEMPLATE.to_owned()),
-            vars: Map::new(),
-            body: Some(String::new()),
-            language: None,
-        },
-        ..OutgoingEmail::default()
-    };
-    match mail_service
-        .send(
-            &outgoing,
-            &EmailSendOptions {
-                timeout: Some(Duration::from_secs(10)),
-                ..EmailSendOptions::default()
-            },
-        )
-        .await
-    {
-        Ok(()) => server_test_send_answer("Email", "accepted", to, Some("Server Mail"), None),
-        Err(err) => server_test_send_answer(
-            "Email",
-            "refused",
-            to,
-            Some("Server Mail"),
-            Some(&err.to_string()),
-        ),
-    }
-}
-
 /// Node's `MailService`: sends an email and keeps what Node keeps of it.
 #[derive(Debug, Clone)]
 pub struct MailService {
@@ -782,6 +762,7 @@ pub struct MailService {
     admin_dashboard_url: String,
     blocked_projects: Arc<BlockedProjectCache>,
     branding_cache: Arc<Mutex<Option<CachedBranding>>>,
+    logos: Arc<EmailLogos>,
 }
 
 impl MailService {
@@ -804,6 +785,16 @@ impl MailService {
             admin_dashboard_url,
             blocked_projects: Arc::default(),
             branding_cache: Arc::new(Mutex::new(None)),
+            logos: Arc::new(EmailLogos::of_this_server()),
+        }
+    }
+
+    /// The same with its logos drawn by `painter`, as the server's own binary draws them there.
+    #[cfg(feature = "testkit")]
+    pub fn with_logo_painter(self, painter: crate::email_logos::LogoPainter) -> Self {
+        Self {
+            logos: Arc::new(EmailLogos::drawn_by(Some(painter))),
+            ..self
         }
     }
 
@@ -895,9 +886,7 @@ impl MailService {
 
     /// The server's own email settings, read as a send reads them: the `GLOBAL_EMAIL_`
     /// variables once `GLOBAL_EMAIL_SERVER_TYPE` is set, else the saved ones.
-    pub async fn read_server_email_settings(
-        &self,
-    ) -> Result<ServerEmailSettingsRead, EmailSendError> {
+    pub async fn read_server_email_settings(&self) -> Result<ServerEmailSettingsRead, DbError> {
         let saved = if self.environment.is_set {
             None
         } else {
@@ -919,12 +908,14 @@ impl MailService {
             timeout: Some(SERVER_CREDENTIALS_CHECK_TIMEOUT),
             ..EmailSendOptions::default()
         };
-        match self
+        let sender = self
             .sender(read, email_server_type(read), &options, false)
-            .await
-        {
+            .await;
+        match sender.map_err(|unsent| *unsent.why) {
             Ok(sender) => sender.transport.check_credentials().await,
-            Err(EmailSendError::BadData(words)) => Some(CredentialsCheckOutcome::unchecked(words)),
+            Err(EmailSendError::BadData(words) | EmailSendError::NotNow(words)) => {
+                Some(CredentialsCheckOutcome::unchecked(words))
+            }
             Err(err) => {
                 tracing::warn!("Could not check the credentials of this server's email: {err}");
                 None
@@ -1058,18 +1049,31 @@ impl MailService {
                 dispatch,
             )
             .await;
-        let Err(error) = attempt else {
-            self.record_sending_outcome(options, true, None).await;
+        let to = email.to_email.as_str();
+        let Err(Unsent {
+            why: error,
+            asked_from,
+        }) = attempt
+        else {
+            self.record_sending_outcome(options, to, None).await;
             return Ok(());
         };
         let status_message = failure_status(&error);
-        self.record_sending_outcome(options, false, Some(&status_message))
-            .await;
+        // Settings left blank are "not set up", and no failure of what they name.
+        if let Some(from) = &asked_from {
+            self.record_sending_outcome(options, to, Some((&error, from)))
+                .await;
+        }
         tracing::error!("An email was not sent: {status_message}");
-        if let Some(timeline) = timeline {
-            self.store
+        // A page's email that may go out another time stays on its way: who sent it tries again.
+        if let Some(timeline) = timeline.filter(|_| !error.another_try().is_due()) {
+            let written = self
+                .store
                 .record_send_result(timeline, false, &status_message)
-                .await?;
+                .await;
+            if let Err(error) = written {
+                not_written("a page's email was not sent", &error);
+            }
         }
         self.record_in_server_email_log(
             email,
@@ -1082,9 +1086,10 @@ impl MailService {
         if let Some(mut row) = email_log {
             row.status = MailStatus::Error;
             row.status_message = status_message;
-            self.store.create_email_log(&row).await?;
+            let written = self.store.create_email_log(&row).await;
+            written.unwrap_or_else(|error| not_written("an email was not sent", &error));
         }
-        Err(error)
+        Err(*error)
     }
 
     /// One of the server's own emails, as the identity routes send theirs through
@@ -1135,12 +1140,7 @@ impl MailService {
     /// Whether the server's own email delivery settings (from `GLOBAL_EMAIL_*` or
     /// `GlobalConfig`) are complete enough to send email.
     pub async fn is_server_email_configured(&self) -> Result<bool, DbError> {
-        let saved = if self.environment.is_set {
-            None
-        } else {
-            self.store.saved_server_email_settings().await?
-        };
-        let read = ServerEmailSettingsRead::new(&self.environment, saved);
+        let read = self.read_server_email_settings().await?;
         let admin = self.admin_dashboard_url.as_str();
         let configured = match email_server_type(&read) {
             Some(EmailServerType::Sendgrid) => sendgrid_config(&read).is_some_and(|config| {
@@ -1189,7 +1189,7 @@ impl MailService {
         email_log: &mut Option<EmailLogRow>,
         server_log_subject: &mut String,
         dispatch: &mut DeliveryDispatch,
-    ) -> Result<(), EmailSendError> {
+    ) -> Result<(), Unsent> {
         let saved = if self.environment.is_set {
             None
         } else {
@@ -1233,8 +1233,10 @@ impl MailService {
                 &email.envelope,
                 &render_settings,
             )
-            .await?;
-        // The mail service took it: sent, whatever fails after (`markSucceeded`).
+            .await
+            .map_err(|why| Unsent::asked(why, &sender.from_email))?;
+        // The mail service took it: sent, whatever fails after (`markSucceeded`). A log that
+        // cannot be written makes it no failure, for it would be sent again.
         dispatch.mark_sent();
         let status_message = sent_status_message(images_refused.as_deref());
         self.record_in_server_email_log(email, options, server_log_subject, true, &status_message)
@@ -1246,12 +1248,17 @@ impl MailService {
             if sender.is_server_settings {
                 row.provider_message_id.clone_from(&provider_message_id);
             }
-            self.store.create_email_log(row).await?;
+            let written = self.store.create_email_log(row).await;
+            written.unwrap_or_else(|error| not_written("an email was sent", &error));
         }
         if let Some(timeline) = options.about.user_on_call_log_timeline_id.as_deref() {
-            self.store
+            let written = self
+                .store
                 .record_send_result(timeline, true, &status_message)
-                .await?;
+                .await;
+            if let Err(error) = written {
+                not_written("a page's email was sent", &error);
+            }
         }
         Ok(())
     }
@@ -1322,13 +1329,21 @@ impl MailService {
         // 2. The installation's own logo is in the header as the image itself, escaped as every
         //    variable is (a `=` at its end is `&#x3D;`). Written as it is and among the carried
         //    logos, `EmailSize::attach_within_limit` attaches it, and never leaves it out.
-        let brand_logo = render_settings
+        let saved_logo = render_settings
             .branding
             .as_ref()
             .and_then(|branding| branding.email_logo_url.as_deref())
-            .and_then(inline_brand_carried_logo);
-        if let Some(brand_logo) = brand_logo {
-            let as_escaped = escape_html(&brand_logo.data_uri);
+            .and_then(parse_inline_image_data_uri);
+        let brand_logo = match &saved_logo {
+            Some(saved) => {
+                let logo = Logo::Installation(saved.data_uri.clone());
+                let file = async { Ok(STANDARD.decode(&saved.base64).ok()) };
+                self.logos.get(&logo, file).await
+            }
+            None => None,
+        };
+        if let (Some(saved), Some(brand_logo)) = (saved_logo, brand_logo) {
+            let as_escaped = escape_html(&saved.data_uri);
             html = EmailInlineImages::replace_image_sources(&html, |source| {
                 (source == as_escaped).then(|| brand_logo.data_uri.clone())
             });
@@ -1348,13 +1363,11 @@ impl MailService {
         address: &str,
         expected_origin: Option<&str>,
     ) -> Option<CarriedLogo> {
-        if let Some(status_page_id) = status_page_id_from_logo_address(address, expected_origin) {
-            if let Ok(Some(bytes)) = self.store.status_page_logo_bytes(&status_page_id).await {
-                return to_carried_logo(&bytes, "status-page-logo");
-            }
-        }
-
-        None
+        let status_page_id = status_page_id_from_logo_address(address, expected_origin)?;
+        let file = self.store.status_page_logo_bytes(&status_page_id);
+        self.logos
+            .get(&Logo::StatusPage(status_page_id.clone()), file)
+            .await
     }
 
     /// The mail server the email goes out with: the project's, else the server's own
@@ -1365,7 +1378,7 @@ impl MailService {
         server_type: Option<EmailServerType>,
         options: &EmailSendOptions,
         checks_afresh: bool,
-    ) -> Result<Sender, EmailSendError> {
+    ) -> Result<Sender, Unsent> {
         let not_set_up = || EmailSendError::BadData(SERVER_EMAIL_NOT_SET_UP_MESSAGE.to_string());
         let admin = self.admin_dashboard_url.as_str();
         let server = match (&options.email_server, server_type) {
@@ -1400,22 +1413,22 @@ impl MailService {
                     .ok_or_else(not_set_up)?,
             },
             (None, None) => {
-                return Err(EmailSendError::BadData(
-                    EMAIL_SERVER_NOT_FOUND_MESSAGE.to_string(),
-                ))
+                let not_found = EMAIL_SERVER_NOT_FOUND_MESSAGE.to_string();
+                return Err(EmailSendError::BadData(not_found).into());
             }
         };
+        let transport = if checks_afresh {
+            self.transports
+                .transport_checking_afresh(&server, options.timeout)
+                .await
+        } else {
+            self.transports
+                .transport(&server, options.timeout)
+                .outside()
+                .await
+        };
         Ok(Sender {
-            transport: if checks_afresh {
-                self.transports
-                    .transport_checking_afresh(&server, options.timeout)
-                    .await?
-            } else {
-                self.transports
-                    .transport(&server, options.timeout)
-                    .outside()
-                    .await?
-            },
+            transport: transport.map_err(|why| Unsent::asked(why, &server.from_email))?,
             provider: server.transport_type.delivery_provider(),
             from_email: server.from_email,
             from_name: server.from_name,
@@ -1473,26 +1486,42 @@ impl MailService {
 
     /// Records the real send outcome in `GlobalConfig.serverSendingHealth` (for server
     /// mail settings) or `ProjectSMTPConfig.sendingHealth` (for a project's custom SMTP,
-    /// `#14455` Finding 2). Never fails the email send on bookkeeping errors.
+    /// `#14455` Finding 2): that the email went out `to` this address, or `failed` with this
+    /// error, from this address. Never fails the email send on bookkeeping errors.
     async fn record_sending_outcome(
         &self,
         options: &EmailSendOptions,
-        succeeded: bool,
-        reason: Option<&str>,
+        to: &str,
+        failed: Option<(&EmailSendError, &str)>,
     ) {
-        if let Some(server) = &options.email_server {
-            if let (Some(pid), Some(smtp_id)) =
-                (options.project_id.as_deref(), server.id.as_deref())
-            {
-                self.store
-                    .record_project_smtp_outcome(pid, smtp_id, succeeded, reason)
-                    .await;
-            }
-        } else {
-            self.store
-                .record_server_email_outcome(succeeded, reason)
-                .await;
-        }
+        let Some(server) = &options.email_server else {
+            let channel = ServerSendingChannel::Email;
+            let outcome = failed.map_or_else(
+                || went_out(channel, to),
+                |(error, from)| {
+                    let failed = FailedSend::of_email(error, from, &failure_status(error));
+                    failed.outcome(channel, to)
+                },
+            );
+            return self.store.record_server_email_outcome(&outcome).await;
+        };
+        // A mail server that is not saved has nothing kept on it.
+        let id = |id: Option<&str>| Uuid::try_parse(id?.trim()).ok();
+        let ids = id(options.project_id.as_deref()).zip(id(server.id.as_deref()));
+        let Some((project_id, sender_id)) = ids else {
+            return;
+        };
+        let outcome = ProjectSendingOutcome {
+            project_id,
+            sender_id,
+            message: ProjectMessage::Email,
+            failed: failed
+                .map(|(error, from)| ProjectFailure::of_email(error, from, &failure_status(error))),
+            at: Utc::now(),
+        };
+        self.store
+            .record_project_email_outcome(&outcome, self)
+            .await;
     }
 
     /// Keeps the email in the server's own log when it is one the log keeps
@@ -1540,22 +1569,6 @@ fn origin_of_url(raw: &str) -> Option<String> {
         origin.push_str(&port.to_string());
     }
     Some(origin)
-}
-
-/// Parses an inline `data:` product branding logo into a protected [`CarriedLogo`].
-fn inline_brand_carried_logo(raw: &str) -> Option<CarriedLogo> {
-    let parsed = parse_inline_image_data_uri(raw)?;
-    if !matches!(
-        parsed.mime_type,
-        InlineImageMimeType::Png | InlineImageMimeType::Jpeg | InlineImageMimeType::Gif
-    ) || parsed.byte_length > MAX_CARRIED_LOGO_BYTES
-    {
-        return None;
-    }
-    Some(CarriedLogo {
-        data_uri: parsed.data_uri,
-        file_name: format!("logo.{}", parsed.file_extension),
-    })
 }
 
 /// Extracts a status page UUID from a server-origin status-page logo address
@@ -1803,8 +1816,7 @@ mod email_service_unit_tests {
     };
     use crate::email_store::EmailStore;
     use crate::notification_records::NotificationRecords;
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
+    use crate::server_test_sends::send_server_test_email;
     use ou_db_pg::{DbError, PgRow};
 
     #[derive(Debug)]
@@ -1895,8 +1907,8 @@ mod email_service_unit_tests {
         let read_empty = svc_empty.read_server_email_settings().await?;
         let checked_empty = svc_empty.check_server_credentials(&read_empty).await;
         assert!(checked_empty.is_some());
-        let not_set_up = send_server_test_email(&svc_empty, "u@example.test").await;
-        assert_eq!(not_set_up["result"], "not-set-up");
+        let not_set_up = send_server_test_email(&svc_empty, "u@example.test").await?;
+        assert_eq!(not_set_up.to_json()["result"], "not-set-up");
 
         let settings = ServerEmailSettings {
             email_server_type: Some("Sendgrid".to_owned()),
@@ -1925,8 +1937,9 @@ mod email_service_unit_tests {
             checked_sg.map(|c| c.result),
             Some(CredentialsCheckResult::Accepted)
         );
-        let refused = send_server_test_email(&svc_refuse, "u@example.test").await;
-        assert_eq!(refused["result"], "refused");
+        let refused = send_server_test_email(&svc_refuse, "u@example.test").await?;
+        assert_eq!(refused.to_json()["result"], "refused");
+        assert_eq!(refused.to_json()["sentThrough"], "SendGrid");
         assert!(svc_refuse
             .project_smtp_config_server("missing")
             .await?

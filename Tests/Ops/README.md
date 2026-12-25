@@ -418,9 +418,11 @@ installed, it renders the compose files with the settings before and after.
 `Scripts/Install/CheckConnectionPooler.js`, a step of `npm start` before
 anything stops. The Rust server cannot start behind a connection pooler that
 does not keep prepared statements, where the Node.js release before it ran
-(#17259). With a PostgreSQL that is not Compose's own, and while OneUptime
-runs, a one-off container of the new app image asks, and the step stops
-`npm start` when that is the answer; any other answer is passed over.
+(#17259), nor while it refuses the certificate of PostgreSQL, Valkey or
+ClickHouse (#17370). With a PostgreSQL that is not Compose's own, or TLS to one
+of the three, and while OneUptime runs, a one-off container of the new app
+image asks, and the step stops `npm start` when that is the answer; any other
+answer is passed over.
 
 ### `WaitForNodeQueues.test.js`
 
@@ -710,7 +712,7 @@ as they were before #11228 and shows the words they disagreed on.
 ### `validate-collector-configs.sh`
 
 Not part of `npm test`, because it needs docker and helm. It runs
-`otelcol validate` from the pinned `otel/opentelemetry-collector-contrib:0.167.0`
+`otelcol validate` from the pinned `otel/opentelemetry-collector-contrib:0.166.0`
 image over the Docker, Podman, Docker Swarm and VMware agent configs, over the
 Storage Array Agent's three configs (as shipped, and again with their
 commented-out syslog receivers and `logs` pipeline uncommented — and it checks

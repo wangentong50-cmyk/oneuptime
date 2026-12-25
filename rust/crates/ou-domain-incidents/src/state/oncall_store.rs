@@ -22,6 +22,14 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
     /// Lists policies in `project_id`.
     async fn list_policies(&self, project_id: &str)
         -> Result<Vec<OnCallPolicyRecord>, DomainError>;
+    /// Lists the policies of `project_id` that page anybody: an archived one pages nobody. A store
+    /// that keeps no archived policies has no others.
+    async fn list_policies_in_service(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<OnCallPolicyRecord>, DomainError> {
+        self.list_policies(project_id).await
+    }
     /// Upserts a policy.
     async fn upsert_policy(&self, policy: OnCallPolicyRecord) -> Result<(), DomainError>;
 
@@ -79,15 +87,6 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
             roster_off_hours_until,
         );
         Ok(())
-    }
-    /// Resolves human-readable label names for `label_ids` in `project_id` (used for create-scope
-    /// label refusal wording, `#13928`).
-    async fn resolve_label_names(
-        &self,
-        _project_id: &str,
-        _label_ids: &[String],
-    ) -> Result<HashMap<String, String>, DomainError> {
-        Ok(HashMap::new())
     }
 
     /// The users among `user_ids` who are members of `project_id`, lower-cased
@@ -175,17 +174,22 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         Ok(ProjectReadinessSettings::default())
     }
 
-    /// Reads the exact `UserNotificationRule` methods for `(project_id, user_id, record_kind,
-    /// severity_id)` for a test page preview (`OnCallTestPageService.getPersonPreview`).
-    /// Returns `Ok(None)` when the store does not carry rule-level detail (in-memory store).
+    /// How a page of `record_kind` and `severity_id` reaches a person, read for a test page's
+    /// preview (`OnCallTestPageService.getPersonPreview`): what their rules name, or with none
+    /// what the fallback picks.
     async fn list_user_paging_rules_for_severity(
         &self,
-        _project_id: &str,
-        _user_id: &str,
-        _record_kind: &str,
-        _severity_id: Option<&str>,
-    ) -> Result<Option<TestPageUserPagingRules>, DomainError> {
-        Ok(None)
+        project_id: &str,
+        user_id: &str,
+        record_kind: &str,
+        severity_id: Option<&str>,
+    ) -> Result<TestPageUserPagingRules, DomainError> {
+        let profile = self.get_user_readiness(project_id, user_id).await?;
+        Ok(profile
+            .map(|profile| {
+                TestPageUserPagingRules::of_readiness(&profile, record_kind, severity_id)
+            })
+            .unwrap_or_default())
     }
 
     /// Gets a project's default paging ladder.
@@ -311,6 +315,15 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         &self,
         log: crate::escalation::ExecutionLogRecord,
     ) -> Result<(), DomainError>;
+    /// Writes a direct page's run as it starts, with the message for the people it pages. A store
+    /// that does not keep the message writes the run alone.
+    async fn start_direct_page_run(
+        &self,
+        run: crate::escalation::ExecutionLogRecord,
+        _message: Option<&str>,
+    ) -> Result<(), DomainError> {
+        self.upsert_execution_log(run).await
+    }
     /// Tells the feed of the record the run `run_id` pages about what became of it, as Node's
     /// `OnCallDutyPolicyExecutionLogService` did ([`crate::paging_feed::runs`]): for whoever
     /// wrote the run without this store. A store that keeps no feed tells nothing.
@@ -397,6 +410,22 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         pages.retain(|page| page.is_of_person_in(run, user_id));
         Ok(pages)
     }
+    /// The pages `user_id` has about a record, the first written first.
+    async fn list_pages_of_person_about(
+        &self,
+        project_id: &str,
+        record_kind: crate::escalation::TriggeredRecordKind,
+        record_id: &str,
+        user_id: &str,
+    ) -> Result<Vec<crate::escalation::UserOnCallLogRecord>, DomainError> {
+        let mut pages = self.list_user_on_call_logs(project_id).await?;
+        pages.retain(|page| {
+            page.record_kind == record_kind
+                && page.record_id.eq_ignore_ascii_case(record_id)
+                && page.user_id.eq_ignore_ascii_case(user_id)
+        });
+        Ok(pages)
+    }
     /// Upserts a `UserOnCallLog`.
     async fn upsert_user_on_call_log(
         &self,
@@ -444,6 +473,29 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         );
         Ok(0)
     }
+    /// Writes that a person passes `pages` of theirs on: the `line` of the run that says so, the
+    /// pages, and their notifications that are still going out. In PostgreSQL all of it is
+    /// written or nothing; this one is for a store whose writes do not fail.
+    async fn pass_pages_on(
+        &self,
+        line: crate::escalation::ExecutionLogTimelineRecord,
+        pages: Vec<crate::escalation::UserOnCallLogRecord>,
+    ) -> Result<(), DomainError> {
+        let message = line.status_message.clone();
+        let passed_on_at = line.created_at;
+        self.add_execution_log_timeline(line).await?;
+        for mut page in pages {
+            let id = page.id.clone();
+            page.status = crate::escalation::UserNotificationExecutionStatus::PassedOn;
+            page.status_message = Some(message.clone());
+            page.updated_at = passed_on_at;
+            self.upsert_user_on_call_log(page).await?;
+            let from = &crate::escalation::PASS_ON_MOVES_ON_FROM;
+            self.transition_user_on_call_log_timelines_status(&id, from, "Passed On", &message)
+                .await?;
+        }
+        Ok(())
+    }
     /// Resolves human-readable display names (`name`, else `email`) for `user_ids` in `project_id`
     /// (used for spoken pass-on answers & link pages, `#13929` / `#13876`).
     async fn resolve_user_display_names(
@@ -452,6 +504,23 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         _user_ids: &[String],
     ) -> Result<HashMap<String, String>, DomainError> {
         Ok(HashMap::new())
+    }
+
+    /// What others are told of people, by their ids in lower case. It is for people the project
+    /// paged itself, so it names those who have left the project since too
+    /// (`OnCallPagePassOn.getPersonName`).
+    async fn read_people(
+        &self,
+        _user_ids: &[String],
+    ) -> Result<HashMap<String, PersonInWords>, DomainError> {
+        Ok(HashMap::new())
+    }
+
+    /// The time zone `user_id` reads times in, when they chose one.
+    async fn timezone_of(&self, user_id: &str) -> Result<Option<String>, DomainError> {
+        let user_id = user_id.to_lowercase();
+        let mut people = self.read_people(std::slice::from_ref(&user_id)).await?;
+        Ok(people.remove(&user_id).and_then(|person| person.timezone))
     }
 
     /// Resolves user profiles (`_id`, `name`, `email`, `profilePictureId`) for `user_ids`
@@ -540,18 +609,42 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         Ok(0)
     }
 
-    /// Acknowledges the underlying Incident/Alert/IncidentEpisode/AlertEpisode when a real
-    /// responder acknowledges an on-call page (`#14415` Finding 6), creating the acknowledged
-    /// state timeline row and starting the policy's acknowledgement timeout clock (`#14414` Finding 6).
+    /// Acknowledges the incident, alert or episode a page is about once `user_id` answered the
+    /// page, as the Dashboard's Acknowledge does and credited to them. `false` when it was
+    /// acknowledged, moved on or resolved already.
     async fn acknowledge_triggered_record(
         &self,
         _project_id: &str,
         _record_kind: crate::escalation::TriggeredRecordKind,
         _record_id: &str,
         _user_id: &str,
-        _at: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
         Ok(false)
+    }
+
+    /// Whether the record a run pages about is taken, so that there is nothing left to
+    /// escalate (`OnCallPagePassOn.isRecordAcknowledged`): it is resolved or gone, or somebody
+    /// acknowledged it - which does not count for a page that goes on until it is answered
+    /// (`goes_on_until_answered`).
+    async fn is_triggered_record_taken(
+        &self,
+        _project_id: &str,
+        _record_kind: crate::escalation::TriggeredRecordKind,
+        _record_id: &str,
+        _goes_on_until_answered: bool,
+    ) -> Result<bool, DomainError> {
+        Ok(false)
+    }
+
+    /// Who acknowledged a record last, by its state timeline
+    /// (`OnCallAcknowledgementTimeout.readRecordStanding`). `None` when nobody did by name.
+    async fn read_acknowledger(
+        &self,
+        _project_id: &str,
+        _record_kind: crate::escalation::TriggeredRecordKind,
+        _record_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        Ok(None)
     }
 
     /// Starts or restarts `OnCallDutyPolicyExecutionLog.acknowledgementTimeoutStartedAt`
@@ -565,8 +658,18 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
         Ok(())
     }
 
+    /// Gives `people`, whom a level of `run` paged in this order, the incident role the run's
+    /// policy gives, behind their pages (`OnCallPolicyIncidentRole`).
+    fn give_role_of_policy(
+        &self,
+        _run: &crate::escalation::ExecutionLogRecord,
+        _people: &[String],
+    ) {
+    }
+
     /// Records `firstPagedAt` on the triggered Incident/Alert/IncidentEpisode/AlertEpisode if
-    /// it is still NULL (`FirstPagedAt.ts`, `#14414` Finding 4).
+    /// it is still NULL (`FirstPagedAt.ts`, `#14414` Finding 4). Nobody edited the record: its
+    /// `updatedAt` stays, and only its measurements follow, behind the page.
     async fn record_first_paged_at(
         &self,
         _record_kind: crate::escalation::TriggeredRecordKind,
@@ -584,6 +687,15 @@ pub trait OnCallStore: Send + Sync + fmt::Debug {
     ) -> Result<Vec<String>, DomainError> {
         Ok(Vec::new())
     }
+}
+
+/// What others are told of a person, and how that person reads a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PersonInWords {
+    /// Their name, or else their email address.
+    pub name: Option<String>,
+    /// The time zone they chose.
+    pub timezone: Option<String>,
 }
 
 /// Summary of a `User` row returned by [`OnCallStore::resolve_user_profiles`].
@@ -604,8 +716,8 @@ pub struct UserProfileSummary {
     pub profile_picture_id: Option<String>,
 }
 
-type AcknowledgedRecordMap =
-    HashMap<(crate::escalation::TriggeredRecordKind, String), (String, DateTime<Utc>)>;
+/// Who acknowledged each record by answering a page about it.
+type AcknowledgedRecordMap = HashMap<(crate::escalation::TriggeredRecordKind, String), String>;
 
 /// Thread-safe in-memory test implementation of `OnCallStore` (production servers use
 /// PostgreSQL stores).
@@ -625,7 +737,6 @@ pub struct InMemoryOnCallStore {
     holiday_calendars: RwLock<HashMap<String, HolidayCalendarRecord>>,
     on_call_rules: RwLock<HashMap<(OnCallRuleKind, String), OnCallRuleRecord>>,
     fire_drills: RwLock<Vec<FireDrillRecord>>,
-    label_names: RwLock<HashMap<(String, String), String>>,
     execution_logs: RwLock<HashMap<String, crate::escalation::ExecutionLogRecord>>,
     execution_timelines: RwLock<Vec<crate::escalation::ExecutionLogTimelineRecord>>,
     user_on_call_logs: RwLock<HashMap<String, crate::escalation::UserOnCallLogRecord>>,
@@ -649,14 +760,6 @@ impl InMemoryOnCallStore {
     /// Creates an empty in-memory on-call store.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Registers a label's display name for `resolve_label_names` in tests.
-    pub fn set_label_name(&self, project_id: &str, label_id: &str, name: impl Into<String>) {
-        self.label_names.write().insert(
-            (project_id.to_lowercase(), label_id.to_lowercase()),
-            name.into(),
-        );
     }
 
     /// Makes `user_id` a member of `project_id`, as a membership of one of its teams does.
@@ -703,12 +806,12 @@ impl InMemoryOnCallStore {
             .copied()
     }
 
-    /// Returns `(user_id, acknowledged_at)` if `(kind, record_id)` was acknowledged via a page.
+    /// Who acknowledged `(kind, record_id)` by answering a page, if anybody did.
     pub fn get_acknowledged_record(
         &self,
         kind: crate::escalation::TriggeredRecordKind,
         record_id: &str,
-    ) -> Option<(String, DateTime<Utc>)> {
+    ) -> Option<String> {
         self.acknowledged_records
             .read()
             .get(&(kind, record_id.to_lowercase()))
@@ -889,23 +992,6 @@ impl OnCallStore for InMemoryOnCallStore {
             sched.shift_config_version += 1;
         }
         Ok(())
-    }
-
-    async fn resolve_label_names(
-        &self,
-        project_id: &str,
-        label_ids: &[String],
-    ) -> Result<HashMap<String, String>, DomainError> {
-        let pid = project_id.to_lowercase();
-        let names = self.label_names.read();
-        let mut out = HashMap::new();
-        for lid in label_ids {
-            let key = lid.to_lowercase();
-            if let Some(name) = names.get(&(pid.clone(), key.clone())) {
-                out.insert(key, name.clone());
-            }
-        }
-        Ok(out)
     }
 
     async fn find_project_member_ids(
@@ -1575,6 +1661,37 @@ impl OnCallStore for InMemoryOnCallStore {
         Ok(out)
     }
 
+    async fn read_people(
+        &self,
+        user_ids: &[String],
+    ) -> Result<HashMap<String, PersonInWords>, DomainError> {
+        let profiles = self.user_profiles.read();
+        let readiness = self.readiness.read();
+        let first_filled = |texts: [&str; 2]| {
+            let mut filled = texts.into_iter().map(str::trim).filter(|t| !t.is_empty());
+            filled.next().map(str::to_string)
+        };
+        let name_of = |id: &str| match profiles.get(id) {
+            Some(profile) => first_filled([
+                profile.name.as_deref().unwrap_or_default(),
+                profile.email.as_deref().unwrap_or_default(),
+            ]),
+            None => readiness
+                .iter()
+                .find(|((_, user_id), _)| user_id == id)
+                .and_then(|(_, person)| first_filled([&person.user_name, &person.user_email])),
+        };
+        Ok(user_ids
+            .iter()
+            .map(|id| {
+                let id = id.to_lowercase();
+                let name = name_of(&id);
+                let timezone = None;
+                (id, PersonInWords { name, timezone })
+            })
+            .collect())
+    }
+
     async fn resolve_user_profiles(
         &self,
         project_id: &str,
@@ -1635,15 +1752,34 @@ impl OnCallStore for InMemoryOnCallStore {
         record_kind: crate::escalation::TriggeredRecordKind,
         record_id: &str,
         user_id: &str,
-        at: DateTime<Utc>,
     ) -> Result<bool, DomainError> {
         let mut acked = self.acknowledged_records.write();
         let key = (record_kind, record_id.to_lowercase());
         if acked.contains_key(&key) {
             return Ok(false);
         }
-        acked.insert(key, (user_id.to_lowercase(), at));
+        acked.insert(key, user_id.to_lowercase());
         Ok(true)
+    }
+
+    async fn is_triggered_record_taken(
+        &self,
+        _project_id: &str,
+        record_kind: crate::escalation::TriggeredRecordKind,
+        record_id: &str,
+        goes_on_until_answered: bool,
+    ) -> Result<bool, DomainError> {
+        let key = (record_kind, record_id.to_lowercase());
+        Ok(!goes_on_until_answered && self.acknowledged_records.read().contains_key(&key))
+    }
+
+    async fn read_acknowledger(
+        &self,
+        _project_id: &str,
+        record_kind: crate::escalation::TriggeredRecordKind,
+        record_id: &str,
+    ) -> Result<Option<String>, DomainError> {
+        Ok(self.get_acknowledged_record(record_kind, record_id))
     }
 
     async fn start_ack_timeout_on_page_acknowledged(

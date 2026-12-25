@@ -7,6 +7,7 @@ use ou_runtime::job_places::WaitsOutside;
 
 pub(super) use crate::credentials_checks::{read_smtp_failure, run, CredentialsCheckOutcome};
 pub(super) use crate::email_providers::mail_error_words;
+pub(super) use crate::tries::WayOut;
 pub(super) use async_trait::async_trait;
 pub(super) use aws_lc_rs::hmac as lc_hmac;
 pub(super) use aws_lc_rs::rand::SystemRandom;
@@ -21,32 +22,28 @@ pub(super) use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 pub(super) use ou_cache::CacheBackend;
 pub(super) use ou_http_kit::aws_sigv4::sha256_hex;
 pub(super) use ou_http_kit::{
-    parse_retry_after, pinned_client, sign_aws_request, trusting_process_roots,
-    verify_standard_webhook, AwsSignInput, SsrfPolicy, TrustRoots,
-    DEFAULT_TIMESTAMP_TOLERANCE_SECS,
+    connect_to_one_of, node_tls_config, parse_retry_after, pinned_client, sign_aws_request,
+    trusting_process_roots, verify_standard_webhook, AwsSignInput, CertificateCheck, ClientTls,
+    SsrfPolicy, DEFAULT_TIMESTAMP_TOLERANCE_SECS,
 };
 pub(super) use ou_markdown::{
     EmailInlineImage, EmailInlineImages, EmailOwnImage, EmailPlainText, EmailSize, MAX_EMAIL_BYTES,
 };
 pub(super) use parking_lot::Mutex;
 pub(super) use reqwest::{redirect, Client};
-pub(super) use rustls::ClientConfig;
 pub(super) use rustls_pki_types::ServerName;
 pub(super) use serde::{Deserialize, Serialize};
 pub(super) use serde_json::{json, Value};
 pub(super) use sha2::{Digest, Sha256};
 pub(super) use std::collections::{BTreeMap, HashMap};
 pub(super) use std::future::Future;
-pub(super) use std::net::Ipv4Addr;
 pub(super) use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 pub(super) use std::sync::Arc;
 pub(super) use std::time::Duration;
 pub(super) use thiserror::Error;
 pub(super) use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-pub(super) use tokio::net::TcpStream;
 pub(super) use tokio::sync::Semaphore;
 pub(super) use tokio::time::{timeout_at, Instant};
-pub(super) use tokio_rustls::TlsConnector;
 pub(super) use url::Url;
 pub(super) use uuid::Uuid;
 
@@ -73,10 +70,6 @@ pub use transports_webhooks::*;
 // Constants & Errors
 // ============================================================================
 
-/// Default HTTP mail provider max attempts (initial + 3 retries).
-pub const HTTP_MAIL_MAX_ATTEMPTS: u32 = 4;
-/// Maximum `Retry-After` honored by `HttpMailApi` (`60s`).
-pub const HTTP_MAIL_MAX_RETRY_WAIT_SECS: u64 = 60;
 /// Maximum recipients per `BroadcastEmail` batch (`100`).
 pub const BROADCAST_EMAIL_BATCH_SIZE: usize = 100;
 /// Maximum provider detail length recorded in email logs.
@@ -121,12 +114,18 @@ pub enum EmailError {
         /// Whether the refusal matched RFC 3463 image/size refusal rules.
         refused_inline_images: bool,
     },
-    /// SMTP OAuth2 token acquisition failed.
+    /// The server that signs an email in refused to, or cannot be asked as it is set up.
     #[error("SMTP OAuth error: {0}")]
     OAuth(String),
+    /// The server that signs an email in was not reached, was busy or answered without a token.
+    #[error("SMTP OAuth error: {0}")]
+    SignInNotAnswered(String),
     /// Transport or network I/O error.
     #[error("email transport error: {0}")]
     Transport(String),
+    /// The mail server was given the whole email and did not say whether it takes it.
+    #[error("email transport error: {0}")]
+    Unanswered(String),
 }
 
 impl EmailError {
@@ -614,12 +613,13 @@ impl HttpMailApi {
 
     /// Builds a non-redirecting HTTP client for mail provider APIs.
     pub fn new(timeout: Duration) -> Self {
+        let tries = WayOut::MailApi.tries();
         Self {
             client: no_redirect_client(timeout),
             timeout,
-            max_attempts: HTTP_MAIL_MAX_ATTEMPTS,
-            base_delay: Duration::from_secs(1),
-            max_retry_wait: Duration::from_secs(HTTP_MAIL_MAX_RETRY_WAIT_SECS),
+            max_attempts: tries.most,
+            base_delay: tries.first_wait,
+            max_retry_wait: tries.longest_wait,
             slots: Arc::new(Mutex::new(HashMap::new())),
             max_in_flight_per_config: max_in_flight_per_config(),
         }
@@ -816,7 +816,9 @@ impl HttpMailApi {
                     })
                 }
             };
-            tokio::time::sleep(self.retry_wait(asked_secs, answer_headers.as_ref(), attempt)).await;
+            tokio::time::sleep(self.retry_wait(asked_secs, answer_headers.as_ref(), attempt))
+                .outside()
+                .await;
         }
     }
 }
