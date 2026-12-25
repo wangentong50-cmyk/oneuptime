@@ -25,7 +25,7 @@ use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use ou_cache::LockLease;
 use ou_db_pg::server_products::ProductKey;
-use ou_db_pg::{DatabaseRequestType, InteractionProps};
+use ou_db_pg::DatabaseRequestType;
 use ou_model_hooks::resource_ai_access::agent_keys::AccountAgentKeys;
 use serde_json::{json, Map, Value};
 use sqlx::{PgPool, Row};
